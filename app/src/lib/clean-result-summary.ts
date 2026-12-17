@@ -33,11 +33,14 @@ export interface CleanResultSummary {
   removedUnknown: boolean;
   /** True when at least one successful outcome only has a scan estimate. */
   removedIsEstimate: boolean;
-  /** Free-space gain on the volume, clamped at zero; null when not measured. */
+  /** Signed free-space change on the volume (may be negative); null when not measured. */
   freeSpaceDelta: number | null;
   /** Free space grew substantially less than data removed. */
   spaceHeld: boolean;
+  /** Clean completions (`deleted` + `completed`), excluding `partial` and `recreated`. */
   succeeded: number;
+  deleted: number;
+  completed: number;
   partial: number;
   recreated: number;
   skipped: number;
@@ -49,7 +52,8 @@ export interface CleanResultSummary {
 /** Free space below this share of removed data triggers the explanation. */
 export const SPACE_HELD_RATIO = 0.7;
 
-const SUCCESS_STATUSES = new Set(["deleted", "completed", "partial", "recreated"]);
+const SUCCESS_STATUSES = new Set(["deleted", "completed"]);
+const EFFECT_STATUSES = new Set(["deleted", "completed", "partial", "recreated"]);
 
 export function isSuccessfulOutcome(status: string) {
   return SUCCESS_STATUSES.has(status);
@@ -57,27 +61,31 @@ export function isSuccessfulOutcome(status: string) {
 
 export function summarizeCleanResult(result: SummaryResult): CleanResultSummary {
   const outcomes = result.outcomes ?? [];
-  const successful = outcomes.filter((outcome) => isSuccessfulOutcome(outcome.status));
   const counted = outcomes.length > 0;
-  const succeeded = counted ? successful.length : result.deleted.length;
+  const deleted = counted ? outcomes.filter((outcome) => outcome.status === "deleted").length : result.deleted.length;
+  const completed = counted ? outcomes.filter((outcome) => outcome.status === "completed").length : 0;
+  const succeeded = deleted + completed;
   const skipped = counted ? outcomes.filter((outcome) => outcome.status === "skipped").length : result.skipped.length;
   const failed = counted
     ? outcomes.filter((outcome) => outcome.status === "error" || outcome.status === "unknown").length
     : result.errors.length;
   const partial = outcomes.filter((outcome) => outcome.status === "partial").length;
   const recreated = outcomes.filter((outcome) => outcome.status === "recreated").length;
+  const withEffect = outcomes.filter((outcome) => EFFECT_STATUSES.has(outcome.status));
   const removedBytes = Math.max(0, result.freed);
   const rawDelta = result.free_space_delta;
-  const freeSpaceDelta = typeof rawDelta === "number" && Number.isFinite(rawDelta) ? Math.max(0, rawDelta) : null;
+  const freeSpaceDelta = typeof rawDelta === "number" && Number.isFinite(rawDelta) ? rawDelta : null;
   const spaceHeld = freeSpaceDelta !== null && removedBytes > 0 && freeSpaceDelta < removedBytes * SPACE_HELD_RATIO;
-  const hasIssues = skipped > 0 || failed > 0 || Boolean(result.record_error);
+  const hasIssues = skipped > 0 || failed > 0 || partial > 0 || recreated > 0 || Boolean(result.record_error);
   return {
     removedBytes,
-    removedUnknown: result.freed_size_unknown,
-    removedIsEstimate: successful.some((outcome) => outcome.measurement === "scanEstimate"),
+    removedUnknown: result.freed_size_unknown || completed > 0,
+    removedIsEstimate: withEffect.some((outcome) => outcome.measurement === "scanEstimate"),
     freeSpaceDelta,
     spaceHeld,
     succeeded,
+    deleted,
+    completed,
     partial,
     recreated,
     skipped,

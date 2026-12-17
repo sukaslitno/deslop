@@ -15,6 +15,10 @@ export type AdmissionReasonKey =
   | "reasonProbeUnsupported"
   | "reasonLockUnreadable"
   | "reasonIdentityChanged"
+  | "reasonNotFound"
+  | "reasonPermissionDenied"
+  | "reasonProjectLimitOrSymlink"
+  | "reasonToolUnavailable"
   | "reasonExcluded"
   | "reasonManualOnly"
   | "reasonProtected"
@@ -22,6 +26,8 @@ export type AdmissionReasonKey =
 
 export type OutcomeLabelKey =
   | AdmissionReasonKey
+  | "outcomeDeleted"
+  | "outcomeCompleted"
   | "outcomeSkipped"
   | "outcomeError"
   | "outcomeUnknown"
@@ -33,6 +39,10 @@ const OWNER_RUNNING_CODES = new Set(["owner_running", "singleton_lock_live"]);
 const CODE_KEYS: Record<string, AdmissionReasonKey> = {
   allowed: "reasonAllowed",
   identity_or_scope_changed: "reasonIdentityChanged",
+  not_found: "reasonNotFound",
+  permission_denied: "reasonPermissionDenied",
+  project_limit_or_symlink: "reasonProjectLimitOrSymlink",
+  tool_unavailable: "reasonToolUnavailable",
   excluded: "reasonExcluded",
   manual_only: "reasonManualOnly",
   sqlite_in_use: "reasonSqliteInUse",
@@ -90,10 +100,13 @@ export function outcomeLabelKey(
   reasonCode?: string | null,
   owner?: string | null,
 ): OutcomeLabelKey {
+  if (status === "deleted") return "outcomeDeleted";
+  if (status === "completed") return "outcomeCompleted";
   if (status === "partial") return "outcomePartial";
   if (status === "recreated") return "outcomeRecreated";
   if (status === "skipped") {
-    return reasonCode ? admissionReasonKey(reasonCode, null, owner) : "outcomeSkipped";
+    const normalized = (reasonCode ?? "").trim();
+    return normalized && normalized !== "allowed" ? admissionReasonKey(normalized, null, owner) : "outcomeSkipped";
   }
   if (status === "error") return "outcomeError";
   return "outcomeUnknown";

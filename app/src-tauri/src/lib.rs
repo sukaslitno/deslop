@@ -7,21 +7,46 @@
 mod rules;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const POLICY_FINGERPRINT: &str = "2026-11-09-snapshot-v3";
+const POLICY_FINGERPRINT: &str = "2026-12-17-snapshot-v4";
 const PROTECTED_SUFFIXES: &[&[&str]] = &[
     &[".claude", "projects"],
     &[".claude", "todos"],
     &[".claude", "file-history"],
+    &[".claude", "memory"],
+    &[".claude", "agents"],
+    &[".claude", "commands"],
+    &[".claude", "skills"],
+    &[".claude", "hooks"],
+    &[".claude", "plugins"],
+    &[".claude", "plans"],
     &[".codex", "sessions"],
+    &[".codex", "skills"],
+    &[".codex", "memories"],
+    &[".codex", "archived_sessions"],
+    &[".codex", "rules"],
+    &[".codex", "sqlite"],
+    &[".cursor"],
+    &[".gemini"],
+    &[".windsurf"],
+    &[".codeium"],
+    &[".agents"],
+    &[".ssh"],
+    &[".gnupg"],
+    &[".aws"],
+    &[".kube"],
+    &["Library", "Keychains"],
+    &["Library", "Mail"],
+    &["Library", "Messages"],
 ];
 const NEVER_NAMES: &[&str] = &[
     ".git",
@@ -32,13 +57,24 @@ const NEVER_NAMES: &[&str] = &[
     "pnpm-lock.yaml",
     "package-lock.json",
     "yarn.lock",
+    "bun.lock",
     "bun.lockb",
+    "uv.lock",
+    "poetry.lock",
+    "go.mod",
+    "go.sum",
+    "Gemfile.lock",
     "Cargo.toml",
     "Cargo.lock",
     "Podfile",
     "requirements.txt",
     "pyproject.toml",
     "CLAUDE.md",
+    "AGENTS.md",
+    "mcp.json",
+    ".npmrc",
+    ".netrc",
+    "id_ed25519",
     "settings.json",
     "settings.local.json",
     ".credentials.json",
@@ -161,6 +197,10 @@ impl NativeToolKind {
 #[derive(Clone)]
 struct NativeToolSnapshot {
     kind: NativeToolKind,
+    /// Original discovered path (preserved on spawn so multi-call shims keep
+    /// their expected `argv[0]`).
+    invocation: PathBuf,
+    /// Canonical target path pinned to `executable_identity`.
     executable: PathBuf,
     executable_identity: FileIdentity,
     scope: PathBuf,
@@ -186,16 +226,16 @@ struct Rule {
 // output names (build/dist/target/etc.) are intentionally absent until they
 // have a project-aware rule and fixture coverage.
 const RULES: &[Rule] = &[
-    Rule { id: "claude", title: "Claude Code cache", tier: Tier::Green, cleanup_category: CleanupCategoryId::AgentCaches, owner: "Claude Code", action: ActionMethod::Delete, required_probe: ProbeRequirement::None, supported_on: &["macos", "windows"], note: "Only shell snapshots, logs and statsig. Projects, memory, todos and file history stay protected.", restore: None },
-    Rule { id: "codex", title: "Codex logs and runtimes", tier: Tier::Yellow, cleanup_category: CleanupCategoryId::AgentCaches, owner: "Codex", action: ActionMethod::Delete, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "Rollout sessions are protected. Runtimes download again on demand.", restore: Some("Run Codex again to download required runtimes.") },
+    Rule { id: "claude", title: "Claude Code cache", tier: Tier::Green, cleanup_category: CleanupCategoryId::AgentCaches, owner: "Claude Code", action: ActionMethod::Delete, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "Only shell snapshots, logs and statsig. Projects, memory, agents, skills, hooks, plugins, plans, todos and file history stay protected.", restore: None },
+    Rule { id: "codex", title: "Codex logs and runtimes", tier: Tier::Yellow, cleanup_category: CleanupCategoryId::AgentCaches, owner: "Codex CLI", action: ActionMethod::Delete, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "Sessions, skills, memories, rules and sqlite stay protected. Runtimes download again on demand.", restore: Some("Run Codex again to download required runtimes.") },
     Rule { id: "editors", title: "Cursor / VS Code caches", tier: Tier::Green, cleanup_category: CleanupCategoryId::EditorCaches, owner: "Editor", action: ActionMethod::Delete, required_probe: ProbeRequirement::OwnerAndSqlite, supported_on: &["macos", "windows"], note: "Exact render caches only; settings and extensions are not selected.", restore: None },
     Rule { id: "appcache", title: "Known app caches", tier: Tier::Green, cleanup_category: CleanupCategoryId::ApplicationCaches, owner: "Application", action: ActionMethod::Delete, required_probe: ProbeRequirement::OwnerAndSqlite, supported_on: &["macos", "windows"], note: "Exact application cache roots only. Service Worker CacheStorage is review-only because an exact path alone does not prove it can be recreated.", restore: Some("Open the owning application after cleanup; it may recreate cache data.") },
     Rule { id: "pkg", title: "Package caches", tier: Tier::Green, cleanup_category: CleanupCategoryId::PackageCaches, owner: "Package tools", action: ActionMethod::Delete, required_probe: ProbeRequirement::Owner, supported_on: &["macos", "windows"], note: "Exact package-manager cache roots; projects are not selected.", restore: None },
     Rule { id: "xcode", title: "Xcode caches", tier: Tier::Green, cleanup_category: CleanupCategoryId::DeveloperCaches, owner: "Xcode", action: ActionMethod::Delete, required_probe: ProbeRequirement::Owner, supported_on: &["macos"], note: "Derived data and simulator cache are rebuilt by Xcode.", restore: None },
     Rule { id: "hf", title: "Hugging Face cache", tier: Tier::Yellow, cleanup_category: CleanupCategoryId::ModelCaches, owner: "Hugging Face", action: ActionMethod::Delete, required_probe: ProbeRequirement::Owner, supported_on: &["macos"], note: "Models and datasets are never selected automatically; their exact path alone does not prove recovery is safe.", restore: Some("Re-run the model or dataset download.") },
     Rule { id: "browsers", title: "Browser caches", tier: Tier::Green, cleanup_category: CleanupCategoryId::ApplicationCaches, owner: "Browser", action: ActionMethod::Delete, required_probe: ProbeRequirement::OwnerAndSqlite, supported_on: &["macos"], note: "Exact browser cache leaves only. Cookies, passwords, form data, local storage, IndexedDB and sessions are never selected.", restore: Some("Reopen the browser; it recreates its caches while you browse.") },
-    Rule { id: "devcaches", title: "Developer tool caches", tier: Tier::Green, cleanup_category: CleanupCategoryId::PackageCaches, owner: "Developer tools", action: ActionMethod::Delete, required_probe: ProbeRequirement::Owner, supported_on: &["macos"], note: "Exact tool cache roots (TypeScript, Vite, webpack, ESLint, ruff, mypy, Yarn v1, Android build caches); projects are not selected.", restore: Some("The tool rebuilds its cache on the next run.") },
-    Rule { id: "maclogs", title: "macOS logs and thumbnails", tier: Tier::Green, cleanup_category: CleanupCategoryId::ApplicationCaches, owner: "macOS", action: ActionMethod::Delete, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "User log files, the QuickLook thumbnail cache and the Handoff pasteboard cache. DiagnosticReports is never touched.", restore: None },
+    Rule { id: "devcaches", title: "Developer tool caches", tier: Tier::Green, cleanup_category: CleanupCategoryId::PackageCaches, owner: "Developer tools", action: ActionMethod::Delete, required_probe: ProbeRequirement::Owner, supported_on: &["macos"], note: "Exact tool cache roots (TypeScript, Vite, webpack, ESLint, ruff, mypy, Yarn v1, Go, Cargo, Rustup, CocoaPods, Poetry, SwiftPM, Android build caches); projects are not selected.", restore: Some("The tool rebuilds its cache on the next run.") },
+    Rule { id: "maclogs", title: "macOS logs and thumbnails", tier: Tier::Green, cleanup_category: CleanupCategoryId::ApplicationCaches, owner: "macOS", action: ActionMethod::Delete, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "User log files older than 24 hours and the QuickLook thumbnail cache. DiagnosticReports and shared-pasteboard require explicit review.", restore: None },
     Rule { id: "review_models", title: "Large local models (review only)", tier: Tier::Red, cleanup_category: CleanupCategoryId::ModelCaches, owner: "Local models", action: ActionMethod::Manual, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "Downloaded local models can be very large and are expensive to fetch again. Deslop shows them but never deletes them.", restore: Some("Remove models yourself with the owning app (for example `ollama rm`).") },
     Rule { id: "review_dev", title: "Large developer data (review only)", tier: Tier::Red, cleanup_category: CleanupCategoryId::DeveloperCaches, owner: "Developer data", action: ActionMethod::Manual, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "iOS backups, Android emulators, Docker disk images and VM bundles may hold irreplaceable data. Deslop shows them but never deletes them.", restore: Some("Review and remove them yourself in Finder or the owning application.") },
     Rule { id: "project", title: "Selected project artifacts", tier: Tier::Green, cleanup_category: CleanupCategoryId::ProjectArtifacts, owner: "Project build", action: ActionMethod::Delete, required_probe: ProbeRequirement::Owner, supported_on: &["macos"], note: "Only selected project roots with confirmed build artifacts are checked; arbitrary build and dist folders are never candidates.", restore: Some("Use the project's normal build or install command to recreate artifacts.") },
@@ -232,7 +272,18 @@ struct ScanSnapshot {
     policy_fingerprint: String,
     categories: Vec<Category>,
     skipped_roots: Vec<String>,
+    denied_paths: Vec<String>,
+    full_disk_access: String,
     breakdown: CleanupBreakdownSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct FullDiskAccessStatus {
+    /// `"granted"` | `"denied"` | `"unknown"` | `"not_applicable"`.
+    state: String,
+    checked_paths: Vec<String>,
+    denied_paths: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -368,6 +419,7 @@ struct CandidateInternal {
     required_probe: ProbeRequirement,
     native_tool: Option<NativeToolSnapshot>,
     project_root: Option<PathBuf>,
+    project_git_root: Option<PathBuf>,
     project_artifact: Option<ProjectArtifactKind>,
     canonical_path: PathBuf,
     identity: FileIdentity,
@@ -419,17 +471,35 @@ impl Default for ExclusionsDocument {
 
 struct EngineState {
     home: PathBuf,
+    env: rules::RuleEnv,
     snapshots: BTreeMap<String, SnapshotInternal>,
     preflights: BTreeMap<String, PreflightInternal>,
     exclusions: ExclusionsDocument,
+    /// Set when an existing `cleanup-exclusions.json` cannot be read or parsed.
+    /// Preflight, cleanup, and exclusion writes fail closed until resolved so
+    /// user exclusions are never silently dropped or overwritten.
+    exclusions_error: Option<String>,
     counter: AtomicU64,
 }
 
 impl EngineState {
     fn new(home: PathBuf) -> Self {
+        #[cfg(test)]
+        let env = rules::RuleEnv::empty();
+        #[cfg(not(test))]
+        let env = rules::RuleEnv::from_process();
+        Self::with_env(home, env)
+    }
+    fn with_env(home: PathBuf, env: rules::RuleEnv) -> Self {
+        let (exclusions, exclusions_error) = match load_exclusions(&home) {
+            Ok(doc) => (doc, None),
+            Err(error) => (ExclusionsDocument::default(), Some(error)),
+        };
         Self {
-            exclusions: load_exclusions(&home),
+            exclusions,
+            exclusions_error,
             home,
+            env,
             snapshots: BTreeMap::new(),
             preflights: BTreeMap::new(),
             counter: AtomicU64::new(1),
@@ -476,9 +546,12 @@ struct AppState {
     // status, preferences and map commands never wait on a long cleanup.
     home: PathBuf,
     engine: Arc<Mutex<EngineState>>,
+    /// Serializes active `clean` runs without holding `engine` across disk I/O.
+    clean_lock: Arc<Mutex<()>>,
     scan_jobs: Arc<Mutex<BTreeMap<String, ScanJobInternal>>>,
     tree_jobs: Arc<Mutex<BTreeMap<String, TreeJobInternal>>>,
     map_snapshots: Arc<Mutex<BTreeMap<String, MapSnapshotInternal>>>,
+    active_run_id: Arc<Mutex<Option<String>>>,
     next_job: AtomicU64,
 }
 
@@ -517,59 +590,286 @@ fn expand_under_home(input: &str, home: &Path) -> PathBuf {
 }
 
 fn is_protected(path: &Path) -> bool {
-    let parts: Vec<&str> = path
+    // Keep non-UTF-8 components as explicit `None` placeholders instead of
+    // dropping them via `filter_map`, so an invalid segment can never collapse
+    // unrelated neighbors into a match or skip a protected suffix.
+    let parts: Vec<Option<&str>> = path
         .components()
-        .filter_map(|component| component.as_os_str().to_str())
+        .map(|component| component.as_os_str().to_str())
         .collect();
-    #[cfg(windows)]
-    {
-        return PROTECTED_SUFFIXES.iter().any(|needle| {
-            parts.windows(needle.len()).any(|window| {
-                window
-                    .iter()
-                    .zip(needle.iter())
-                    .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+    PROTECTED_SUFFIXES.iter().any(|needle| {
+        parts.windows(needle.len()).any(|window| {
+            window.iter().zip(needle.iter()).all(|(actual, expected)| {
+                let Some(actual) = actual else {
+                    return false;
+                };
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    actual.eq_ignore_ascii_case(expected)
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    actual == expected
+                }
             })
-        });
-    }
-    #[cfg(not(windows))]
-    PROTECTED_SUFFIXES
-        .iter()
-        .any(|needle| parts.windows(needle.len()).any(|window| window == *needle))
+        })
+    })
 }
 
 fn is_never_name(name: &str) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return NEVER_NAMES
         .iter()
         .any(|blocked| name.eq_ignore_ascii_case(blocked));
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     NEVER_NAMES.contains(&name)
 }
 
-fn remove_authorized_candidate(path: &Path, is_dir: bool) -> Result<(), std::io::Error> {
-    #[cfg(windows)]
+fn is_never_os_name(name: &OsStr) -> bool {
+    match name.to_str() {
+        Some(text) => is_never_name(text),
+        // Fail closed on non-UTF-8 file names so they cannot bypass `NEVER_NAMES`.
+        None => true,
+    }
+}
+
+fn probe_full_disk_access(home: &Path) -> FullDiskAccessStatus {
+    #[cfg(not(target_os = "macos"))]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY,
+        let _ = home;
+        return FullDiskAccessStatus {
+            state: "not_applicable".into(),
+            checked_paths: Vec::new(),
+            denied_paths: Vec::new(),
         };
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attributes != u32::MAX && attributes & FILE_ATTRIBUTE_READONLY != 0 {
-            // This is deliberately non-recursive and runs only after the
-            // snapshot/preflight identity check for this exact candidate.
-            if unsafe { SetFileAttributesW(wide.as_ptr(), attributes & !FILE_ATTRIBUTE_READONLY) }
-                == 0
-            {
-                return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut probes = vec![
+            home.join("Library/Mail"),
+            home.join("Library/Safari/Bookmarks.plist"),
+            home.join("Library/Safari/CloudTabs.db"),
+            home.join("Library/Application Support/com.apple.TCC/TCC.db"),
+            home.join("Library/Caches/com.apple.Safari"),
+            home.join("Library/Application Support/MobileSync/Backup"),
+        ];
+        if !cfg!(test) && canonical_home().is_ok_and(|real| real == home) {
+            probes.push(PathBuf::from(
+                "/Library/Application Support/com.apple.TCC/TCC.db",
+            ));
+        }
+        let mut checked_paths = Vec::new();
+        let mut denied_paths = Vec::new();
+        for path in probes {
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if rules::is_permission_denied(&error) => {
+                    checked_paths.push(path.display().to_string());
+                    denied_paths.push(path.display().to_string());
+                }
+                Err(_) => continue,
+                Ok(meta) => {
+                    let read_result = if meta.is_dir() {
+                        fs::read_dir(&path).map(|_| ())
+                    } else {
+                        fs::File::open(&path).map(|_| ())
+                    };
+                    match read_result {
+                        Ok(()) => checked_paths.push(path.display().to_string()),
+                        Err(error) if rules::is_permission_denied(&error) => {
+                            checked_paths.push(path.display().to_string());
+                            denied_paths.push(path.display().to_string());
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        let state = if !denied_paths.is_empty() {
+            "denied"
+        } else if !checked_paths.is_empty() {
+            "granted"
+        } else {
+            "unknown"
+        };
+        FullDiskAccessStatus {
+            state: state.into(),
+            checked_paths,
+            denied_paths,
+        }
+    }
+}
+
+/// Best-effort relaxation of user-owned read-only/immutable attributes on a
+/// single non-symlink entry that already belongs to an authorized candidate.
+fn make_entry_writable(path: &Path, meta: &fs::Metadata) {
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, CString};
+        use std::os::macos::fs::MetadataExt as MacMetadataExt;
+        use std::os::unix::ffi::OsStrExt;
+        const UF_IMMUTABLE: u32 = 0x0000_0002;
+        const UF_APPEND: u32 = 0x0000_0004;
+        extern "C" {
+            fn lchflags(path: *const c_char, flags: u32) -> i32;
+        }
+        let flags = meta.st_flags();
+        let cleared = flags & !(UF_IMMUTABLE | UF_APPEND);
+        if cleared != flags {
+            if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+                let _ = unsafe { lchflags(c_path.as_ptr(), cleared) };
             }
         }
     }
-    if is_dir {
-        fs::remove_dir_all(path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        let needed = if meta.is_dir() { 0o700 } else { 0o200 };
+        if mode & needed != needed {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | needed));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let wide = windows_verbatim_wide(path);
+        let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attributes != u32::MAX
+            && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && attributes & FILE_ATTRIBUTE_READONLY != 0
+        {
+            let _ =
+                unsafe { SetFileAttributesW(wide.as_ptr(), attributes & !FILE_ATTRIBUTE_READONLY) };
+        }
+    }
+}
+
+fn remove_leaf_best_effort(path: &Path) -> Result<(), io::Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                make_entry_writable(path, &meta);
+                if let Some(parent) = path.parent() {
+                    if let Ok(parent_meta) = fs::symlink_metadata(parent) {
+                        make_entry_writable(parent, &parent_meta);
+                    }
+                }
+                match fs::remove_file(path) {
+                    Ok(()) => return Ok(()),
+                    Err(retry) if retry.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(retry) => return Err(retry),
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+fn remove_authorized_candidate(path: &Path, is_dir: bool) -> Result<(), io::Error> {
+    if !is_dir {
+        return remove_leaf_best_effort(path);
+    }
+    enum Visit {
+        Enter(PathBuf),
+        RemoveDir(PathBuf),
+    }
+    let mut stack = vec![Visit::Enter(path.to_path_buf())];
+    let mut failed_count = 0usize;
+    let mut first_error: Option<(io::ErrorKind, String)> = None;
+    let mut record_err = |entry: &Path, err: io::Error| {
+        failed_count += 1;
+        if first_error.is_none() {
+            first_error = Some((err.kind(), format!("{}: {err}", entry.display())));
+        }
+    };
+    while let Some(step) = stack.pop() {
+        match step {
+            Visit::Enter(dir) => {
+                let meta = match fs::symlink_metadata(&dir) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        record_err(&dir, err);
+                        continue;
+                    }
+                };
+                // Never descend into a symbolic link; unlink only the link itself.
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    if let Err(err) = remove_leaf_best_effort(&dir) {
+                        record_err(&dir, err);
+                    }
+                    continue;
+                }
+                // Ensure the user-owned directory can be read and have entries unlinked.
+                make_entry_writable(&dir, &meta);
+                let entries = match fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        record_err(&dir, err);
+                        continue;
+                    }
+                };
+                stack.push(Visit::RemoveDir(dir.clone()));
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(err) => {
+                            record_err(&dir, err);
+                            continue;
+                        }
+                    };
+                    let child = entry.path();
+                    match entry.file_type() {
+                        Ok(ft) if ft.is_symlink() => {
+                            if let Err(err) = remove_leaf_best_effort(&child) {
+                                record_err(&child, err);
+                            }
+                        }
+                        Ok(ft) if ft.is_dir() => stack.push(Visit::Enter(child)),
+                        Ok(_) => {
+                            if let Err(err) = remove_leaf_best_effort(&child) {
+                                record_err(&child, err);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => record_err(&child, err),
+                    }
+                }
+            }
+            Visit::RemoveDir(dir) => match fs::remove_dir(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    if let Ok(meta) = fs::symlink_metadata(&dir) {
+                        make_entry_writable(&dir, &meta);
+                    }
+                    match fs::remove_dir(&dir) {
+                        Ok(()) => {}
+                        Err(retry) if retry.kind() == io::ErrorKind::NotFound => {}
+                        Err(retry) => record_err(&dir, retry),
+                    }
+                    let _ = err;
+                }
+            },
+        }
+    }
+    if let Some((kind, detail)) = first_error {
+        Err(io::Error::new(
+            kind,
+            format!("{failed_count} item(s) could not be removed (first: {detail})"),
+        ))
     } else {
-        fs::remove_file(path)
+        Ok(())
     }
 }
 
@@ -600,22 +900,60 @@ fn canonical_roots(roots: &[String], home: &Path) -> (Vec<PathBuf>, Vec<String>)
     (roots, skipped)
 }
 
-fn safe_metadata(path: &Path) -> Result<(PathBuf, fs::Metadata), String> {
-    #[cfg(windows)]
-    windows_path_safety(path)?;
-    let link = fs::symlink_metadata(path).map_err(|e| format!("metadata failed: {e}"))?;
-    if link.file_type().is_symlink() {
-        return Err("symlink".into());
+struct ValidationError {
+    code: &'static str,
+    detail: String,
+}
+
+impl ValidationError {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
     }
-    let canonical = path
-        .canonicalize()
-        .map_err(|e| format!("canonicalize failed: {e}"))?;
-    let meta =
-        fs::symlink_metadata(&canonical).map_err(|e| format!("canonical metadata failed: {e}"))?;
+}
+
+fn io_error_reason_code(error: &io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::NotFound {
+        "not_found"
+    } else if rules::is_permission_denied(error) {
+        "permission_denied"
+    } else {
+        "identity_or_scope_changed"
+    }
+}
+
+fn safe_metadata_typed(path: &Path) -> Result<(PathBuf, fs::Metadata), ValidationError> {
+    #[cfg(windows)]
+    windows_path_safety(path)
+        .map_err(|detail| ValidationError::new("identity_or_scope_changed", detail))?;
+    let link = fs::symlink_metadata(path).map_err(|e| {
+        ValidationError::new(io_error_reason_code(&e), format!("metadata failed: {e}"))
+    })?;
+    if link.file_type().is_symlink() {
+        return Err(ValidationError::new("project_limit_or_symlink", "symlink"));
+    }
+    let canonical = path.canonicalize().map_err(|e| {
+        ValidationError::new(
+            io_error_reason_code(&e),
+            format!("canonicalize failed: {e}"),
+        )
+    })?;
+    let meta = fs::symlink_metadata(&canonical).map_err(|e| {
+        ValidationError::new(
+            io_error_reason_code(&e),
+            format!("canonical metadata failed: {e}"),
+        )
+    })?;
     if meta.file_type().is_symlink() {
-        return Err("symlink".into());
+        return Err(ValidationError::new("project_limit_or_symlink", "symlink"));
     }
     Ok((canonical, meta))
+}
+
+fn safe_metadata(path: &Path) -> Result<(PathBuf, fs::Metadata), String> {
+    safe_metadata_typed(path).map_err(|error| error.detail)
 }
 
 #[cfg(windows)]
@@ -673,9 +1011,56 @@ type SeenFiles = BTreeSet<(u64, [u8; 16])>;
 #[cfg(all(not(unix), not(windows)))]
 type SeenFiles = BTreeSet<PathBuf>;
 
+#[derive(Debug)]
 enum MeasurementCommandError {
     TimedOut,
     Failed,
+}
+
+const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let mut reader = pipe?;
+    Some(std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if collected.len() < MAX_COMMAND_OUTPUT_BYTES {
+                        let keep = (MAX_COMMAND_OUTPUT_BYTES - collected.len()).min(n);
+                        collected.extend_from_slice(&buf[..keep]);
+                    }
+                    // Continue draining past the cap so the child never blocks
+                    // on a full OS pipe buffer.
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        collected
+    }))
+}
+
+fn terminate_child_process(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        const SIGKILL: i32 = 9;
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = child.id() as i32;
+        if pid > 0 {
+            // Kill the entire process group created via `setpgid(0, 0)` so
+            // grandchildren (e.g. `pnpm` -> `node`) cannot survive as orphans.
+            let _ = unsafe { kill(-pid, SIGKILL) };
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn output_with_timeout(
@@ -683,24 +1068,66 @@ fn output_with_timeout(
     timeout: Duration,
 ) -> Result<Output, MeasurementCommandError> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setpgid(pid: i32, pgid: i32) -> i32;
+        }
+        // SAFETY: `setpgid` is async-signal-safe and runs solely in the child
+        // before `exec` with no allocations or locks.
+        unsafe {
+            command.pre_exec(|| {
+                let _ = setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
     let mut child = command
         .spawn()
         .map_err(|_| MeasurementCommandError::Failed)?;
+    let stdout_handle = spawn_pipe_reader(child.stdout.take());
+    let stderr_handle = spawn_pipe_reader(child.stderr.take());
     let started = Instant::now();
+    let mut poll_delay = Duration::from_millis(1);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|_| MeasurementCommandError::Failed)
+            Ok(Some(status)) => {
+                let stdout = stdout_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
             }
             Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_process(&mut child);
+                drop(stdout_handle);
+                drop(stderr_handle);
                 return Err(MeasurementCommandError::TimedOut);
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return Err(MeasurementCommandError::Failed),
+            Ok(None) => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    terminate_child_process(&mut child);
+                    drop(stdout_handle);
+                    drop(stderr_handle);
+                    return Err(MeasurementCommandError::TimedOut);
+                }
+                std::thread::sleep(poll_delay.min(remaining));
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(10));
+            }
+            Err(_) => {
+                terminate_child_process(&mut child);
+                drop(stdout_handle);
+                drop(stderr_handle);
+                return Err(MeasurementCommandError::Failed);
+            }
         }
     }
 }
@@ -755,6 +1182,34 @@ fn walk_size(path: &Path) -> Option<u64> {
     Some(bytes)
 }
 
+fn is_cold_cache_leaf(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.ends_with(".ShipIt")
+        || name.ends_with("-updater")
+        || name == "org.sparkle-project.Sparkle"
+        || name == "CachedExtensionVSIXs"
+        || name.ends_with("DeviceSupport")
+    {
+        return true;
+    }
+    if path.ends_with("Crashpad/pending")
+        || path.ends_with("Crashpad/completed")
+        || path.ends_with("Library/Logs/DiagnosticReports")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    parts
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("Library") && w[1].eq_ignore_ascii_case("Logs"))
+}
+
+#[cfg(test)]
 fn add_candidate(
     state: &EngineState,
     snapshot_id: &str,
@@ -762,17 +1217,62 @@ fn add_candidate(
     path: PathBuf,
     candidates: &mut BTreeMap<String, CandidateInternal>,
 ) {
-    let Ok((canonical_path, meta)) = safe_metadata(&path) else {
-        return;
+    let mut skipped = Vec::new();
+    let mut denied = BTreeSet::new();
+    add_candidate_with_skipped(
+        state,
+        snapshot_id,
+        rule,
+        path,
+        candidates,
+        &mut skipped,
+        &mut denied,
+    );
+}
+
+fn add_candidate_with_skipped(
+    state: &EngineState,
+    snapshot_id: &str,
+    rule: Rule,
+    path: PathBuf,
+    candidates: &mut BTreeMap<String, CandidateInternal>,
+    skipped: &mut Vec<String>,
+    denied: &mut BTreeSet<String>,
+) {
+    let (canonical_path, meta) = match safe_metadata_typed(&path) {
+        Ok(pair) => pair,
+        Err(error) => {
+            if error.code == "project_limit_or_symlink" {
+                let entry = format!("{}: symlink (skipped for safety)", path.display());
+                if !skipped.contains(&entry) {
+                    skipped.push(entry);
+                }
+            } else if error.code == "permission_denied" {
+                let display = path.display().to_string();
+                denied.insert(display.clone());
+                let entry =
+                    format!("{display}: permission denied (Full Disk Access may be required)");
+                if !skipped.contains(&entry) {
+                    skipped.push(entry);
+                }
+            }
+            return;
+        }
     };
-    if !canonical_path.starts_with(&state.home) || is_protected(&canonical_path) {
+    if !canonical_path.starts_with(&state.home) {
+        let entry = format!(
+            "{}: outside HOME (e.g. external volume; skipped for safety)",
+            canonical_path.display()
+        );
+        if !skipped.contains(&entry) {
+            skipped.push(entry);
+        }
         return;
     }
-    let name = canonical_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    if is_never_name(name) {
+    if is_protected(&canonical_path) {
+        return;
+    }
+    if canonical_path.file_name().is_none_or(is_never_os_name) {
         return;
     }
     if candidates
@@ -781,17 +1281,32 @@ fn add_candidate(
     {
         return;
     }
+    // Avoid duplicating nested Sparkle caches when an enclosing app cache is already listed.
+    if canonical_path
+        .file_name()
+        .is_some_and(|n| n == "org.sparkle-project.Sparkle")
+        && candidates
+            .values()
+            .any(|c| canonical_path.starts_with(&c.canonical_path))
+    {
+        return;
+    }
     let identity = match file_identity_from_path(&canonical_path, &meta) {
         Ok(identity) => identity,
         Err(_) => return,
     };
     let id = state.next_id("candidate");
-    let owner = candidate_owner(rule, &canonical_path, &state.home);
-    let tier = candidate_tier(rule, &canonical_path);
+    let owner = candidate_owner_with_env(rule, &canonical_path, &state.home, &state.env);
+    let tier = candidate_tier_with_env(rule, &canonical_path, &state.home, &state.env);
     let action = if tier == Tier::Red {
         ActionMethod::Manual
     } else {
         rule.action
+    };
+    let required_probe = if is_cold_cache_leaf(&canonical_path) {
+        ProbeRequirement::None
+    } else {
+        rule.required_probe
     };
     candidates.insert(
         id.clone(),
@@ -802,19 +1317,18 @@ fn add_candidate(
             owner,
             tier,
             action,
-            required_probe: rule.required_probe,
+            required_probe,
             native_tool: None,
             project_root: None,
+            project_git_root: None,
             project_artifact: None,
-            canonical_path,
-            identity,
-            // Filled in one globally-deduped, cancellable pass after all
-            // candidates are discovered.
             size: 0,
             size_known: false,
-            reason: candidate_reason(rule, &path),
+            reason: candidate_reason_with_env(rule, &canonical_path, &state.home, &state.env),
             scope: "Exact owned cache path".into(),
-            restore: candidate_restore(rule, &path),
+            restore: candidate_restore_with_env(rule, &canonical_path, &state.home, &state.env),
+            canonical_path,
+            identity,
             policy_fingerprint: POLICY_FINGERPRINT.into(),
         },
     );
@@ -842,7 +1356,26 @@ fn has_part(parts: &[String], predicate: impl Fn(&str) -> bool) -> bool {
     parts.iter().any(|part| predicate(part))
 }
 
+#[cfg_attr(windows, allow(unused_variables))]
+fn env_matches_path(env: &rules::RuleEnv, key: &str, home: &Path, path: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        env.get_path(key, home)
+            .and_then(|p| p.canonicalize().ok().or(Some(p)))
+            .is_some_and(|configured| path == configured || path.starts_with(&configured))
+    }
+    #[cfg(windows)]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
 fn candidate_owner(rule: Rule, path: &Path, home: &Path) -> String {
+    candidate_owner_with_env(rule, path, home, &rules::RuleEnv::empty())
+}
+
+fn candidate_owner_with_env(rule: Rule, path: &Path, home: &Path, env: &rules::RuleEnv) -> String {
     let parts = relative_components(path, home);
     let lower = |needle: &str| {
         has_part(&parts, |part: &str| {
@@ -853,9 +1386,11 @@ fn candidate_owner(rule: Rule, path: &Path, home: &Path) -> String {
     match rule.id {
         "appcache" if lower("slack") => "Slack".into(),
         "appcache" if lower("figma") => "Figma".into(),
-        "appcache" if exact("Arc") || lower("thebrowser") => "Arc".into(),
-        "appcache" if exact("Claude") || lower("claudefordesktop") => "Claude".into(),
-        "appcache" if lower("codex") => "Codex".into(),
+        // Match Dia before Arc: both share `company.thebrowser.*` bundle prefixes.
+        "appcache" if exact("Dia") || lower("thebrowser.dia") => "Dia".into(),
+        "appcache" if exact("Arc") || lower("thebrowser.browser") => "Arc".into(),
+        "appcache" if exact("Claude") || lower("claudefordesktop") => "Claude Desktop".into(),
+        "appcache" if lower("codex") => "Codex Desktop".into(),
         "appcache" if exact("ChatGPT") || exact("com.openai.chat") => "ChatGPT".into(),
         "appcache" if has_part(&parts, |part: &str| part.starts_with("Lark")) => "Lark".into(),
         "appcache" if lower("discord") => "Discord".into(),
@@ -863,37 +1398,117 @@ fn candidate_owner(rule: Rule, path: &Path, home: &Path) -> String {
         "appcache" if lower("telegram") => "Telegram".into(),
         "appcache" if lower("notion") => "Notion".into(),
         "appcache" if lower("obsidian") => "Obsidian".into(),
+        "appcache" if lower("spotify") => "Spotify".into(),
+        "appcache" if exact("Linear") || exact("com.linear") => "Linear".into(),
+        "appcache" if lower("raycast") => "Raycast".into(),
         "appcache" if exact("Steam") => "Steam".into(),
-        "appcache" if exact("com.microsoft.teams2") => "Microsoft Teams".into(),
+        "appcache" if lower("microsoft.teams") => "Microsoft Teams".into(),
         "appcache" if exact("Adobe") => "Adobe".into(),
         "appcache" if lower("dropbox") => "Dropbox".into(),
-        "appcache" if exact("com.google.GoogleDrive") => "Google Drive".into(),
+        "appcache" if exact("com.google.GoogleDrive") || exact("DriveFS") => "Google Drive".into(),
         "appcache" if exact("com.microsoft.OneDrive") => "OneDrive".into(),
+        "browsers" if exact("Chrome Beta") => "Google Chrome Beta".into(),
+        "browsers" if exact("Chrome Canary") => "Google Chrome Canary".into(),
+        "browsers" if exact("Chrome Dev") => "Google Chrome Dev".into(),
         "browsers" if exact("Chrome") => "Google Chrome".into(),
+        "browsers" if exact("Brave-Browser-Beta") => "Brave Browser Beta".into(),
+        "browsers" if exact("Brave-Browser-Nightly") => "Brave Browser Nightly".into(),
         "browsers" if exact("BraveSoftware") => "Brave Browser".into(),
+        "browsers" if exact("Microsoft Edge Beta") => "Microsoft Edge Beta".into(),
+        "browsers" if exact("Microsoft Edge Canary") => "Microsoft Edge Canary".into(),
+        "browsers" if exact("Microsoft Edge Dev") => "Microsoft Edge Dev".into(),
         "browsers" if exact("Microsoft Edge") => "Microsoft Edge".into(),
         "browsers" if exact("Chromium") => "Chromium".into(),
         "browsers" if exact("Vivaldi") => "Vivaldi".into(),
+        "browsers" if lower("operasoftware.opera") => "Opera".into(),
         "browsers" if exact("Firefox") => "Firefox".into(),
+        "browsers" if exact("Zen") || exact("zen") || exact("app.zen-browser.zen") => "Zen".into(),
+        "browsers" if exact("com.kagi.kagimacOS") => "Orion".into(),
         "browsers" if exact("com.apple.Safari") => "Safari".into(),
-        "devcaches" if exact("Yarn") => "Yarn".into(),
-        "devcaches" if exact(".cargo") => "Cargo".into(),
-        "devcaches" if exact(".gradle") => "Gradle".into(),
+        "devcaches" if exact("Yarn") || env_matches_path(env, "YARN_CACHE_FOLDER", home, path) => {
+            "Yarn".into()
+        }
+        "devcaches" if exact(".cargo") || env_matches_path(env, "CARGO_HOME", home, path) => {
+            "Cargo".into()
+        }
+        "devcaches" if exact(".rustup") || env_matches_path(env, "RUSTUP_HOME", home, path) => {
+            "Rustup".into()
+        }
+        "devcaches"
+            if exact("go-build")
+                || path.ends_with("go/pkg/mod/cache")
+                || env_matches_path(env, "GOCACHE", home, path)
+                || env_matches_path(env, "GOMODCACHE", home, path) =>
+        {
+            "Go".into()
+        }
+        "devcaches" if exact("CocoaPods") => "CocoaPods".into(),
+        "devcaches" if exact("pypoetry") => "Poetry".into(),
+        "devcaches" if exact("org.swift.swiftpm") => "SwiftPM".into(),
+        "devcaches"
+            if exact(".gradle") || env_matches_path(env, "GRADLE_USER_HOME", home, path) =>
+        {
+            "Gradle".into()
+        }
         "devcaches" if has_part(&parts, |part: &str| part.starts_with("AndroidStudio")) => {
             "Android Studio".into()
         }
-        "devcaches" if exact(".android") => "Android SDK".into(),
-        "devcaches" if exact("ruff") || exact("mypy") => "Python tooling".into(),
-        "devcaches" => "Node tooling".into(),
+        "devcaches" if exact(".android") || env_matches_path(env, "ANDROID_HOME", home, path) => {
+            "Android SDK".into()
+        }
+        "devcaches" if exact("ruff") => "Ruff".into(),
+        "devcaches" if exact("mypy") => "mypy".into(),
+        "devcaches" if exact("typescript") => "TypeScript".into(),
+        "devcaches" if exact("node-gyp") => "node-gyp".into(),
+        "devcaches" if exact("vite") => "Vite".into(),
+        "devcaches" if exact("webpack") => "webpack".into(),
+        "devcaches" if exact("eslint") => "ESLint".into(),
+        "devcaches" if exact("prettier") => "Prettier".into(),
+        "devcaches" if exact(".turbo") => "Turborepo".into(),
+        "devcaches" if exact(".parcel-cache") => "Parcel".into(),
+        "devcaches" if exact("torch") => "PyTorch".into(),
+        "devcaches" if exact("prisma") => "Prisma".into(),
+        "devcaches" if exact("puppeteer") => "Puppeteer".into(),
+        "devcaches" if exact("whisper") => "Whisper".into(),
+        "devcaches" => "Developer tools".into(),
         "editors" if exact("Cursor") => "Cursor".into(),
         "editors" if exact("Code - Insiders") => "Code - Insiders".into(),
+        "editors" if exact("Windsurf") => "Windsurf".into(),
+        "editors" if exact("Antigravity") => "Antigravity".into(),
+        "editors" if exact("dev.zed.Zed") || exact("Zed") => "Zed".into(),
         "editors" => "Code".into(),
-        "pkg" if exact("uv") => "uv".into(),
-        "pkg" if has_part(&parts, |part: &str| part.starts_with("pnpm")) => "pnpm".into(),
-        "pkg" if exact(".bun") => "Bun".into(),
-        "pkg" if exact(".npm") || exact("npm-cache") => "npm".into(),
-        "pkg" if exact("pip") => "pip".into(),
-        "pkg" if exact("Homebrew") => "Homebrew".into(),
+        "pkg" if exact("uv") || env_matches_path(env, "UV_CACHE_DIR", home, path) => "uv".into(),
+        "pkg"
+            if has_part(&parts, |part: &str| part.starts_with("pnpm"))
+                || env_matches_path(env, "PNPM_HOME", home, path) =>
+        {
+            "pnpm".into()
+        }
+        "pkg" if exact(".bun") || env_matches_path(env, "BUN_INSTALL", home, path) => "Bun".into(),
+        "pkg"
+            if exact(".npm")
+                || exact("npm-cache")
+                || env_matches_path(env, "NPM_CONFIG_CACHE", home, path)
+                || env_matches_path(env, "npm_config_cache", home, path) =>
+        {
+            "npm".into()
+        }
+        "pkg" if exact("pip") || env_matches_path(env, "PIP_CACHE_DIR", home, path) => "pip".into(),
+        "pkg" if exact("Homebrew") || env_matches_path(env, "HOMEBREW_CACHE", home, path) => {
+            "Homebrew".into()
+        }
+        "pkg" if exact("JetBrains") => "JetBrains".into(),
+        "pkg" if is_playwright_browsers_with_env(path, home, env) => "Playwright".into(),
+        "xcode" if exact("CoreSimulator") => "CoreSimulator".into(),
+        "xcode"
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("DeviceSupport")) =>
+        {
+            "Xcode DeviceSupport".into()
+        }
+        "xcode" if exact("CoreDevice") => "Xcode".into(),
         _ => rule.owner.into(),
     }
 }
@@ -902,17 +1517,32 @@ fn is_service_worker_cache(path: &Path) -> bool {
     path.ends_with("Service Worker/CacheStorage")
 }
 
-fn is_playwright_browsers(path: &Path) -> bool {
-    path.ends_with("Library/Caches/ms-playwright")
+fn is_playwright_browsers_with_env(path: &Path, home: &Path, env: &rules::RuleEnv) -> bool {
+    path.ends_with("ms-playwright") || env_matches_path(env, "PLAYWRIGHT_BROWSERS_PATH", home, path)
 }
 
 fn is_jetbrains_cache(path: &Path) -> bool {
     path.ends_with("Library/Caches/JetBrains")
 }
 
+fn is_pnpm_store_version(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('v'))
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "store")
+}
+
 /// Per-path overrides for entries that regenerate only at a download or
 /// rebuild cost: (reason, restore). They are YELLOW and need confirmation.
-fn costly_regeneration(rule: Rule, path: &Path) -> Option<(&'static str, &'static str)> {
+fn costly_regeneration(
+    rule: Rule,
+    path: &Path,
+    home: &Path,
+    env: &rules::RuleEnv,
+) -> Option<(&'static str, &'static str)> {
     let name = path.file_name().and_then(|name| name.to_str())?;
     let under = |suffix: &str| path.parent().is_some_and(|parent| parent.ends_with(suffix));
     match rule.id {
@@ -924,6 +1554,20 @@ fn costly_regeneration(rule: Rule, path: &Path) -> Option<(&'static str, &'stati
             "debug symbols for old iOS versions; Xcode re-downloads on next device connect",
             "Reconnect the device; Xcode downloads the symbols again.",
         )),
+        "xcode" if path.ends_with("Library/Developer/CoreSimulator/Devices") => Some((
+            "iOS/watchOS/tvOS simulator devices and their installed app data; removed devices must be recreated",
+            "Recreate needed simulators in Xcode → Devices and Simulators.",
+        )),
+        "xcode" if path.ends_with("Library/Developer/Xcode/UserData/Previews/Simulator Devices") => {
+            Some((
+                "SwiftUI Preview simulator devices; Xcode recreates them on the next canvas preview",
+                "Open a SwiftUI preview in Xcode to recreate its simulator.",
+            ))
+        }
+        "xcode" if under("Library/Developer/CoreDevice") => Some((
+            "CoreDevice caches and symbols; Xcode re-downloads them when pairing or debugging a device",
+            "Reconnect the device in Xcode to rebuild CoreDevice caches.",
+        )),
         "browsers"
             if name == "OptGuideOnDeviceModel" || name == "optimization_guide_model_store" =>
         {
@@ -932,10 +1576,23 @@ fn costly_regeneration(rule: Rule, path: &Path) -> Option<(&'static str, &'stati
                 "The browser downloads the models again on demand.",
             ))
         }
-        "browsers" if path.ends_with("Library/Caches/com.apple.Safari") => Some((
-            "Safari cache; needs Full Disk Access for Deslop and Safari must be closed",
-            "Safari rebuilds its cache while you browse.",
-        )),
+        "browsers"
+            if path.ends_with("Library/Caches/com.apple.Safari")
+                || path.ends_with("Library/Containers/com.apple.Safari/Data/Library/Caches") =>
+        {
+            Some((
+                "Safari cache; needs Full Disk Access for Deslop and Safari must be closed",
+                "Safari rebuilds its cache while you browse.",
+            ))
+        }
+        "appcache"
+            if name == "OptGuideOnDeviceModel" || name == "optimization_guide_model_store" =>
+        {
+            Some((
+                "browser on-device AI models; they are downloaded again when needed",
+                "The browser downloads the models again on demand.",
+            ))
+        }
         "appcache"
             if (name == "Media Cache Files" || name == "Media Cache") && under("Adobe/Common") =>
         {
@@ -945,37 +1602,119 @@ fn costly_regeneration(rule: Rule, path: &Path) -> Option<(&'static str, &'stati
             ))
         }
         "appcache"
-            if matches!(
+            if (matches!(
                 name,
                 "com.getdropbox.dropbox" | "com.google.GoogleDrive" | "com.microsoft.OneDrive"
-            ) && under("Library/Caches") =>
+            ) && under("Library/Caches"))
+                || (name == "thumbnails_cache"
+                    && path.to_string_lossy().contains("Google/DriveFS")) =>
         {
             Some((
                 "sync client cache; the client may re-index files on next launch",
                 "Open the sync client; it rebuilds its cache.",
             ))
         }
-        "devcaches" if path.ends_with(".cargo/registry/cache") => Some((
-            "downloaded crate archives; Cargo fetches them again on the next build",
-            "Run cargo build; crates are downloaded again.",
+        "appcache"
+            if path.ends_with("postbox/media")
+                || path.ends_with("Telegram Desktop/tdata/user_data/cache")
+                || path.ends_with("Telegram Desktop/tdata/user_data/media_cache") =>
+        {
+            Some((
+                "Telegram media cache; cloud media re-downloads on demand, but unbacked secret-chat media may be lost",
+                "Open Telegram; cloud media is downloaded again as you view chats.",
+            ))
+        }
+        "appcache"
+            if path.ends_with("Steam/depotcache")
+                || path.ends_with("Steam/steamapps/shadercache") =>
+        {
+            Some((
+                "Steam depot or shader cache; Steam may re-download depots or recompile shaders before launch",
+                "Launch Steam; missing shader caches are downloaded or compiled again.",
+            ))
+        }
+        "appcache"
+            if path.ends_with("Library/Caches/com.spotify.client")
+                || path.ends_with("Library/Application Support/Spotify/PersistentCache") =>
+        {
+            Some((
+                "Spotify audio and offline cache; cached tracks will be downloaded again",
+                "Open Spotify to re-download any offline playlists.",
+            ))
+        }
+        "pkg" if is_pnpm_store_version(path) => Some((
+            "pnpm content-addressed store; existing hardlinked node_modules stay intact, but future installs will re-download packages",
+            "Run pnpm install in a project to repopulate needed packages.",
         )),
-        "devcaches" if path.ends_with(".gradle/caches/build-cache-1") => Some((
+        "devcaches"
+            if path.ends_with("registry/cache")
+                || path.ends_with("registry/src")
+                || path.ends_with("registry/index")
+                || path.ends_with("git/db")
+                || path.ends_with("git/checkouts") =>
+        {
+            Some((
+                "downloaded crate archives; Cargo fetches them again on the next build",
+                "Run cargo build; crates are downloaded again.",
+            ))
+        }
+        "devcaches"
+            if (name == "downloads" || name == "tmp")
+                && (path.to_string_lossy().contains(".rustup")
+                    || env_matches_path(env, "RUSTUP_HOME", home, path)) =>
+        {
+            Some((
+                "temporary rustup toolchain downloads; rustup re-downloads only if a toolchain update is needed",
+                "Run rustup update if you need to resume an interrupted install.",
+            ))
+        }
+        "devcaches"
+            if path.ends_with("go/pkg/mod/cache")
+                || env_matches_path(env, "GOMODCACHE", home, path) =>
+        {
+            Some((
+                "Go module cache; Go downloads required modules again on the next build",
+                "Run go mod download or go build to restore modules.",
+            ))
+        }
+        "devcaches" if path.ends_with("caches/build-cache-1") => Some((
             "Gradle build cache; tasks run again without cache hits",
             "Run your Gradle build; it repopulates the cache.",
+        )),
+        "devcaches" if matches!(name, "torch" | "prisma" | "puppeteer" | "whisper") => Some((
+            "downloaded tool models, engines or browsers; re-download is required on next use",
+            "Run the tool again to re-download its cached assets.",
+        )),
+        "maclogs" if name == "shared-pasteboard" => Some((
+            "macOS Universal Clipboard cache; clearing it may drop the active Handoff pasteboard item",
+            "macOS recreates the shared pasteboard automatically when you copy again.",
+        )),
+        "maclogs" if path.ends_with("Library/Logs/DiagnosticReports") => Some((
+            "macOS crash and diagnostic reports; keep if you still need recent crash logs for debugging",
+            "New crash reports are written automatically when an app crashes.",
         )),
         _ => None,
     }
 }
 
+#[cfg(test)]
 fn candidate_tier(rule: Rule, path: &Path) -> Tier {
-    if costly_regeneration(rule, path).is_some() {
+    candidate_tier_with_env(rule, path, Path::new("/"), &rules::RuleEnv::empty())
+}
+
+fn candidate_tier_with_env(rule: Rule, path: &Path, home: &Path, env: &rules::RuleEnv) -> Tier {
+    if rule.tier == Tier::Red {
+        Tier::Red
+    } else if costly_regeneration(rule, path, home, env).is_some() {
         Tier::Yellow
-    } else if rule.id == "appcache" && is_service_worker_cache(path) {
+    } else if is_service_worker_cache(path) {
         // Exact location is not a recovery contract for offline application
         // data. It is visible only after explicit review and never selected
         // automatically.
         Tier::Yellow
-    } else if rule.id == "pkg" && (is_playwright_browsers(path) || is_jetbrains_cache(path)) {
+    } else if rule.id == "pkg"
+        && (is_playwright_browsers_with_env(path, home, env) || is_jetbrains_cache(path))
+    {
         // Installed browser binaries and IDE indexes are expensive to
         // recreate; they are offered only after explicit review.
         Tier::Yellow
@@ -984,25 +1723,44 @@ fn candidate_tier(rule: Rule, path: &Path) -> Tier {
     }
 }
 
+#[cfg(test)]
 fn candidate_reason(rule: Rule, path: &Path) -> String {
-    if let Some((reason, _)) = costly_regeneration(rule, path) {
+    candidate_reason_with_env(rule, path, Path::new("/"), &rules::RuleEnv::empty())
+}
+
+fn candidate_reason_with_env(rule: Rule, path: &Path, home: &Path, env: &rules::RuleEnv) -> String {
+    if let Some((reason, _)) = costly_regeneration(rule, path, home, env) {
         reason.into()
-    } else if rule.id == "appcache" && is_service_worker_cache(path) {
+    } else if is_service_worker_cache(path) {
         "Service Worker CacheStorage needs explicit review; Deslop never selects it automatically."
             .into()
-    } else if rule.id == "pkg" && is_playwright_browsers(path) {
+    } else if rule.id == "pkg" && is_playwright_browsers_with_env(path, home, env) {
         "installed browser binaries for Playwright; re-download required".into()
     } else if rule.id == "pkg" && is_jetbrains_cache(path) {
         "IDE indexes rebuild slowly".into()
+    } else if rule.id == "review_dev" && path.ends_with("content_cache") {
+        "Google DriveFS content cache; may hold locally edited files waiting to upload. Review inside Google Drive before removing.".into()
+    } else if rule.id == "review_dev" && path.ends_with("Library/Developer/Xcode/Archives") {
+        "Xcode release archives and dSYM symbols; cannot be recovered if removed.".into()
     } else {
         rule.note.into()
     }
 }
 
+#[cfg(test)]
 fn candidate_restore(rule: Rule, path: &Path) -> Option<String> {
-    if let Some((_, restore)) = costly_regeneration(rule, path) {
+    candidate_restore_with_env(rule, path, Path::new("/"), &rules::RuleEnv::empty())
+}
+
+fn candidate_restore_with_env(
+    rule: Rule,
+    path: &Path,
+    home: &Path,
+    env: &rules::RuleEnv,
+) -> Option<String> {
+    if let Some((_, restore)) = costly_regeneration(rule, path, home, env) {
         Some(restore.into())
-    } else if rule.id == "pkg" && is_playwright_browsers(path) {
+    } else if rule.id == "pkg" && is_playwright_browsers_with_env(path, home, env) {
         Some("npx playwright install".into())
     } else if rule.id == "pkg" && is_jetbrains_cache(path) {
         Some("Reopen the JetBrains IDE; it rebuilds its indexes.".into())
@@ -1011,69 +1769,226 @@ fn candidate_restore(rule: Rule, path: &Path) -> Option<String> {
     }
 }
 
-fn executable_from_path(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path) {
-        let candidate = directory.join(program);
-        if candidate.is_file() {
-            if let Ok(canonical) = candidate.canonicalize() {
-                return Some(canonical);
+struct ResolvedExecutable {
+    invocation: PathBuf,
+    canonical: PathBuf,
+    identity: FileIdentity,
+}
+
+fn augmented_path(home: &Path) -> OsString {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    let mut push_if_missing = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty()
+            && !dirs.iter().any(|existing| existing == &dir)
+            && dir.is_dir()
+        {
+            dirs.push(dir);
+        }
+    };
+    #[cfg(target_os = "macos")]
+    {
+        for static_dir in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+        ] {
+            push_if_missing(PathBuf::from(static_dir));
+        }
+        for rel in [
+            ".local/bin",
+            ".cargo/bin",
+            "Library/pnpm",
+            ".bun/bin",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".nodenv/shims",
+            ".fnm/current/bin",
+            ".nvm/current/bin",
+        ] {
+            push_if_missing(home.join(rel));
+        }
+        let nvm_versions = home.join(".nvm/versions/node");
+        if let Ok(entries) = fs::read_dir(&nvm_versions) {
+            let mut versions: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+            versions.sort();
+            if let Some(latest) = versions.into_iter().next_back() {
+                push_if_missing(latest.join("bin"));
             }
         }
+        for sys_dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            push_if_missing(PathBuf::from(sys_dir));
+        }
+    }
+    #[cfg(windows)]
+    {
+        push_if_missing(home.join(".local/bin"));
+        push_if_missing(home.join(".cargo/bin"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            push_if_missing(PathBuf::from(local).join("pnpm"));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            push_if_missing(PathBuf::from(roaming).join("npm"));
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = &mut push_if_missing;
+        let _ = home;
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_executable(program: &str, path_env: &OsStr) -> Option<ResolvedExecutable> {
+    #[cfg(windows)]
+    let has_ext = Path::new(program).extension().is_some();
+    for directory in std::env::split_paths(path_env) {
         #[cfg(windows)]
-        {
-            let candidate = directory.join(format!("{program}.exe"));
-            if candidate.is_file() {
-                if let Ok(canonical) = candidate.canonicalize() {
-                    return Some(canonical);
-                }
+        let candidates: Vec<PathBuf> = if has_ext {
+            vec![directory.join(program)]
+        } else {
+            // Check .exe before .cmd/.bat and skip extensionless POSIX shims
+            // (e.g. npm/Corepack installs `pnpm` shell script beside `pnpm.cmd`).
+            vec![
+                directory.join(format!("{program}.exe")),
+                directory.join(format!("{program}.cmd")),
+                directory.join(format!("{program}.bat")),
+            ]
+        };
+        #[cfg(not(windows))]
+        let candidates = [directory.join(program)];
+        for candidate in candidates {
+            if !is_executable_file(&candidate) {
+                continue;
+            }
+            let Ok(canonical_raw) = candidate.canonicalize() else {
+                continue;
+            };
+            let Ok((canonical, meta)) = safe_metadata(&canonical_raw) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if let Ok(identity) = file_identity_from_path(&canonical, &meta) {
+                return Some(ResolvedExecutable {
+                    invocation: candidate,
+                    canonical,
+                    identity,
+                });
             }
         }
     }
     None
 }
 
-fn native_tool_snapshot(kind: NativeToolKind, home: &Path) -> Result<NativeToolSnapshot, String> {
-    let executable = executable_from_path(kind.program())
-        .ok_or_else(|| format!("{} is not installed", kind.program()))?;
-    let (canonical_executable, executable_meta) = safe_metadata(&executable)
-        .map_err(|error| format!("{} executable is not safe: {error}", kind.program()))?;
-    if !executable_meta.is_file() {
-        return Err(format!("{} executable is not a file", kind.program()));
+fn command_for_executable(invocation: &Path, path_env: &OsStr) -> Command {
+    #[cfg(windows)]
+    {
+        let is_batch = invocation
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+        if is_batch {
+            let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| OsString::from("cmd.exe"));
+            let mut command = Command::new(comspec);
+            command.args(["/d", "/c"]).arg(invocation);
+            command.env("PATH", path_env);
+            return command;
+        }
     }
-    let executable_identity = file_identity_from_path(&canonical_executable, &executable_meta)?;
-    let mut version_command = Command::new(&canonical_executable);
-    version_command.arg("--version");
-    let version_output = output_with_timeout(&mut version_command, EXTERNAL_PROBE_TIMEOUT)
-        .map_err(|_| format!("{} version check failed", kind.program()))?;
-    if !version_output.status.success() {
-        return Err(format!("{} version check failed", kind.program()));
-    }
-    let version = String::from_utf8(version_output.stdout)
-        .map_err(|_| format!("{} version output is not valid UTF-8", kind.program()))?
+    let mut command = Command::new(invocation);
+    command.env("PATH", path_env);
+    command
+}
+
+fn parse_scope_output_line(stdout: &str) -> Option<&str> {
+    // Tools such as Corepack or pnpm can emit an update/notice banner before
+    // the reported store path. Prefer the last non-empty path-like line.
+    let lines: Vec<&str> = stdout
         .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if version.is_empty() {
-        return Err(format!("{} version is unavailable", kind.program()));
-    }
-    let mut scope_command = Command::new(&canonical_executable);
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines
+        .iter()
+        .rev()
+        .copied()
+        .find(|line| {
+            line.starts_with('/')
+                || line.starts_with('~')
+                || line.starts_with("\\\\")
+                || (line.len() >= 3
+                    && line.as_bytes()[0].is_ascii_alphabetic()
+                    && line.as_bytes()[1] == b':'
+                    && matches!(line.as_bytes()[2], b'\\' | b'/'))
+        })
+        .or_else(|| lines.last().copied())
+}
+
+fn native_tool_snapshot_with_options(
+    kind: NativeToolKind,
+    home: &Path,
+    include_version: bool,
+) -> Result<NativeToolSnapshot, String> {
+    let path_env = augmented_path(home);
+    let resolved = resolve_executable(kind.program(), &path_env)
+        .ok_or_else(|| format!("{} is not installed", kind.program()))?;
+    let version = if include_version {
+        let mut version_command = command_for_executable(&resolved.invocation, &path_env);
+        version_command.arg("--version");
+        let version_output = output_with_timeout(&mut version_command, EXTERNAL_PROBE_TIMEOUT)
+            .map_err(|_| format!("{} version check failed", kind.program()))?;
+        if !version_output.status.success() {
+            return Err(format!("{} version check failed", kind.program()));
+        }
+        let parsed = String::from_utf8_lossy(&version_output.stdout)
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if parsed.is_empty() {
+            return Err(format!("{} version is unavailable", kind.program()));
+        }
+        parsed
+    } else {
+        String::new()
+    };
+    let mut scope_command = command_for_executable(&resolved.invocation, &path_env);
     scope_command.args(kind.scope_args());
     let scope_output = output_with_timeout(&mut scope_command, EXTERNAL_PROBE_TIMEOUT)
         .map_err(|_| format!("{} scope check failed", kind.label()))?;
     if !scope_output.status.success() {
         return Err(format!("{} scope check failed", kind.label()));
     }
-    let scope_raw = String::from_utf8(scope_output.stdout)
-        .map_err(|_| format!("{} scope output is not valid UTF-8", kind.label()))?;
-    let scope_text = scope_raw
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(str::trim)
+    let scope_raw = String::from_utf8_lossy(&scope_output.stdout);
+    let scope_text = parse_scope_output_line(&scope_raw)
         .ok_or_else(|| format!("{} did not report a cache scope", kind.label()))?;
-    let (scope, scope_meta) = safe_metadata(Path::new(scope_text))
+    let scope_path = expand_under_home(scope_text, home);
+    let (scope, scope_meta) = safe_metadata(&scope_path)
         .map_err(|error| format!("{} scope is not safe: {error}", kind.label()))?;
     if !scope.starts_with(home) || !scope_meta.is_dir() {
         return Err(format!(
@@ -1084,8 +1999,9 @@ fn native_tool_snapshot(kind: NativeToolKind, home: &Path) -> Result<NativeToolS
     let scope_identity = file_identity_from_path(&scope, &scope_meta)?;
     Ok(NativeToolSnapshot {
         kind,
-        executable: canonical_executable,
-        executable_identity,
+        invocation: resolved.invocation,
+        executable: resolved.canonical,
+        executable_identity: resolved.identity,
         scope,
         scope_identity,
         version,
@@ -1101,13 +2017,16 @@ fn add_native_tool_candidates(
         return;
     };
     for kind in [NativeToolKind::PnpmStorePrune, NativeToolKind::UvCachePrune] {
-        let Ok(native_tool) = native_tool_snapshot(kind, &state.home) else {
+        let Ok(native_tool) = native_tool_snapshot_with_options(kind, &state.home, true) else {
             continue;
         };
-        if candidates.values().any(|candidate| {
-            candidate.canonical_path == native_tool.scope
-                && candidate.action == ActionMethod::NativeTool
-        }) {
+        // Skip if ANY candidate (including an exact `Delete` cache rule such as
+        // `~/.cache/uv`) already owns the exact same canonical store path, so
+        // the `0 B` NativeTool never duplicates or evicts measured bytes.
+        if candidates
+            .values()
+            .any(|candidate| candidate.canonical_path == native_tool.scope)
+        {
             continue;
         }
         let id = state.next_id("candidate");
@@ -1121,6 +2040,7 @@ fn add_native_tool_candidates(
             required_probe: ProbeRequirement::Owner,
             native_tool: Some(native_tool.clone()),
             project_root: None,
+            project_git_root: None,
             project_artifact: None,
             canonical_path: native_tool.scope.clone(),
             identity: native_tool.scope_identity.clone(),
@@ -1141,7 +2061,7 @@ fn validate_native_tool(candidate: &CandidateInternal, home: &Path) -> Result<()
         .native_tool
         .as_ref()
         .ok_or("native tool snapshot is missing")?;
-    let current = native_tool_snapshot(expected.kind, home)?;
+    let current = native_tool_snapshot_with_options(expected.kind, home, false)?;
     if current.executable != expected.executable
         || current.executable_identity != expected.executable_identity
     {
@@ -1153,12 +2073,13 @@ fn validate_native_tool(candidate: &CandidateInternal, home: &Path) -> Result<()
     Ok(())
 }
 
-fn execute_native_tool(candidate: &CandidateInternal) -> Result<(), String> {
+fn execute_native_tool(candidate: &CandidateInternal, home: &Path) -> Result<(), String> {
     let native = candidate
         .native_tool
         .as_ref()
         .ok_or("native tool snapshot is missing")?;
-    let mut command = Command::new(&native.executable);
+    let path_env = augmented_path(home);
+    let mut command = command_for_executable(&native.invocation, &path_env);
     command.args(native.kind.execute_args());
     let output =
         output_with_timeout(&mut command, NATIVE_TOOL_TIMEOUT).map_err(|error| match error {
@@ -1172,7 +2093,10 @@ fn execute_native_tool(candidate: &CandidateInternal) -> Result<(), String> {
     } else {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(if detail.is_empty() {
-            format!("{} failed", native.kind.label())
+            match output.status.code() {
+                Some(code) => format!("{} failed (exit {code})", native.kind.label()),
+                None => format!("{} failed", native.kind.label()),
+            }
         } else {
             format!("{} failed: {detail}", native.kind.label())
         })
@@ -1212,28 +2136,46 @@ fn project_has_next_dependency(root: &Path) -> Result<bool, String> {
     }))
 }
 
-fn secured_git_command(root: &Path) -> Result<Command, String> {
-    let git = executable_from_path("git")
+fn secured_git_command(root: &Path, home: &Path) -> Result<Command, String> {
+    let path_env = augmented_path(home);
+    let git = resolve_executable("git", &path_env)
         .ok_or("git is unavailable; project artifact cleanup is disabled")?;
-    let mut command = Command::new(git);
-    // Do not inherit a caller's GIT_DIR/GIT_WORK_TREE/config redirects. The
-    // repository itself may still be a worktree, but its resolved top level
-    // must equal the selected project root before any tracked-file query.
+    let mut command = Command::new(&git.invocation);
+    // Do not inherit GIT_DIR/GIT_WORK_TREE or global config redirects, while
+    // retaining the minimal OS environment required for git/xcrun/MSYS2.
     command.env_clear();
+    command.env("PATH", &path_env);
     command.env("LC_ALL", "C");
     command.env("GIT_CONFIG_NOSYSTEM", "1");
-    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    #[cfg(windows)]
+    {
+        command.env("GIT_CONFIG_GLOBAL", "NUL");
+        for key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for key in ["DEVELOPER_DIR", "HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
     command.arg("--no-optional-locks").arg("-C").arg(root);
     Ok(command)
 }
 
-fn verified_git_project_root(root: &Path) -> Result<(), String> {
-    let mut command = secured_git_command(root)?;
+fn find_git_toplevel(dir: &Path, home: &Path) -> Result<Option<PathBuf>, String> {
+    let mut command = secured_git_command(dir, home)?;
     command.args(["rev-parse", "--show-toplevel"]);
     let output = output_with_timeout(&mut command, EXTERNAL_PROBE_TIMEOUT)
         .map_err(|_| "project Git root check timed out or failed".to_string())?;
     if !output.status.success() {
-        return Err("selected root is not a verifiable Git project".into());
+        return Ok(None);
     }
     let reported = String::from_utf8(output.stdout)
         .map_err(|_| "Git root output is invalid".to_string())?
@@ -1242,19 +2184,27 @@ fn verified_git_project_root(root: &Path) -> Result<(), String> {
         .unwrap_or_default()
         .trim()
         .to_string();
+    if reported.is_empty() {
+        return Ok(None);
+    }
     let (canonical, meta) = safe_metadata(Path::new(&reported))
         .map_err(|_| "Git reported an unsafe project root".to_string())?;
-    if !meta.is_dir() || canonical != root {
-        return Err("Git configuration resolves outside the selected project root".into());
+    // Allow monorepo subdirectories where the Git root is an ancestor of `dir`.
+    if !meta.is_dir() || !dir.starts_with(&canonical) || !canonical.starts_with(home) {
+        return Err("Git configuration resolves outside the safe HOME boundary".into());
     }
-    Ok(())
+    Ok(Some(canonical))
 }
 
-fn project_artifact_has_tracked_files(root: &Path, artifact: &Path) -> Result<bool, String> {
+fn project_artifact_has_tracked_files(
+    git_toplevel: &Path,
+    artifact: &Path,
+    home: &Path,
+) -> Result<bool, String> {
     let relative = artifact
-        .strip_prefix(root)
-        .map_err(|_| "artifact escaped the selected project root")?;
-    let mut command = secured_git_command(root)?;
+        .strip_prefix(git_toplevel)
+        .map_err(|_| "artifact escaped the Git repository root")?;
+    let mut command = secured_git_command(git_toplevel, home)?;
     command
         .arg("ls-files")
         .arg("--full-name")
@@ -1268,63 +2218,126 @@ fn project_artifact_has_tracked_files(root: &Path, artifact: &Path) -> Result<bo
     Ok(!output.stdout.is_empty())
 }
 
-fn is_project_protected_name(name: &str) -> bool {
-    name == ".git"
-        || name == ".env"
-        || name.starts_with(".env.")
-        || name.eq_ignore_ascii_case("id_rsa")
-        || name.eq_ignore_ascii_case("credentials.json")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
+fn is_top_level_artifact_env(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".env")
+        || name.eq_ignore_ascii_case(".env.local")
+        || name.eq_ignore_ascii_case(".env.production")
 }
 
 fn inspect_project_artifact(
-    root: &Path,
+    git_toplevel: Option<&Path>,
     artifact: &Path,
+    home: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<ProjectArtifactInspection, String> {
-    const MAX_PROJECT_ARTIFACT_ENTRIES: usize = 50_000;
-    if project_artifact_has_tracked_files(root, artifact)? {
-        return Err("artifact contains Git-tracked files".into());
+    if let Some(toplevel) = git_toplevel {
+        if project_artifact_has_tracked_files(toplevel, artifact, home)? {
+            return Err("artifact contains Git-tracked files".into());
+        }
     }
-    let mut pending = vec![artifact.to_path_buf()];
+    let mut pending = vec![(artifact.to_path_buf(), 0usize)];
     let mut visited = 0usize;
     let mut newest_modified = UNIX_EPOCH;
-    while let Some(current) = pending.pop() {
+    while let Some((current, depth)) = pending.pop() {
         visited += 1;
-        if visited > MAX_PROJECT_ARTIFACT_ENTRIES {
-            return Err("artifact protection check exceeded its bounded budget".into());
+        if visited % 1024 == 0 && cancelled.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
         }
-        let metadata = fs::symlink_metadata(&current)
-            .map_err(|_| "artifact protection check could not read a path".to_string())?;
-        if metadata.file_type().is_symlink() {
-            return Err("artifact contains a symbolic link".into());
-        }
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
         if let Ok(modified) = metadata.modified() {
             newest_modified = newest_modified.max(modified);
+        }
+        // Internal symlinks (e.g. `node_modules/.bin/*` and pnpm layouts) are
+        // allowed because deletion unlinks the link without traversing targets.
+        if metadata.file_type().is_symlink() {
+            continue;
         }
         let name = current
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if current != artifact && is_project_protected_name(name) {
-            return Err("artifact contains a protected file or nested repository marker".into());
+        if depth > 0 && name.eq_ignore_ascii_case(".git") {
+            return Err("artifact contains a nested .git repository marker".into());
+        }
+        if depth == 1 && is_top_level_artifact_env(name) {
+            return Err("artifact contains a top-level .env file".into());
         }
         if metadata.is_dir() {
-            let entries = fs::read_dir(&current).map_err(|_| {
-                "artifact protection check could not enumerate a directory".to_string()
-            })?;
-            for entry in entries {
-                pending.push(
-                    entry
-                        .map_err(|_| {
-                            "artifact protection check found an unreadable entry".to_string()
-                        })?
-                        .path(),
-                );
+            let Ok(entries) = fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                pending.push((entry.path(), depth + 1));
             }
         }
     }
     Ok(ProjectArtifactInspection { newest_modified })
+}
+
+fn should_skip_project_search_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".next"
+            | ".venv"
+            | "venv"
+            | "vendor"
+            | ".pnpm-store"
+            | "dist"
+            | "build"
+            | "Library"
+            | ".Trash"
+    )
+}
+
+fn discover_project_dirs(
+    root: &Path,
+    home: &Path,
+    cancelled: &AtomicBool,
+) -> Result<Vec<PathBuf>, String> {
+    const MAX_PROJECT_DISCOVERY_DEPTH: usize = 4;
+    let mut found = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited % 128 == 0 && cancelled.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        if !dir.starts_with(home) || is_protected(&dir) {
+            continue;
+        }
+        if project_marker(&dir, "package.json") || project_marker(&dir, "Cargo.toml") {
+            found.push(dir.clone());
+        }
+        if depth >= MAX_PROJECT_DISCOVERY_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_str().is_some_and(should_skip_project_search_dir) {
+                continue;
+            }
+            queue.push_back((entry.path(), depth + 1));
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 fn add_project_artifact_candidates(
@@ -1332,79 +2345,177 @@ fn add_project_artifact_candidates(
     snapshot_id: &str,
     roots: &[PathBuf],
     candidates: &mut BTreeMap<String, CandidateInternal>,
-) {
+    skipped_roots: &mut Vec<String>,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     let Some(rule) = rule_for_id("project") else {
-        return;
+        return Ok(());
     };
+    let mut git_cache = BTreeMap::<PathBuf, Option<PathBuf>>::new();
     for requested_root in roots {
-        let Ok((root, root_meta)) = safe_metadata(requested_root) else {
-            continue;
+        let (base_root, root_meta) = match safe_metadata(requested_root) {
+            Ok(pair) => pair,
+            Err(err) => {
+                skipped_roots.push(format!("{}: {err}", requested_root.display()));
+                continue;
+            }
         };
-        if !root_meta.is_dir() || !root.starts_with(&state.home) || is_protected(&root) {
+        if !root_meta.is_dir() || !base_root.starts_with(&state.home) || is_protected(&base_root) {
+            skipped_roots.push(format!(
+                "{}: outside HOME, protected, or not a directory",
+                requested_root.display()
+            ));
             continue;
         }
-        if verified_git_project_root(&root).is_err() {
-            continue;
+        let project_dirs = discover_project_dirs(&base_root, &state.home, cancelled)?;
+        let before_candidates = candidates.len();
+        let before_skipped = skipped_roots.len();
+        for root in project_dirs {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("scan cancelled".into());
+            }
+            let git_toplevel = if let Some(cached) = git_cache
+                .iter()
+                .find_map(|(k, v)| root.starts_with(k).then(|| v.clone()))
+            {
+                cached
+            } else {
+                match find_git_toplevel(&root, &state.home) {
+                    Ok(Some(toplevel)) => {
+                        git_cache.insert(toplevel.clone(), Some(toplevel.clone()));
+                        Some(toplevel)
+                    }
+                    Ok(None) => {
+                        git_cache.insert(root.clone(), None);
+                        None
+                    }
+                    Err(err) => {
+                        skipped_roots.push(format!("{}: {err}", root.display()));
+                        continue;
+                    }
+                }
+            };
+            let is_node = project_marker(&root, "package.json");
+            let is_rust = project_marker(&root, "Cargo.toml");
+            let is_next = is_node && project_has_next_dependency(&root).unwrap_or(false);
+            for kind in [
+                ProjectArtifactKind::NodeModules,
+                ProjectArtifactKind::CargoTarget,
+                ProjectArtifactKind::NextBuild,
+            ] {
+                let context_matches = match kind {
+                    ProjectArtifactKind::NodeModules => is_node,
+                    ProjectArtifactKind::CargoTarget => is_rust,
+                    ProjectArtifactKind::NextBuild => is_next,
+                };
+                if !context_matches {
+                    continue;
+                }
+                let path = root.join(kind.directory());
+                if let Err(err) = fs::symlink_metadata(&path) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        skipped_roots.push(format!("{}: {err}", path.display()));
+                    }
+                    continue;
+                }
+                let (canonical_path, metadata) = match safe_metadata(&path) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        skipped_roots.push(format!("{}: skipped ({err})", path.display()));
+                        continue;
+                    }
+                };
+                if !metadata.is_dir()
+                    || !canonical_path.starts_with(&root)
+                    || canonical_path == root
+                {
+                    skipped_roots.push(format!(
+                        "{}: skipped (not a directory inside project)",
+                        path.display()
+                    ));
+                    continue;
+                }
+                if candidates
+                    .values()
+                    .any(|existing| existing.canonical_path == canonical_path)
+                {
+                    continue;
+                }
+                let inspection = match inspect_project_artifact(
+                    git_toplevel.as_deref(),
+                    &canonical_path,
+                    &state.home,
+                    cancelled,
+                ) {
+                    Ok(inspection) => inspection,
+                    Err(err) if err == "scan cancelled" => return Err(err),
+                    Err(err) => {
+                        skipped_roots.push(format!("{}: skipped ({err})", path.display()));
+                        continue;
+                    }
+                };
+                let identity = match file_identity_from_path(&canonical_path, &metadata) {
+                    Ok(identity) => identity,
+                    Err(err) => {
+                        skipped_roots.push(format!("{}: skipped ({err})", path.display()));
+                        continue;
+                    }
+                };
+                let recent = current_unix_seconds().saturating_sub(
+                    inspection
+                        .newest_modified
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                ) < 7 * 24 * 60 * 60;
+                let has_git = git_toplevel.is_some();
+                let tier = if !has_git || recent {
+                    Tier::Yellow
+                } else {
+                    Tier::Green
+                };
+                let reason = if !has_git {
+                    "Selected project is not inside a Git repository; verify no custom files live in this artifact before deleting.".into()
+                } else if recent {
+                    "This selected project artifact changed in the last 7 days, so it requires explicit review.".into()
+                } else {
+                    "Confirmed project build artifact under a selected Git project root.".into()
+                };
+                let id = state.next_id("candidate");
+                candidates.insert(
+                    id.clone(),
+                    CandidateInternal {
+                        id,
+                        snapshot_id: snapshot_id.into(),
+                        rule_id: rule.id.into(),
+                        owner: kind.owner().into(),
+                        tier,
+                        action: ActionMethod::Delete,
+                        required_probe: ProbeRequirement::Owner,
+                        native_tool: None,
+                        project_root: Some(root.clone()),
+                        project_git_root: git_toplevel.clone(),
+                        project_artifact: Some(kind),
+                        canonical_path,
+                        identity,
+                        size: 0,
+                        size_known: false,
+                        reason,
+                        scope: format!("Selected project root: {}", root.display()),
+                        restore: Some(kind.restore().into()),
+                        policy_fingerprint: POLICY_FINGERPRINT.into(),
+                    },
+                );
+            }
         }
-        let is_node = project_marker(&root, "package.json");
-        let is_rust = project_marker(&root, "Cargo.toml");
-        let is_next = is_node && project_has_next_dependency(&root).unwrap_or(false);
-        for kind in [
-            ProjectArtifactKind::NodeModules,
-            ProjectArtifactKind::CargoTarget,
-            ProjectArtifactKind::NextBuild,
-        ] {
-            let context_matches = match kind {
-                ProjectArtifactKind::NodeModules => is_node,
-                ProjectArtifactKind::CargoTarget => is_rust,
-                ProjectArtifactKind::NextBuild => is_next,
-            };
-            if !context_matches {
-                continue;
-            }
-            let path = root.join(kind.directory());
-            let Ok((canonical_path, metadata)) = safe_metadata(&path) else {
-                continue;
-            };
-            if !metadata.is_dir() || !canonical_path.starts_with(&root) || canonical_path == root {
-                continue;
-            }
-            let Ok(inspection) = inspect_project_artifact(&root, &canonical_path) else {
-                continue;
-            };
-            let Ok(identity) = file_identity_from_path(&canonical_path, &metadata) else {
-                continue;
-            };
-            let recent = current_unix_seconds().saturating_sub(
-                inspection
-                    .newest_modified
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            ) < 7 * 24 * 60 * 60;
-            let id = state.next_id("candidate");
-            candidates.insert(id.clone(), CandidateInternal {
-                id,
-                snapshot_id: snapshot_id.into(),
-                rule_id: rule.id.into(),
-                owner: kind.owner().into(),
-                tier: if recent { Tier::Yellow } else { Tier::Green },
-                action: ActionMethod::Delete,
-                required_probe: ProbeRequirement::Owner,
-                native_tool: None,
-                project_root: Some(root.clone()),
-                project_artifact: Some(kind),
-                canonical_path,
-                identity,
-                size: 0,
-                size_known: false,
-                reason: if recent { "This selected project artifact changed in the last 7 days, so it requires explicit review.".into() } else { "Confirmed project build artifact under a selected Git project root.".into() },
-                scope: format!("Selected project root: {}", root.display()),
-                restore: Some(kind.restore().into()),
-                policy_fingerprint: POLICY_FINGERPRINT.into(),
-            });
+        if candidates.len() == before_candidates && skipped_roots.len() == before_skipped {
+            skipped_roots.push(format!(
+                "{}: no node_modules, target, or Next.js .next artifacts found",
+                requested_root.display()
+            ));
         }
     }
+    Ok(())
 }
 
 fn validate_project_artifact(candidate: &CandidateInternal, home: &Path) -> Result<(), String> {
@@ -1419,12 +2530,23 @@ fn validate_project_artifact(candidate: &CandidateInternal, home: &Path) -> Resu
     if !meta.is_dir() || canonical_root != *root || !root.starts_with(home) {
         return Err("selected project root changed since review".into());
     }
-    verified_git_project_root(root)?;
+    if let Some(expected_git) = &candidate.project_git_root {
+        let current_git = find_git_toplevel(root, home)?;
+        if current_git.as_deref() != Some(expected_git.as_path()) {
+            return Err("Git repository root changed since review".into());
+        }
+    }
     let expected = root.join(kind.directory());
     if expected != candidate.canonical_path {
         return Err("project artifact scope changed since review".into());
     }
-    inspect_project_artifact(root, &candidate.canonical_path)?;
+    let never_cancelled = AtomicBool::new(false);
+    inspect_project_artifact(
+        candidate.project_git_root.as_deref(),
+        &candidate.canonical_path,
+        home,
+        &never_cancelled,
+    )?;
     Ok(())
 }
 
@@ -1599,9 +2721,16 @@ fn cleanup_breakdown_snapshot(
     skipped_roots: &[String],
     measurement_partial: bool,
 ) -> CleanupBreakdownSnapshot {
+    // Candidates were just canonicalized and policy-checked during discovery;
+    // skip redundant filesystem re-validation here (preflight and clean still
+    // revalidate every candidate at the action boundary).
     let mut selected: Vec<&CandidateInternal> = candidates
         .values()
-        .filter(|candidate| validate_candidate(candidate, home).is_ok())
+        .filter(|candidate| {
+            candidate.policy_fingerprint == POLICY_FINGERPRINT
+                && candidate.canonical_path.starts_with(home)
+                && !is_protected(&candidate.canonical_path)
+        })
         .collect();
     let invalid_candidates = candidates.len().saturating_sub(selected.len());
     selected.sort_by(|left, right| {
@@ -1610,6 +2739,10 @@ fn cleanup_breakdown_snapshot(
             .count()
             .cmp(&right.canonical_path.components().count())
             .then_with(|| left.canonical_path.cmp(&right.canonical_path))
+            .then_with(|| {
+                (left.action != ActionMethod::Delete).cmp(&(right.action != ActionMethod::Delete))
+            })
+            .then_with(|| right.size.cmp(&left.size))
     });
     let mut accepted_roots = Vec::<&CandidateInternal>::new();
     for candidate in selected {
@@ -1674,37 +2807,72 @@ where
     F: FnMut(usize, usize, String),
 {
     let snapshot_id = state.next_id("snapshot");
-    let (validated_roots, skipped_roots) = canonical_roots(roots, &state.home); // root input is validated but is not a delete authority except in explicit project-artifact mode.
     let wanted: Option<BTreeSet<String>> = only.map(|items| items.into_iter().collect());
+    let run_project_scan = wanted
+        .as_ref()
+        .is_some_and(|items| items.contains("project"))
+        && rule_for_id("project")
+            .is_some_and(|rule| rule.supported_on.contains(&current_platform()));
+    // Root input is only a delete/scan authority in explicit project-artifact
+    // mode; do not validate unrelated default_roots on exact-rule home scans.
+    let (validated_roots, mut skipped_roots) = if run_project_scan {
+        canonical_roots(roots, &state.home)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut candidates = BTreeMap::new();
+    let mut denied_set = BTreeSet::new();
     let selected_rules: Vec<Rule> = RULES
         .iter()
         .copied()
         .filter(|rule| rule.supported_on.contains(&current_platform()))
+        .filter(|rule| rule.id != "project" || run_project_scan)
         .filter(|rule| wanted.as_ref().is_none_or(|items| items.contains(rule.id)))
         .collect();
+    let run_pkg_native = selected_rules.iter().any(|rule| rule.id == "pkg");
     let total_rules = selected_rules.len();
     for (index, rule) in selected_rules.into_iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
         progress(index, total_rules, format!("Scanning {}", rule.title));
-        for path in rules::paths_for(rule.id, &state.home) {
+        let discovered = rules::paths_for_with_env(rule.id, &state.home, &state.env);
+        for denied_path in discovered.denied {
+            let display = denied_path.display().to_string();
+            denied_set.insert(display.clone());
+            let note = format!("{display}: permission denied (Full Disk Access may be required)");
+            if !skipped_roots.contains(&note) {
+                skipped_roots.push(note);
+            }
+        }
+        for path in discovered.paths {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("scan cancelled".into());
             }
-            add_candidate(state, &snapshot_id, rule, path, &mut candidates);
+            add_candidate_with_skipped(
+                state,
+                &snapshot_id,
+                rule,
+                path,
+                &mut candidates,
+                &mut skipped_roots,
+                &mut denied_set,
+            );
         }
         progress(index + 1, total_rules, format!("Scanned {}", rule.title));
     }
-    if wanted.as_ref().is_none_or(|items| items.contains("pkg")) {
+    if run_pkg_native {
         add_native_tool_candidates(state, &snapshot_id, &mut candidates);
     }
-    if wanted
-        .as_ref()
-        .is_some_and(|items| items.contains("project"))
-    {
-        add_project_artifact_candidates(state, &snapshot_id, &validated_roots, &mut candidates);
+    if run_project_scan {
+        add_project_artifact_candidates(
+            state,
+            &snapshot_id,
+            &validated_roots,
+            &mut candidates,
+            &mut skipped_roots,
+            cancelled,
+        )?;
     }
     let measurement_partial = assign_candidate_measurements(&mut candidates, cancelled)?;
     let mut categories = Vec::new();
@@ -1744,12 +2912,7 @@ where
                 };
                 categories.push(Category {
                     id: format!("project:{}", root.display()),
-                    title: format!(
-                        "Project artifacts — {}",
-                        root.file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("selected project")
-                    ),
+                    title: format!("Project artifacts — {}", format_project_label(&root)),
                     tier,
                     note: rule.note.into(),
                     manual: rule.restore.map(str::to_string),
@@ -1787,6 +2950,18 @@ where
             });
         }
     }
+    let fda = probe_full_disk_access(&state.home);
+    if !run_project_scan {
+        for denied_path in &fda.denied_paths {
+            denied_set.insert(denied_path.clone());
+            let note =
+                format!("{denied_path}: permission denied (Full Disk Access may be required)");
+            if !skipped_roots.contains(&note) {
+                skipped_roots.push(note);
+            }
+        }
+    }
+    let denied_paths: Vec<String> = denied_set.into_iter().collect();
     let breakdown = cleanup_breakdown_snapshot(
         &snapshot_id,
         &state.home,
@@ -1802,42 +2977,102 @@ where
         policy_fingerprint: POLICY_FINGERPRINT.into(),
         categories,
         skipped_roots,
+        denied_paths,
+        full_disk_access: fda.state,
         breakdown,
     })
 }
 
-fn validate_candidate(candidate: &CandidateInternal, home: &Path) -> Result<(), String> {
-    if candidate.policy_fingerprint != POLICY_FINGERPRINT {
-        return Err("policy changed since scan".into());
-    }
-    if candidate.snapshot_id.is_empty() || candidate.rule_id.is_empty() {
-        return Err("invalid snapshot candidate".into());
-    }
-    let (canonical, meta) = safe_metadata(&candidate.canonical_path)?;
-    if canonical != candidate.canonical_path {
-        return Err("path changed since scan".into());
-    }
-    if !canonical.starts_with(home) || is_protected(&canonical) {
-        return Err("outside safe HOME policy or protected".into());
-    }
-    let name = canonical
+fn format_project_label(root: &Path) -> String {
+    let base = root
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    if is_never_name(name) {
-        return Err("protected name".into());
+        .unwrap_or("selected project");
+    let generic = matches!(
+        base,
+        "app" | "src-tauri" | "web" | "landing" | "frontend" | "backend" | "client" | "server"
+    );
+    if generic {
+        if let Some(parent) = root
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        {
+            return format!("{parent} / {base}");
+        }
     }
-    let current = file_identity_from_path(&canonical, &meta)?;
+    base.to_string()
+}
+
+fn validate_candidate_classified(
+    candidate: &CandidateInternal,
+    home: &Path,
+) -> Result<(), ValidationError> {
+    if candidate.policy_fingerprint != POLICY_FINGERPRINT {
+        return Err(ValidationError::new(
+            "identity_or_scope_changed",
+            "policy changed since scan",
+        ));
+    }
+    if candidate.snapshot_id.is_empty() || candidate.rule_id.is_empty() {
+        return Err(ValidationError::new(
+            "identity_or_scope_changed",
+            "invalid snapshot candidate",
+        ));
+    }
+    let (canonical, meta) = safe_metadata_typed(&candidate.canonical_path)?;
+    if canonical != candidate.canonical_path {
+        return Err(ValidationError::new(
+            "identity_or_scope_changed",
+            "path changed since scan",
+        ));
+    }
+    if !canonical.starts_with(home) || is_protected(&canonical) {
+        return Err(ValidationError::new(
+            "identity_or_scope_changed",
+            "outside safe HOME policy or protected",
+        ));
+    }
+    if canonical.file_name().is_none_or(is_never_os_name) {
+        return Err(ValidationError::new(
+            "identity_or_scope_changed",
+            "protected name",
+        ));
+    }
+    let current = file_identity_from_path(&canonical, &meta)
+        .map_err(|detail| ValidationError::new("identity_or_scope_changed", detail))?;
     if current != candidate.identity {
-        return Err("file identity changed since scan".into());
+        return Err(ValidationError::new(
+            "identity_or_scope_changed",
+            "file identity changed since scan",
+        ));
     }
     if candidate.action == ActionMethod::NativeTool {
-        validate_native_tool(candidate, home)?;
+        validate_native_tool(candidate, home)
+            .map_err(|detail| ValidationError::new("tool_unavailable", detail))?;
     }
     if candidate.project_root.is_some() {
-        validate_project_artifact(candidate, home)?;
+        validate_project_artifact(candidate, home).map_err(|detail| {
+            let lower = detail.to_ascii_lowercase();
+            let code =
+                if lower.contains("symlink") || lower.contains("limit") || lower.contains("exceed")
+                {
+                    "project_limit_or_symlink"
+                } else if lower.contains("permission") || lower.contains("denied") {
+                    "permission_denied"
+                } else if lower.contains("not found") || lower.contains("no such file") {
+                    "not_found"
+                } else {
+                    "identity_or_scope_changed"
+                };
+            ValidationError::new(code, detail)
+        })?;
     }
     Ok(())
+}
+
+fn validate_candidate(candidate: &CandidateInternal, home: &Path) -> Result<(), String> {
+    validate_candidate_classified(candidate, home).map_err(|error| error.detail)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1865,239 +3100,666 @@ trait SafetyProbe {
     fn allocated_bytes(&self, path: &Path) -> Option<u64> {
         du_bytes(path)
     }
+    /// Clears cached process/lock snapshots before a fresh final admission
+    /// check at the deletion boundary (e.g. after a slow `du` measurement).
+    fn invalidate_process_cache(&self) {}
 }
 
-struct SystemSafetyProbe;
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcessEntry {
+    uid: u32,
+    pid: u32,
+    comm_path: String,
+    comm_name: String,
+}
 
-/// Process names whose presence means the owner may be writing the cache.
-/// Generic runtimes (`node`, `python`, `python3`) are deliberately absent:
-/// a developer almost always has one running (Claude Code, language servers)
-/// and that says nothing about a content-addressed package cache (F-02).
+#[cfg(unix)]
+#[derive(Default)]
+struct UnixProbeCache {
+    snapshot: Option<Result<Vec<ProcessEntry>, (&'static str, String)>>,
+    owners: BTreeMap<String, ProbeState>,
+    locks: BTreeMap<(String, PathBuf), ProbeState>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WindowsProbeCache {
+    images: Option<Result<BTreeSet<String>, (&'static str, String)>>,
+    owners: BTreeMap<String, ProbeState>,
+}
+
+struct SystemSafetyProbe {
+    #[cfg(unix)]
+    cache: Mutex<UnixProbeCache>,
+    #[cfg(windows)]
+    cache: Mutex<WindowsProbeCache>,
+}
+
+impl SystemSafetyProbe {
+    fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            cache: Mutex::new(UnixProbeCache::default()),
+            #[cfg(windows)]
+            cache: Mutex::new(WindowsProbeCache::default()),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn local_hostname() -> Option<String> {
+    static HOST: OnceLock<Option<String>> = OnceLock::new();
+    HOST.get_or_init(|| {
+        extern "C" {
+            fn gethostname(name: *mut std::ffi::c_char, namelen: usize) -> std::ffi::c_int;
+        }
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid writable memory of `buf.len()` bytes.
+        let rc = unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    })
+    .clone()
+}
+
+#[cfg(unix)]
+fn hosts_match(lock_host: &str, local_host: &str) -> bool {
+    let normalize = |value: &str| {
+        let lower = value.trim().to_ascii_lowercase();
+        lower.strip_suffix(".local").unwrap_or(&lower).to_string()
+    };
+    let a = normalize(lock_host);
+    let b = normalize(local_host);
+    !a.is_empty() && a == b
+}
+
+#[cfg(unix)]
+fn parse_ps_output(stdout: &str) -> Vec<ProcessEntry> {
+    let mut entries = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((uid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((pid_str, comm_raw)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let (Ok(uid), Ok(pid)) = (uid_str.parse::<u32>(), pid_str.parse::<u32>()) else {
+            continue;
+        };
+        let comm_path = comm_raw.trim().to_string();
+        if comm_path.is_empty() {
+            continue;
+        }
+        let comm_name = Path::new(&comm_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&comm_path)
+            .to_string();
+        entries.push(ProcessEntry {
+            uid,
+            pid,
+            comm_path,
+            comm_name,
+        });
+    }
+    entries
+}
+
+#[cfg(unix)]
+fn capture_process_snapshot() -> Result<Vec<ProcessEntry>, (&'static str, String)> {
+    #[cfg(target_os = "macos")]
+    let ps_bin = "/bin/ps";
+    #[cfg(not(target_os = "macos"))]
+    let ps_bin = "ps";
+    let mut command = Command::new(ps_bin);
+    command.args(["-axo", "uid=,pid=,comm="]);
+    match output_with_timeout(&mut command, EXTERNAL_PROBE_TIMEOUT) {
+        Ok(output) if output.status.success() => {
+            Ok(parse_ps_output(&String::from_utf8_lossy(&output.stdout)))
+        }
+        Ok(_) => Err((
+            "process_probe_unavailable",
+            "process table snapshot returned an unexpected status".into(),
+        )),
+        Err(MeasurementCommandError::TimedOut) => Err((
+            "process_probe_timeout",
+            "process table snapshot timed out".into(),
+        )),
+        Err(MeasurementCommandError::Failed) => Err((
+            "process_probe_unavailable",
+            "process table snapshot is unavailable".into(),
+        )),
+    }
+}
+
+#[derive(Clone, Copy)]
 #[cfg_attr(windows, allow(dead_code))]
-fn process_names_for_owner(owner: &str) -> Vec<&'static str> {
+enum OwnerMatcher {
+    ExactName(&'static str),
+    PathContains(&'static str),
+    NamePrefix(&'static str),
+}
+
+/// Exact-string and path-based process matchers (never regex, so names like
+/// `Browser Helper (Aperitif Renderer)` and `zoom.us` match literally).
+/// Generic runtimes (`node`, `python`, `python3`, `ruby`) are absent.
+#[cfg_attr(windows, allow(dead_code))]
+fn process_matchers_for_owner(owner: &str) -> Vec<OwnerMatcher> {
+    use OwnerMatcher::{ExactName as Name, NamePrefix as Prefix, PathContains as Path};
     match owner {
         "Cursor" => vec![
-            "Cursor",
-            "Cursor Helper",
-            "Cursor Helper (Renderer)",
-            "Cursor Helper (GPU)",
+            Name("Cursor"),
+            Name("Cursor Helper"),
+            Name("Cursor Helper (Renderer)"),
+            Name("Cursor Helper (GPU)"),
+            Name("Cursor Helper (Plugin)"),
         ],
         "Code" => vec![
-            "Code",
-            "Code Helper",
-            "Code Helper (Renderer)",
-            "Code Helper (GPU)",
+            Name("Code"),
+            Name("Code Helper"),
+            Name("Code Helper (Renderer)"),
+            Name("Code Helper (GPU)"),
+            Name("Code Helper (Plugin)"),
         ],
-        "Code - Insiders" => vec!["Code - Insiders", "Code - Insiders Helper"],
+        "Code - Insiders" => vec![
+            Name("Code - Insiders"),
+            Name("Code - Insiders Helper"),
+            Name("Code - Insiders Helper (Renderer)"),
+            Name("Code - Insiders Helper (GPU)"),
+        ],
+        "Windsurf" => vec![
+            Name("Windsurf"),
+            Name("Windsurf Helper"),
+            Name("Windsurf Helper (Renderer)"),
+            Name("Windsurf Helper (GPU)"),
+        ],
+        "Antigravity" => vec![
+            Name("Antigravity"),
+            Name("Antigravity Helper"),
+            Name("Antigravity Helper (Renderer)"),
+            Name("Antigravity Helper (GPU)"),
+        ],
+        "Zed" => vec![Name("zed"), Name("Zed")],
         "Slack" => vec![
-            "Slack",
-            "Slack Helper",
-            "Slack Helper (Renderer)",
-            "Slack Helper (GPU)",
+            Name("Slack"),
+            Name("Slack Helper"),
+            Name("Slack Helper (Renderer)"),
+            Name("Slack Helper (GPU)"),
         ],
-        "Figma" => vec!["Figma", "Figma Helper", "Figma Helper (Renderer)"],
+        "Figma" => vec![
+            Name("Figma"),
+            Name("Figma Helper"),
+            Name("Figma Helper (Renderer)"),
+            Name("Figma Helper (GPU)"),
+        ],
+        // Scope shared `Browser Helper (Aperitif*)` processes by app bundle so
+        // Dia never blocks Arc and vice versa.
+        "Dia" => vec![Name("Dia"), Path("/Dia.app/Contents/")],
         "Arc" => vec![
-            "Arc",
-            "Arc Helper",
-            "Arc Helper (Renderer)",
-            "Arc Helper (GPU)",
+            Name("Arc"),
+            Name("Arc Helper"),
+            Name("Arc Helper (Renderer)"),
+            Name("Arc Helper (GPU)"),
+            Path("/Arc.app/Contents/"),
         ],
-        "Claude" => vec!["Claude", "Claude Helper", "claude"],
-        "Codex" => vec!["Codex", "Codex Helper", "codex"],
-        "ChatGPT" => vec!["ChatGPT", "ChatGPT Helper"],
-        "Lark" => vec!["Lark", "Lark Helper"],
+        "Claude Desktop" => vec![
+            Name("Claude"),
+            Name("Claude Helper"),
+            Name("Claude Helper (Renderer)"),
+            Name("Claude Helper (GPU)"),
+            Path("/Claude.app/Contents/"),
+        ],
+        "Claude Code" => vec![Name("claude")],
+        "Codex Desktop" => vec![
+            Name("Codex"),
+            Name("Codex Helper"),
+            Name("Codex Helper (Renderer)"),
+            Name("Codex Helper (GPU)"),
+            Path("/Codex.app/Contents/"),
+        ],
+        "Codex CLI" => vec![Name("codex")],
+        "ChatGPT" => vec![Name("ChatGPT"), Name("ChatGPT Helper")],
+        "Lark" => vec![
+            Name("Lark"),
+            Name("Lark Helper"),
+            Name("Lark Helper (Renderer)"),
+        ],
         "Xcode" => vec![
-            "Xcode",
-            "xcodebuild",
-            "xctest",
-            "XCTRunner",
-            "XCBBuildService",
-            "swift-frontend",
+            Name("Xcode"),
+            Name("xcodebuild"),
+            Name("xctest"),
+            Name("XCTRunner"),
+            Name("XCBBuildService"),
+            Name("swift-frontend"),
         ],
+        "CoreSimulator" => vec![
+            Name("Simulator"),
+            Name("CoreSimulatorService"),
+            Name("simctl"),
+        ],
+        "Xcode DeviceSupport" => vec![Name("Xcode"), Name("devicectl")],
         "Discord" => vec![
-            "Discord",
-            "Discord Helper",
-            "Discord Helper (Renderer)",
-            "Discord Helper (GPU)",
+            Name("Discord"),
+            Name("Discord Helper"),
+            Name("Discord Helper (Renderer)"),
+            Name("Discord Helper (GPU)"),
         ],
-        "Zoom" => vec!["zoom.us"],
-        "Telegram" => vec!["Telegram"],
-        "Notion" => vec!["Notion", "Notion Helper", "Notion Helper (Renderer)"],
-        "Obsidian" => vec!["Obsidian", "Obsidian Helper", "Obsidian Helper (Renderer)"],
-        "Steam" => vec!["steam_osx", "Steam Helper"],
-        "Microsoft Teams" => vec!["MSTeams", "Microsoft Teams"],
-        "Adobe" => vec![
-            "Adobe Premiere Pro",
-            "Adobe After Effects",
-            "Adobe Media Encoder",
-            "Adobe Photoshop 2025",
-            "Adobe Photoshop 2026",
+        "Zoom" => vec![Name("zoom.us")],
+        "Telegram" => vec![Name("Telegram"), Name("Telegram Desktop")],
+        "Notion" => vec![
+            Name("Notion"),
+            Name("Notion Helper"),
+            Name("Notion Helper (Renderer)"),
+            Name("Notion Helper (GPU)"),
         ],
-        "Dropbox" => vec!["Dropbox"],
-        "Google Drive" => vec!["Google Drive"],
-        "OneDrive" => vec!["OneDrive"],
+        "Obsidian" => vec![
+            Name("Obsidian"),
+            Name("Obsidian Helper"),
+            Name("Obsidian Helper (Renderer)"),
+            Name("Obsidian Helper (GPU)"),
+        ],
+        "Spotify" => vec![
+            Name("Spotify"),
+            Name("Spotify Helper"),
+            Name("Spotify Helper (Renderer)"),
+            Name("Spotify Helper (GPU)"),
+        ],
+        "Linear" => vec![
+            Name("Linear"),
+            Name("Linear Helper"),
+            Name("Linear Helper (Renderer)"),
+            Name("Linear Helper (GPU)"),
+        ],
+        "Raycast" => vec![Name("Raycast")],
+        "Steam" => vec![Name("steam_osx"), Name("Steam Helper")],
+        "Microsoft Teams" => vec![Name("MSTeams"), Name("Microsoft Teams")],
+        "Adobe" => vec![Prefix("Adobe "), Path("/Adobe ")],
+        "Dropbox" => vec![Name("Dropbox")],
+        "Google Drive" => vec![Name("Google Drive")],
+        "OneDrive" => vec![Name("OneDrive")],
         "Google Chrome" => vec![
-            "Google Chrome",
-            "Google Chrome Helper",
-            "Google Chrome Helper (Renderer)",
-            "Google Chrome Helper (GPU)",
+            Name("Google Chrome"),
+            Name("Google Chrome Helper"),
+            Name("Google Chrome Helper (Renderer)"),
+            Name("Google Chrome Helper (GPU)"),
+        ],
+        "Google Chrome Beta" => vec![
+            Name("Google Chrome Beta"),
+            Name("Google Chrome Beta Helper"),
+            Path("/Google Chrome Beta.app/Contents/"),
+        ],
+        "Google Chrome Canary" => vec![
+            Name("Google Chrome Canary"),
+            Name("Google Chrome Canary Helper"),
+            Path("/Google Chrome Canary.app/Contents/"),
+        ],
+        "Google Chrome Dev" => vec![
+            Name("Google Chrome Dev"),
+            Name("Google Chrome Dev Helper"),
+            Path("/Google Chrome Dev.app/Contents/"),
         ],
         "Brave Browser" => vec![
-            "Brave Browser",
-            "Brave Browser Helper",
-            "Brave Browser Helper (Renderer)",
-            "Brave Browser Helper (GPU)",
+            Name("Brave Browser"),
+            Name("Brave Browser Helper"),
+            Name("Brave Browser Helper (Renderer)"),
+            Name("Brave Browser Helper (GPU)"),
+        ],
+        "Brave Browser Beta" => vec![
+            Name("Brave Browser Beta"),
+            Path("/Brave Browser Beta.app/Contents/"),
+        ],
+        "Brave Browser Nightly" => vec![
+            Name("Brave Browser Nightly"),
+            Path("/Brave Browser Nightly.app/Contents/"),
         ],
         "Microsoft Edge" => vec![
-            "Microsoft Edge",
-            "Microsoft Edge Helper",
-            "Microsoft Edge Helper (Renderer)",
-            "Microsoft Edge Helper (GPU)",
+            Name("Microsoft Edge"),
+            Name("Microsoft Edge Helper"),
+            Name("Microsoft Edge Helper (Renderer)"),
+            Name("Microsoft Edge Helper (GPU)"),
         ],
-        "Chromium" => vec!["Chromium", "Chromium Helper"],
-        "Vivaldi" => vec!["Vivaldi", "Vivaldi Helper"],
-        "Firefox" => vec!["firefox"],
-        "Safari" => vec!["Safari"],
-        "Node tooling" => vec![
-            "tsc", "tsserver", "vite", "webpack", "eslint", "eslint_d", "prettier", "turbo",
-            "parcel", "node-gyp",
+        "Microsoft Edge Beta" => vec![
+            Name("Microsoft Edge Beta"),
+            Path("/Microsoft Edge Beta.app/Contents/"),
         ],
-        "Python tooling" => vec!["ruff", "mypy", "dmypy"],
-        "Yarn" => vec!["yarn"],
-        "Cargo" => vec!["cargo", "rustc"],
-        "Gradle" => vec!["gradle"],
-        "Android SDK" => vec!["adb", "emulator", "studio"],
-        "Android Studio" => vec!["studio"],
-        "pnpm" => vec!["pnpm"],
-        "npm" => vec!["npm"],
-        "Bun" => vec!["bun"],
-        "uv" => vec!["uv"],
-        "pip" => vec!["pip", "pip3"],
-        "Homebrew" => vec!["brew", "ruby"],
-        "Hugging Face" => vec!["huggingface-cli", "hf"],
-        "Project Node build" => vec!["pnpm", "npm", "npx", "yarn", "bun"],
-        "Project Rust build" => vec!["cargo", "rustc", "build-script-build"],
+        "Microsoft Edge Canary" => vec![
+            Name("Microsoft Edge Canary"),
+            Path("/Microsoft Edge Canary.app/Contents/"),
+        ],
+        "Microsoft Edge Dev" => vec![
+            Name("Microsoft Edge Dev"),
+            Path("/Microsoft Edge Dev.app/Contents/"),
+        ],
+        "Chromium" => vec![Name("Chromium"), Name("Chromium Helper")],
+        "Vivaldi" => vec![Name("Vivaldi"), Name("Vivaldi Helper")],
+        "Opera" => vec![
+            Name("Opera"),
+            Name("Opera Helper"),
+            Path("/Opera.app/Contents/"),
+        ],
+        "Firefox" => vec![Name("firefox"), Path("/Firefox.app/Contents/")],
+        "Zen" => vec![
+            Name("zen"),
+            Name("Zen"),
+            Path("/Zen.app/Contents/"),
+            Path("/Zen Browser.app/Contents/"),
+        ],
+        "Orion" => vec![Name("Orion")],
+        "Safari" => vec![Name("Safari"), Path("/Safari.app/Contents/")],
+        "JetBrains" => vec![
+            Name("idea"),
+            Name("pycharm"),
+            Name("webstorm"),
+            Name("goland"),
+            Name("clion"),
+            Name("rustrover"),
+            Name("rubymine"),
+            Name("phpstorm"),
+            Name("datagrip"),
+            Name("rider"),
+            Name("fleet"),
+            Name("jetbrains-toolbox"),
+        ],
+        "Playwright" => vec![
+            Name("playwright"),
+            Name("Google Chrome for Testing"),
+            Name("chrome-headless-shell"),
+            Path("/ms-playwright/"),
+        ],
+        "TypeScript" => vec![Name("tsc"), Name("tsserver")],
+        "node-gyp" => vec![Name("node-gyp")],
+        "Vite" => vec![Name("vite")],
+        "webpack" => vec![Name("webpack")],
+        "ESLint" => vec![Name("eslint"), Name("eslint_d")],
+        "Prettier" => vec![Name("prettier")],
+        "Turborepo" => vec![Name("turbo")],
+        "Parcel" => vec![Name("parcel")],
+        "Ruff" => vec![Name("ruff")],
+        "mypy" => vec![Name("mypy"), Name("dmypy")],
+        "Yarn" => vec![Name("yarn")],
+        "Cargo" => vec![Name("cargo"), Name("rustc")],
+        "Rustup" => vec![Name("rustup")],
+        "Go" => vec![Name("go")],
+        "CocoaPods" => vec![Name("pod")],
+        "Poetry" => vec![Name("poetry")],
+        "SwiftPM" => vec![Name("swift-package"), Name("swift-build")],
+        "Gradle" => vec![Name("gradle")],
+        // Background `adb` does not write static SDK caches; omit it to avoid false blocks.
+        "Android SDK" => vec![Name("emulator"), Name("studio")],
+        "Android Studio" => vec![Name("studio")],
+        "pnpm" => vec![Name("pnpm")],
+        "npm" => vec![Name("npm")],
+        "Bun" => vec![Name("bun")],
+        "uv" => vec![Name("uv")],
+        "pip" => vec![Name("pip"), Name("pip3")],
+        // Never include `ruby`: unrelated Ruby processes must not block Homebrew.
+        "Homebrew" => vec![Name("brew")],
+        "Hugging Face" => vec![Name("huggingface-cli"), Name("hf")],
+        "Project Node build" => vec![
+            Name("pnpm"),
+            Name("npm"),
+            Name("npx"),
+            Name("yarn"),
+            Name("bun"),
+        ],
+        "Project Rust build" => vec![Name("cargo"), Name("rustc"), Name("build-script-build")],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+fn process_names_for_owner(owner: &str) -> Vec<&'static str> {
+    process_matchers_for_owner(owner)
+        .into_iter()
+        .filter_map(|matcher| match matcher {
+            OwnerMatcher::ExactName(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn process_matches_owner(entry: &ProcessEntry, owner: &str) -> bool {
+    let matchers = process_matchers_for_owner(owner);
+    matchers.iter().any(|matcher| match matcher {
+        OwnerMatcher::ExactName(name) => entry.comm_name == *name,
+        OwnerMatcher::PathContains(fragment) => entry.comm_path.contains(fragment),
+        OwnerMatcher::NamePrefix(prefix) => entry.comm_name.starts_with(prefix),
+    })
+}
+
+#[cfg(unix)]
+fn owner_state_from_snapshot(owner: &str, entries: &[ProcessEntry], euid: u32) -> ProbeState {
+    if process_matchers_for_owner(owner).is_empty() {
+        return ProbeState::Idle;
+    }
+    let mut busy = BTreeSet::new();
+    for entry in entries {
+        if entry.uid == euid && process_matches_owner(entry, owner) {
+            busy.insert(entry.comm_name.clone());
+        }
+    }
+    if busy.is_empty() {
+        ProbeState::Idle
+    } else {
+        ProbeState::Busy(busy.into_iter().collect())
+    }
+}
+
+#[cfg(unix)]
+impl SystemSafetyProbe {
+    fn snapshot_cloned(&self) -> Result<Vec<ProcessEntry>, (&'static str, String)> {
+        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = &guard.snapshot {
+            return cached.clone();
+        }
+        drop(guard);
+        let fresh = capture_process_snapshot();
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot = Some(fresh.clone());
+        fresh
     }
 }
 
 #[cfg(not(windows))]
 impl SafetyProbe for SystemSafetyProbe {
     fn owner_state(&self, owner: &str) -> ProbeState {
-        let names = process_names_for_owner(owner);
-        if names.is_empty() {
+        if process_matchers_for_owner(owner).is_empty() {
             return ProbeState::Idle;
         }
-        let mut busy = Vec::new();
-        let mut unknown: Option<(&'static str, String)> = None;
-        for name in names {
-            let mut command = Command::new("pgrep");
-            command.arg("-x").arg(name);
-            match output_with_timeout(&mut command, EXTERNAL_PROBE_TIMEOUT) {
-                Ok(output) if output.status.success() => busy.push(name.to_string()),
-                Ok(output) if output.status.code() == Some(1) => {}
-                Ok(_) => {
-                    unknown = Some((
-                        "process_probe_unavailable",
-                        format!("process check for {name} returned an unexpected status"),
-                    ))
-                }
-                Err(MeasurementCommandError::TimedOut) => {
-                    unknown = Some((
-                        "process_probe_timeout",
-                        format!("process check for {name} timed out"),
-                    ))
-                }
-                Err(MeasurementCommandError::Failed) => {
-                    unknown = Some((
-                        "process_probe_unavailable",
-                        format!("process check for {name} is unavailable"),
-                    ))
-                }
-            }
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owners
+            .get(owner)
+            .cloned();
+        if let Some(cached) = cached {
+            return cached;
         }
-        if !busy.is_empty() {
-            ProbeState::Busy(busy)
-        } else if let Some((reason_code, detail)) = unknown {
-            ProbeState::Unknown {
+        let state = match self.snapshot_cloned() {
+            Ok(entries) => owner_state_from_snapshot(owner, &entries, current_euid()),
+            Err((reason_code, detail)) => ProbeState::Unknown {
                 reason_code,
                 detail,
+            },
+        };
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owners
+            .insert(owner.to_string(), state.clone());
+        state
+    }
+
+    fn singleton_lock_state(&self, owner: &str, candidate: &Path, home: &Path) -> ProbeState {
+        let dirs = singleton_lock_dirs(owner, candidate, home);
+        let mut unknown: Option<(&'static str, String)> = None;
+        for dir in dirs {
+            let key = (owner.to_string(), dir.clone());
+            let cached = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .locks
+                .get(&key)
+                .cloned();
+            let dir_state = if let Some(cached) = cached {
+                cached
+            } else {
+                let computed = singleton_lock_state_for_dir(owner, &dir, &mut |pid| {
+                    let entries = self.snapshot_cloned()?;
+                    Ok(entries.into_iter().find(|entry| entry.pid == pid))
+                });
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .locks
+                    .insert(key, computed.clone());
+                computed
+            };
+            match dir_state {
+                ProbeState::Busy(holders) => return ProbeState::Busy(holders),
+                ProbeState::Unknown {
+                    reason_code,
+                    detail,
+                } => unknown = Some((reason_code, detail)),
+                ProbeState::Idle => {}
             }
-        } else {
-            ProbeState::Idle
+        }
+        match unknown {
+            Some((reason_code, detail)) => ProbeState::Unknown {
+                reason_code,
+                detail,
+            },
+            None => ProbeState::Idle,
         }
     }
 
     fn sqlite_state(&self, candidate: &Path) -> ProbeState {
         system_sqlite_state(candidate)
     }
+
+    fn invalidate_process_cache(&self) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = UnixProbeCache::default();
+    }
 }
 
-/// Windows has no `pgrep`; `tasklist` gives the same three-state answer.
+/// Windows captures all running image names in one `tasklist /FO CSV /NH` call
+/// per probe instance (avoiding extra `windows-sys` features / `Cargo.lock` churn).
 #[cfg(windows)]
 impl SafetyProbe for SystemSafetyProbe {
     fn owner_state(&self, owner: &str) -> ProbeState {
         use std::os::windows::process::CommandExt;
-        // Keep the GUI app from flashing a console window for every probe.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let images = windows_image_names_for_owner(owner);
         if images.is_empty() {
             return ProbeState::Idle;
         }
-        let mut busy = Vec::new();
-        let mut unknown: Option<(&'static str, String)> = None;
-        for image in images {
-            let mut command = Command::new("tasklist");
-            command
-                .arg("/FI")
-                .arg(format!("IMAGENAME eq {image}"))
-                .args(["/FO", "CSV", "/NH"])
-                .creation_flags(CREATE_NO_WINDOW);
-            match output_with_timeout(&mut command, WINDOWS_PROCESS_PROBE_TIMEOUT) {
-                Ok(output) if output.status.success() => {
-                    if tasklist_lists_image(&String::from_utf8_lossy(&output.stdout), image) {
-                        busy.push(image.to_string());
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owners
+            .get(owner)
+            .cloned();
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let running = {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.images.clone()
+        };
+        let running = match running {
+            Some(cached) => cached,
+            None => {
+                let mut command = Command::new("tasklist");
+                command
+                    .args(["/FO", "CSV", "/NH"])
+                    .creation_flags(CREATE_NO_WINDOW);
+                let fresh = match output_with_timeout(&mut command, WINDOWS_PROCESS_PROBE_TIMEOUT) {
+                    Ok(output) if output.status.success() => {
+                        let mut set = BTreeSet::new();
+                        for line in String::from_utf8_lossy(&output.stdout).lines() {
+                            if let Some((name, _)) = line
+                                .trim()
+                                .strip_prefix('"')
+                                .and_then(|r| r.split_once('"'))
+                            {
+                                set.insert(name.to_ascii_lowercase());
+                            }
+                        }
+                        Ok(set)
                     }
-                }
-                Ok(_) => {
-                    unknown = Some((
+                    Ok(_) => Err((
                         "process_probe_unavailable",
-                        format!("process check for {image} returned an unexpected status"),
-                    ))
-                }
-                Err(MeasurementCommandError::TimedOut) => {
-                    unknown = Some((
-                        "process_probe_timeout",
-                        format!("process check for {image} timed out"),
-                    ))
-                }
-                Err(MeasurementCommandError::Failed) => {
-                    unknown = Some((
+                        "process list returned an unexpected status".into(),
+                    )),
+                    Err(MeasurementCommandError::TimedOut) => {
+                        Err(("process_probe_timeout", "process list timed out".into()))
+                    }
+                    Err(MeasurementCommandError::Failed) => Err((
                         "process_probe_unavailable",
-                        format!("process check for {image} is unavailable"),
-                    ))
+                        "process list is unavailable".into(),
+                    )),
+                };
+                self.cache.lock().unwrap_or_else(|e| e.into_inner()).images = Some(fresh.clone());
+                fresh
+            }
+        };
+        let state = match running {
+            Ok(set) => {
+                let busy: Vec<String> = images
+                    .into_iter()
+                    .filter(|image| set.contains(&image.to_ascii_lowercase()))
+                    .map(str::to_string)
+                    .collect();
+                if busy.is_empty() {
+                    ProbeState::Idle
+                } else {
+                    ProbeState::Busy(busy)
                 }
             }
-        }
-        if !busy.is_empty() {
-            ProbeState::Busy(busy)
-        } else if let Some((reason_code, detail)) = unknown {
-            ProbeState::Unknown {
+            Err((reason_code, detail)) => ProbeState::Unknown {
                 reason_code,
                 detail,
-            }
-        } else {
-            ProbeState::Idle
-        }
+            },
+        };
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owners
+            .insert(owner.to_string(), state.clone());
+        state
     }
 
-    /// There is no `lsof` on Windows. It is also not needed there: Windows
-    /// refuses to delete a file another process holds open without
-    /// `FILE_SHARE_DELETE`, so an in-use database surfaces as a per-entry
-    /// error instead of a silent unlink. The owner check above has already
-    /// passed when this runs.
     fn sqlite_state(&self, _candidate: &Path) -> ProbeState {
         ProbeState::Idle
+    }
+
+    fn invalidate_process_cache(&self) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = WindowsProbeCache::default();
     }
 }
 
@@ -2106,18 +3768,20 @@ const WINDOWS_PROCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Windows image names per owner. `npm`/`yarn` run as `*.cmd` scripts under
 /// the generic `node.exe`, which is never used as evidence (see
-/// `process_names_for_owner`), so those owners have no image to check.
+/// `process_matchers_for_owner`), so those owners have no image to check.
 #[cfg(any(windows, test))]
 fn windows_image_names_for_owner(owner: &str) -> Vec<&'static str> {
     match owner {
         "Cursor" => vec!["Cursor.exe"],
         "Code" => vec!["Code.exe"],
         "Code - Insiders" => vec!["Code - Insiders.exe"],
+        "Windsurf" => vec!["Windsurf.exe"],
         "Slack" => vec!["slack.exe"],
         "Figma" => vec!["Figma.exe"],
         "Arc" => vec!["Arc.exe"],
-        "Claude" => vec!["claude.exe"],
-        "Codex" => vec!["codex.exe"],
+        "Dia" => vec!["Dia.exe"],
+        "Claude Desktop" | "Claude Code" | "Claude" => vec!["claude.exe"],
+        "Codex Desktop" | "Codex CLI" | "Codex" => vec!["codex.exe"],
         "ChatGPT" => vec!["ChatGPT.exe"],
         "Lark" => vec!["Lark.exe"],
         "pnpm" => vec!["pnpm.exe"],
@@ -2133,7 +3797,7 @@ fn windows_image_names_for_owner(owner: &str) -> Vec<&'static str> {
 /// `tasklist /FO CSV /NH` prints one quoted CSV row per match and a localized
 /// "INFO: ..." line when nothing matches, so only a quoted first field that
 /// equals the image name counts as a running process.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn tasklist_lists_image(stdout: &str, image: &str) -> bool {
     stdout.lines().any(|line| {
         line.trim()
@@ -2167,6 +3831,8 @@ fn singleton_lock_dirs(owner: &str, candidate: &Path, home: &Path) -> Vec<PathBu
         "Cursor" => vec![support.join("Cursor")],
         "Code" => vec![support.join("Code")],
         "Code - Insiders" => vec![support.join("Code - Insiders")],
+        "Windsurf" => vec![support.join("Windsurf")],
+        "Antigravity" => vec![support.join("Antigravity")],
         "Slack" => vec![
             support.join("Slack"),
             home.join(
@@ -2174,25 +3840,39 @@ fn singleton_lock_dirs(owner: &str, candidate: &Path, home: &Path) -> Vec<PathBu
             ),
         ],
         "Figma" => vec![support.join("Figma")],
+        "Dia" => vec![support.join("Dia/User Data"), support.join("Dia")],
         "Arc" => vec![support.join("Arc/User Data"), support.join("Arc")],
-        "Claude" => vec![support.join("Claude")],
-        "Codex" => vec![support.join("Codex")],
+        "Claude Desktop" | "Claude" => vec![support.join("Claude")],
+        "Codex Desktop" | "Codex" => vec![support.join("Codex")],
         "ChatGPT" => vec![support.join("ChatGPT"), support.join("com.openai.chat")],
         "Lark" => vec![support.join("LarkInternational"), support.join("Lark")],
         "Discord" => vec![support.join("discord")],
         "Notion" => vec![support.join("Notion")],
         "Obsidian" => vec![support.join("obsidian")],
+        "Spotify" => vec![support.join("Spotify")],
+        "Linear" => vec![support.join("Linear")],
         "Google Chrome" => vec![support.join("Google/Chrome")],
+        "Google Chrome Beta" => vec![support.join("Google/Chrome Beta")],
+        "Google Chrome Canary" => vec![support.join("Google/Chrome Canary")],
+        "Google Chrome Dev" => vec![support.join("Google/Chrome Dev")],
         "Brave Browser" => vec![support.join("BraveSoftware/Brave-Browser")],
+        "Brave Browser Beta" => vec![support.join("BraveSoftware/Brave-Browser-Beta")],
+        "Brave Browser Nightly" => vec![support.join("BraveSoftware/Brave-Browser-Nightly")],
         "Microsoft Edge" => vec![support.join("Microsoft Edge")],
+        "Microsoft Edge Beta" => vec![support.join("Microsoft Edge Beta")],
+        "Microsoft Edge Canary" => vec![support.join("Microsoft Edge Canary")],
+        "Microsoft Edge Dev" => vec![support.join("Microsoft Edge Dev")],
         "Chromium" => vec![support.join("Chromium")],
         "Vivaldi" => vec![support.join("Vivaldi")],
+        "Opera" => vec![support.join("com.operasoftware.Opera")],
         _ => Vec::new(),
     };
     if owner == "Figma" {
         if let Ok(entries) = fs::read_dir(support.join("Figma/DesktopProfile")) {
             for entry in entries.flatten().take(MAX_PROFILE_DIRS) {
-                if entry.file_name().to_string_lossy().starts_with('v') {
+                if entry.file_name().to_string_lossy().starts_with('v')
+                    && entry.file_type().is_ok_and(|ft| ft.is_dir())
+                {
                     dirs.push(entry.path());
                 }
             }
@@ -2213,7 +3893,7 @@ fn singleton_lock_dirs(owner: &str, candidate: &Path, home: &Path) -> Vec<PathBu
 #[cfg(not(windows))]
 enum SingletonLock {
     Absent,
-    Pid(u32),
+    Target { host: String, pid: u32 },
     Unreadable(String),
 }
 
@@ -2221,9 +3901,19 @@ enum SingletonLock {
 /// `<hostname>-<pid>`. The pid is the last `-`-separated field because host
 /// names may themselves contain dashes.
 #[cfg(not(windows))]
+fn parse_singleton_lock_host_and_pid(target: &str) -> Option<(String, u32)> {
+    let (host, pid) = target.rsplit_once('-')?;
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let pid = pid.parse::<u32>().ok().filter(|pid| *pid > 0)?;
+    Some((host.to_string(), pid))
+}
+
+#[cfg(all(test, not(windows)))]
 fn parse_singleton_lock_target(target: &str) -> Option<u32> {
-    let (_host, pid) = target.rsplit_once('-')?;
-    pid.parse::<u32>().ok().filter(|pid| *pid > 0)
+    parse_singleton_lock_host_and_pid(target).map(|(_, pid)| pid)
 }
 
 #[cfg(not(windows))]
@@ -2235,8 +3925,8 @@ fn read_singleton_lock(dir: &Path) -> SingletonLock {
             SingletonLock::Unreadable(format!("{} could not be read: {error}", lock.display()))
         }
         Ok(_) => match fs::read_link(&lock) {
-            Ok(target) => match parse_singleton_lock_target(&target.to_string_lossy()) {
-                Some(pid) => SingletonLock::Pid(pid),
+            Ok(target) => match parse_singleton_lock_host_and_pid(&target.to_string_lossy()) {
+                Some((host, pid)) => SingletonLock::Target { host, pid },
                 None => SingletonLock::Unreadable(format!(
                     "{} does not name an owner process",
                     lock.display()
@@ -2250,17 +3940,24 @@ fn read_singleton_lock(dir: &Path) -> SingletonLock {
     }
 }
 
-/// `ps -p` answers for any user's process (unlike `kill -0`, which fails with
-/// EPERM), exits 1 when the pid does not exist, and needs no libc binding.
-#[cfg(not(windows))]
-fn process_is_alive(pid: u32) -> Result<bool, (&'static str, String)> {
-    let mut command = Command::new("ps");
-    command.arg("-p").arg(pid.to_string()).arg("-o").arg("pid=");
+#[cfg(unix)]
+fn process_info_by_pid(pid: u32) -> Result<Option<ProcessEntry>, (&'static str, String)> {
+    #[cfg(target_os = "macos")]
+    let ps_bin = "/bin/ps";
+    #[cfg(not(target_os = "macos"))]
+    let ps_bin = "ps";
+    let mut command = Command::new(ps_bin);
+    command
+        .arg("-p")
+        .arg(pid.to_string())
+        .args(["-o", "uid=,pid=,comm="]);
     match output_with_timeout(&mut command, EXTERNAL_PROBE_TIMEOUT) {
         Ok(output) if output.status.success() => {
-            Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+            Ok(parse_ps_output(&String::from_utf8_lossy(&output.stdout))
+                .into_iter()
+                .find(|entry| entry.pid == pid))
         }
-        Ok(output) if output.status.code() == Some(1) => Ok(false),
+        Ok(output) if output.status.code() == Some(1) => Ok(None),
         Ok(_) => Err((
             "process_probe_unavailable",
             format!("process check for pid {pid} returned an unexpected status"),
@@ -2276,24 +3973,90 @@ fn process_is_alive(pid: u32) -> Result<bool, (&'static str, String)> {
     }
 }
 
-/// Live pid → busy; no lock or a dead pid (stale lock after a crash) → idle;
-/// an unreadable or unparsable lock → unknown.
-#[cfg(not(windows))]
+/// Validates a `SingletonLock` against hostname, current UID, and owner process
+/// identity so stale locks from another Mac or recycled PIDs do not block forever.
+#[cfg(unix)]
+fn evaluate_singleton_lock_target(
+    owner: &str,
+    lock_host: &str,
+    pid: u32,
+    local_host: Option<&str>,
+    euid: u32,
+    lookup_pid: &mut dyn FnMut(u32) -> Result<Option<ProcessEntry>, (&'static str, String)>,
+) -> ProbeState {
+    if let Some(local) = local_host {
+        if !hosts_match(lock_host, local) {
+            return ProbeState::Idle;
+        }
+    }
+    match lookup_pid(pid) {
+        Ok(Some(entry)) => {
+            if entry.uid != euid {
+                return ProbeState::Idle;
+            }
+            let has_matchers = !process_matchers_for_owner(owner).is_empty();
+            let matches_owner = if has_matchers {
+                process_matches_owner(&entry, owner)
+            } else {
+                entry
+                    .comm_path
+                    .to_ascii_lowercase()
+                    .contains(&owner.to_ascii_lowercase())
+            };
+            if matches_owner {
+                ProbeState::Busy(vec![format!("{owner} profile lock held by pid {pid}")])
+            } else {
+                ProbeState::Idle
+            }
+        }
+        Ok(None) => ProbeState::Idle,
+        Err((reason_code, detail)) => ProbeState::Unknown {
+            reason_code,
+            detail,
+        },
+    }
+}
+
+#[cfg(unix)]
+fn singleton_lock_state_for_dir(
+    owner: &str,
+    dir: &Path,
+    lookup_pid: &mut dyn FnMut(u32) -> Result<Option<ProcessEntry>, (&'static str, String)>,
+) -> ProbeState {
+    match read_singleton_lock(dir) {
+        SingletonLock::Absent => ProbeState::Idle,
+        SingletonLock::Unreadable(detail) => ProbeState::Unknown {
+            reason_code: "lock_unreadable",
+            detail,
+        },
+        SingletonLock::Target { host, pid } => {
+            let local = local_hostname();
+            evaluate_singleton_lock_target(
+                owner,
+                &host,
+                pid,
+                local.as_deref(),
+                current_euid(),
+                lookup_pid,
+            )
+        }
+    }
+}
+
+/// Live owner pid on this host → busy; no lock, another host, dead pid, or
+/// recycled unrelated pid → idle; an unreadable or unparsable lock → unknown.
+#[cfg(unix)]
 fn singleton_lock_state_for_dirs(owner: &str, dirs: &[PathBuf]) -> ProbeState {
     let mut unknown: Option<(&'static str, String)> = None;
+    let mut lookup = |pid: u32| process_info_by_pid(pid);
     for dir in dirs {
-        match read_singleton_lock(dir) {
-            SingletonLock::Absent => {}
-            SingletonLock::Unreadable(detail) => unknown = Some(("lock_unreadable", detail)),
-            SingletonLock::Pid(pid) => match process_is_alive(pid) {
-                Ok(true) => {
-                    return ProbeState::Busy(vec![format!(
-                        "{owner} profile lock held by pid {pid}"
-                    )])
-                }
-                Ok(false) => {}
-                Err(reason) => unknown = Some(reason),
-            },
+        match singleton_lock_state_for_dir(owner, dir, &mut lookup) {
+            ProbeState::Busy(holders) => return ProbeState::Busy(holders),
+            ProbeState::Unknown {
+                reason_code,
+                detail,
+            } => unknown = Some((reason_code, detail)),
+            ProbeState::Idle => {}
         }
     }
     match unknown {
@@ -2305,87 +4068,141 @@ fn singleton_lock_state_for_dirs(owner: &str, dirs: &[PathBuf]) -> ProbeState {
     }
 }
 
-/// One `lsof` call for every SQLite family near the candidate root.
+/// Read-only OS indexers/backup daemons ignored when checking SQLite caches
+/// after the owning application itself has already been verified idle.
+#[cfg(not(windows))]
+const IGNORED_SQLITE_INDEXERS: &[&str] = &[
+    "mds",
+    "mds_stores",
+    "mdworker",
+    "mdworker_shared",
+    "backupd",
+    "backupd-helper",
+    "fseventsd",
+    "revisiond",
+    "fileproviderd",
+];
+
+#[cfg(not(windows))]
+struct LsofHolders {
+    holders: Vec<String>,
+    saw_any_entry: bool,
+}
+
+/// Chunked `lsof` calls for every SQLite family near the candidate root.
 #[cfg(not(windows))]
 fn system_sqlite_state(candidate: &Path) -> ProbeState {
+    const LSOF_CHUNK_SIZE: usize = 256;
     let files: Vec<PathBuf> = sqlite_families(candidate).into_iter().flatten().collect();
     if files.is_empty() {
         return ProbeState::Idle;
     }
-    let mut command = Command::new("lsof");
-    // `-w` suppresses warnings about unrelated mounts that would otherwise
-    // make an idle answer look like a failure.
-    command.arg("-w").arg("-Fpc").arg("--").args(&files);
-    match output_with_timeout(&mut command, SQLITE_PROBE_TIMEOUT) {
-        Ok(output) => {
-            let holders = lsof_holders(&String::from_utf8_lossy(&output.stdout));
-            if !holders.is_empty() {
-                ProbeState::Busy(holders)
-            } else if output.status.success() {
-                ProbeState::Busy(vec![format!("SQLite database in {}", candidate.display())])
-            } else if output.status.code() == Some(1) {
-                // lsof exits 1 when none of the named files is open.
-                ProbeState::Idle
-            } else {
-                ProbeState::Unknown {
-                    reason_code: "sqlite_probe_unavailable",
-                    detail: format!(
-                        "open-file check for SQLite data in {} was incomplete",
-                        candidate.display()
-                    ),
+    #[cfg(target_os = "macos")]
+    let lsof_bin = "/usr/sbin/lsof";
+    #[cfg(not(target_os = "macos"))]
+    let lsof_bin = "lsof";
+    let uid_arg = current_euid().to_string();
+    let mut all_holders = BTreeSet::new();
+    let mut saw_unparsed_busy = false;
+    for chunk in files.chunks(LSOF_CHUNK_SIZE) {
+        let mut command = Command::new(lsof_bin);
+        // `-n -P` skips slow DNS/service resolution; `-u <euid>` scopes to the
+        // current user; `-w` suppresses unrelated mount warnings.
+        command
+            .args(["-n", "-P", "-u", &uid_arg, "-w", "-Fpc", "--"])
+            .args(chunk);
+        match output_with_timeout(&mut command, SQLITE_PROBE_TIMEOUT) {
+            Ok(output) => {
+                let parsed = parse_lsof_holders(&String::from_utf8_lossy(&output.stdout));
+                all_holders.extend(parsed.holders);
+                if output.status.success() && !parsed.saw_any_entry {
+                    saw_unparsed_busy = true;
+                } else if !output.status.success()
+                    && output.status.code() != Some(1)
+                    && all_holders.is_empty()
+                {
+                    return ProbeState::Unknown {
+                        reason_code: "sqlite_probe_unavailable",
+                        detail: format!(
+                            "open-file check for SQLite data in {} was incomplete",
+                            candidate.display()
+                        ),
+                    };
                 }
             }
-        }
-        Err(MeasurementCommandError::TimedOut) => ProbeState::Unknown {
-            reason_code: "sqlite_probe_timeout",
-            detail: format!(
-                "open-file check for SQLite data in {} timed out",
-                candidate.display()
-            ),
-        },
-        Err(MeasurementCommandError::Failed) => ProbeState::Unknown {
-            reason_code: "sqlite_probe_unavailable",
-            detail: format!(
-                "open-file check for SQLite data in {} is unavailable",
-                candidate.display()
-            ),
-        },
-    }
-}
-
-/// Process names (`c` lines) from `lsof -F`, falling back to pids (`p` lines).
-#[cfg(not(windows))]
-fn lsof_holders(stdout: &str) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    let mut pids = BTreeSet::new();
-    for line in stdout.lines() {
-        if let Some(name) = line.strip_prefix('c') {
-            names.insert(name.to_string());
-        } else if let Some(pid) = line.strip_prefix('p') {
-            pids.insert(format!("pid {pid}"));
+            Err(MeasurementCommandError::TimedOut) => {
+                return ProbeState::Unknown {
+                    reason_code: "sqlite_probe_timeout",
+                    detail: format!(
+                        "open-file check for SQLite data in {} timed out",
+                        candidate.display()
+                    ),
+                };
+            }
+            Err(MeasurementCommandError::Failed) => {
+                return ProbeState::Unknown {
+                    reason_code: "sqlite_probe_unavailable",
+                    detail: format!(
+                        "open-file check for SQLite data in {} is unavailable",
+                        candidate.display()
+                    ),
+                };
+            }
         }
     }
-    if names.is_empty() {
-        pids.into_iter().collect()
+    if !all_holders.is_empty() {
+        ProbeState::Busy(all_holders.into_iter().collect())
+    } else if saw_unparsed_busy {
+        ProbeState::Busy(vec![format!("SQLite database in {}", candidate.display())])
     } else {
-        names.into_iter().collect()
+        ProbeState::Idle
     }
 }
 
-/// Returns complete SQLite families at depth ≤ 2 below the candidate: a lone
-/// old `-shm` file is not proof of an active database, and database contents
-/// are never read. Chromium/Electron keep their databases at the profile root,
-/// never inside `Cache_Data`, so the whole tree is not walked. Reaching the
-/// entry bound or an unreadable entry means "checked what we could", never
-/// "unknown" — a large cache must not be blocked by its size (F-01).
+/// Process names (`c` lines) from `lsof -F`, falling back to pids (`p` lines),
+/// filtering out read-only OS indexers (Spotlight, Time Machine).
+#[cfg(not(windows))]
+fn parse_lsof_holders(stdout: &str) -> LsofHolders {
+    let mut holders = BTreeSet::new();
+    let mut saw_any_entry = false;
+    let mut current_pid: Option<&str> = None;
+    let mut current_cmd: Option<&str> = None;
+    let flush = |pid: Option<&str>, cmd: Option<&str>, out: &mut BTreeSet<String>| {
+        if let Some(name) = cmd {
+            if !IGNORED_SQLITE_INDEXERS.contains(&name) {
+                out.insert(name.to_string());
+            }
+        } else if let Some(pid) = pid {
+            out.insert(format!("pid {pid}"));
+        }
+    };
+    for line in stdout.lines() {
+        if let Some(pid) = line.strip_prefix('p') {
+            flush(current_pid.take(), current_cmd.take(), &mut holders);
+            saw_any_entry = true;
+            current_pid = Some(pid);
+        } else if let Some(name) = line.strip_prefix('c') {
+            saw_any_entry = true;
+            current_cmd = Some(name);
+        }
+    }
+    flush(current_pid, current_cmd, &mut holders);
+    LsofHolders {
+        holders: holders.into_iter().collect(),
+        saw_any_entry,
+    }
+}
+
+/// Returns complete SQLite families at depth ≤ 2 below the candidate (BFS so a
+/// single large sibling directory at depth 1 does not hide top-level databases).
 #[cfg_attr(windows, allow(dead_code))]
 fn sqlite_families(candidate: &Path) -> Vec<Vec<PathBuf>> {
     const MAX_SQLITE_DEPTH: usize = 2;
     const MAX_SQLITE_DISCOVERY_ENTRIES: usize = 2_048;
-    let mut pending = vec![(candidate.to_path_buf(), 0usize)];
+    let mut pending = VecDeque::from([(candidate.to_path_buf(), 0usize)]);
     let mut bases = BTreeSet::new();
     let mut visited = 0usize;
-    while let Some((current, depth)) = pending.pop() {
+    while let Some((current, depth)) = pending.pop_front() {
         visited += 1;
         if visited > MAX_SQLITE_DISCOVERY_ENTRIES {
             break;
@@ -2405,7 +4222,7 @@ fn sqlite_families(candidate: &Path) -> Vec<Vec<PathBuf>> {
             };
             let room = MAX_SQLITE_DISCOVERY_ENTRIES.saturating_sub(visited + pending.len());
             for entry in entries.flatten().take(room) {
-                pending.push((entry.path(), depth + 1));
+                pending.push_back((entry.path(), depth + 1));
             }
             continue;
         }
@@ -2422,8 +4239,10 @@ fn sqlite_families(candidate: &Path) -> Vec<Vec<PathBuf>> {
         .map(|base| {
             let mut family = vec![base.clone()];
             for suffix in ["-wal", "-shm"] {
-                let companion = PathBuf::from(format!("{}{}", base.display(), suffix));
-                if companion.exists() {
+                let mut raw = base.as_os_str().to_os_string();
+                raw.push(suffix);
+                let companion = PathBuf::from(raw);
+                if fs::symlink_metadata(&companion).is_ok_and(|m| m.file_type().is_file()) {
                     family.push(companion);
                 }
             }
@@ -2488,8 +4307,8 @@ fn candidate_admission(
     exclusions: &ExclusionsDocument,
     probe: &dyn SafetyProbe,
 ) -> Admission {
-    if let Err(detail) = validate_candidate(candidate, home) {
-        return Admission::blocked(candidate, "protected", "identity_or_scope_changed", detail);
+    if let Err(error) = validate_candidate_classified(candidate, home) {
+        return Admission::blocked(candidate, "protected", error.code, error.detail);
     }
     if is_excluded(candidate, exclusions) {
         return Admission::blocked(
@@ -2650,6 +4469,7 @@ struct CleanResult {
     free_space_delta: Option<i64>,
     outcomes: Vec<CandidateOutcome>,
     deleted: Vec<String>,
+    completed: Vec<String>,
     skipped: Vec<String>,
     errors: Vec<String>,
     reinstall: Vec<(String, String)>,
@@ -2684,6 +4504,8 @@ struct RunRecord {
     #[serde(default)]
     freed_size_unknown: bool,
     deleted: usize,
+    #[serde(default)]
+    completed: usize,
     skipped: usize,
     errors: usize,
     #[serde(default)]
@@ -2722,57 +4544,124 @@ fn exclusions_path(home: &Path) -> PathBuf {
     app_data_dir(home).join("cleanup-exclusions.json")
 }
 
-fn load_exclusions(home: &Path) -> ExclusionsDocument {
-    let Ok(bytes) = fs::read(exclusions_path(home)) else {
-        return ExclusionsDocument::default();
+static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+struct StorageWriteError {
+    message: String,
+    is_no_space: bool,
+}
+
+fn is_storage_full(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(28) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(39 | 112)) {
+        return true;
+    }
+    false
+}
+
+fn load_exclusions(home: &Path) -> Result<ExclusionsDocument, String> {
+    let path = exclusions_path(home);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ExclusionsDocument::default());
+        }
+        Err(error) => {
+            return Err(format!(
+                "cleanup exclusions file could not be read ({error}); fix or remove {} before cleaning",
+                path.display()
+            ));
+        }
     };
-    let Ok(document) = serde_json::from_slice::<ExclusionsDocument>(&bytes) else {
-        return ExclusionsDocument::default();
-    };
+    let document = serde_json::from_slice::<ExclusionsDocument>(&bytes).map_err(|error| {
+        format!(
+            "cleanup exclusions file is corrupt ({error}); fix or remove {} before cleaning",
+            path.display()
+        )
+    })?;
     if document.schema_version != EXCLUSIONS_SCHEMA_VERSION {
-        return ExclusionsDocument::default();
+        return Err(format!(
+            "cleanup exclusions file has unsupported schema version {}; fix or remove {} before cleaning",
+            document.schema_version,
+            path.display()
+        ));
     }
     // Stored paths never grant deletion authority: an exclusion only matches a
     // snapshot candidate that has independently passed canonical validation.
-    document
+    Ok(document)
 }
 
-fn write_json_atomically(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let parent = path.parent().ok_or("local storage path has no parent")?;
-    fs::create_dir_all(parent).map_err(|error| format!("cannot create local storage: {error}"))?;
-    let nonce = SystemTime::now()
+fn write_json_atomically_checked(
+    path: &Path,
+    value: &impl Serialize,
+) -> Result<(), StorageWriteError> {
+    let parent = path.parent().ok_or_else(|| StorageWriteError {
+        message: "local storage path has no parent".into(),
+        is_no_space: false,
+    })?;
+    fs::create_dir_all(parent).map_err(|error| StorageWriteError {
+        message: format!("cannot create local storage: {error}"),
+        is_no_space: is_storage_full(&error),
+    })?;
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let seq = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(
-        ".{}.{}.{nonce}.tmp",
+        ".{}.{}.{nonce}.{seq}.tmp",
         path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("record"),
-        std::process::id()
+        std::process::id(),
+        nonce = nanos,
     ));
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|error| format!("cannot encode local storage: {error}"))?;
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(|error| format!("cannot create local storage transaction: {error}"))?;
-    let write_result = (|| {
-        file.write_all(&bytes)
-            .map_err(|error| format!("cannot write local storage transaction: {error}"))?;
-        file.sync_all()
-            .map_err(|error| format!("cannot sync local storage transaction: {error}"))?;
-        fs::rename(&temporary, path)
-            .map_err(|error| format!("cannot replace local storage atomically: {error}"))?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| StorageWriteError {
+        message: format!("cannot encode local storage: {error}"),
+        is_no_space: false,
+    })?;
+    let write_result = (|| -> Result<(), StorageWriteError> {
+        // Close the temporary file handle before renaming/removing it so
+        // Windows and antivirus scanners never see a sharing violation.
+        {
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)
+                .map_err(|error| StorageWriteError {
+                    message: format!("cannot create local storage transaction: {error}"),
+                    is_no_space: is_storage_full(&error),
+                })?;
+            file.write_all(&bytes).map_err(|error| StorageWriteError {
+                message: format!("cannot write local storage transaction: {error}"),
+                is_no_space: is_storage_full(&error),
+            })?;
+            file.sync_all().map_err(|error| StorageWriteError {
+                message: format!("cannot sync local storage transaction: {error}"),
+                is_no_space: is_storage_full(&error),
+            })?;
+        }
+        fs::rename(&temporary, path).map_err(|error| StorageWriteError {
+            message: format!("cannot replace local storage atomically: {error}"),
+            is_no_space: is_storage_full(&error),
+        })?;
         // Directory sync makes the completed rename durable on filesystems
-        // that support it; a failure here is still reported. Windows cannot
-        // open a directory handle this way (ERROR_ACCESS_DENIED), and NTFS
-        // journals the rename itself, so the step is Unix-only.
+        // that support it; Windows cannot open a directory handle this way
+        // (ERROR_ACCESS_DENIED), and NTFS journals the rename itself.
         #[cfg(not(windows))]
         fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
-            .map_err(|error| format!("cannot sync local storage directory: {error}"))?;
+            .map_err(|error| StorageWriteError {
+                message: format!("cannot sync local storage directory: {error}"),
+                is_no_space: is_storage_full(&error),
+            })?;
         Ok(())
     })();
     if write_result.is_err() {
@@ -2781,93 +4670,122 @@ fn write_json_atomically(path: &Path, value: &impl Serialize) -> Result<(), Stri
     write_result
 }
 
+fn write_json_atomically(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    write_json_atomically_checked(path, value).map_err(|error| error.message)
+}
+
 fn persist_exclusions(home: &Path, exclusions: &ExclusionsDocument) -> Result<(), String> {
     write_json_atomically(&exclusions_path(home), exclusions)
 }
 
 #[tauri::command]
-fn cleanup_exclusions(state: tauri::State<'_, AppState>) -> Result<Vec<CleanupExclusion>, String> {
-    Ok(state
-        .engine
-        .lock()
-        .map_err(|_| "engine state unavailable")?
-        .exclusions
-        .entries
-        .clone())
+async fn cleanup_exclusions(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<CleanupExclusion>, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let engine = engine.lock().map_err(|_| "engine state unavailable")?;
+        if let Some(error) = &engine.exclusions_error {
+            return Err(error.clone());
+        }
+        Ok(engine.exclusions.entries.clone())
+    })
+    .await
+    .map_err(|error| format!("exclusions task failed: {error}"))?
 }
 
 #[tauri::command]
-fn add_cleanup_exclusion(
+async fn add_cleanup_exclusion(
     state: tauri::State<'_, AppState>,
     snapshot_id: String,
     candidate_id: String,
 ) -> Result<Vec<CleanupExclusion>, String> {
-    let mut engine = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state unavailable")?;
-    let candidate = engine
-        .snapshots
-        .get(&snapshot_id)
-        .and_then(|snapshot| snapshot.candidates.get(&candidate_id))
-        .cloned()
-        .ok_or("candidate is unavailable; rescan before adding an exclusion")?;
-    validate_candidate(&candidate, &engine.home)?;
-    let exact_owned_scope = rules::exact_rule_for_path(&candidate.canonical_path, &engine.home)
-        == Some(candidate.rule_id.as_str());
-    let selected_project_scope = candidate.project_root.is_some()
-        && validate_project_artifact(&candidate, &engine.home).is_ok();
-    let native_tool_scope =
-        candidate.native_tool.is_some() && validate_native_tool(&candidate, &engine.home).is_ok();
-    if !exact_owned_scope && !selected_project_scope && !native_tool_scope {
-        return Err("an exclusion may only protect an exact owned cache candidate".into());
-    }
-    if engine.exclusions.entries.iter().any(|entry| {
-        entry.rule_id == candidate.rule_id
-            && entry.owner == candidate.owner
-            && entry.path == candidate.canonical_path.to_string_lossy()
-    }) {
-        return Ok(engine.exclusions.entries.clone());
-    }
-    let mut next = engine.exclusions.clone();
-    next.revision = next.revision.saturating_add(1);
-    let id = format!(
-        "exclusion-{}-{}-{}",
-        current_unix_seconds(),
-        std::process::id(),
-        engine.next_id("exclude")
-    );
-    next.entries.push(CleanupExclusion {
-        id,
-        rule_id: candidate.rule_id,
-        owner: candidate.owner,
-        path: candidate.canonical_path.to_string_lossy().to_string(),
-        created_at: current_unix_seconds(),
-    });
-    persist_exclusions(&engine.home, &next)?;
-    engine.exclusions = next;
-    Ok(engine.exclusions.entries.clone())
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (home, env, candidate) = {
+            let guard = engine.lock().map_err(|_| "engine state unavailable")?;
+            if let Some(error) = &guard.exclusions_error {
+                return Err(error.clone());
+            }
+            let candidate = guard
+                .snapshots
+                .get(&snapshot_id)
+                .and_then(|snapshot| snapshot.candidates.get(&candidate_id))
+                .cloned()
+                .ok_or("candidate is unavailable; rescan before adding an exclusion")?;
+            (guard.home.clone(), guard.env.clone(), candidate)
+        };
+        // Run filesystem/tool validation outside `engine.lock()` so concurrent
+        // UI calls are never blocked behind disk or subprocess checks.
+        validate_candidate(&candidate, &home)?;
+        let exact_owned_scope =
+            rules::exact_rule_for_path_with_env(&candidate.canonical_path, &home, &env)
+                == Some(candidate.rule_id.as_str());
+        let selected_project_scope = candidate.project_root.is_some()
+            && validate_project_artifact(&candidate, &home).is_ok();
+        let native_tool_scope =
+            candidate.native_tool.is_some() && validate_native_tool(&candidate, &home).is_ok();
+        if !exact_owned_scope && !selected_project_scope && !native_tool_scope {
+            return Err("an exclusion may only protect an exact owned cache candidate".into());
+        }
+        let mut guard = engine.lock().map_err(|_| "engine state unavailable")?;
+        if let Some(error) = &guard.exclusions_error {
+            return Err(error.clone());
+        }
+        if guard.exclusions.entries.iter().any(|entry| {
+            entry.rule_id == candidate.rule_id
+                && entry.owner == candidate.owner
+                && entry.path == candidate.canonical_path.to_string_lossy()
+        }) {
+            return Ok(guard.exclusions.entries.clone());
+        }
+        let mut next = guard.exclusions.clone();
+        next.revision = next.revision.saturating_add(1);
+        let id = format!(
+            "exclusion-{}-{}-{}",
+            current_unix_seconds(),
+            std::process::id(),
+            guard.next_id("exclude")
+        );
+        next.entries.push(CleanupExclusion {
+            id,
+            rule_id: candidate.rule_id,
+            owner: candidate.owner,
+            path: candidate.canonical_path.to_string_lossy().to_string(),
+            created_at: current_unix_seconds(),
+        });
+        persist_exclusions(&guard.home, &next)?;
+        guard.exclusions = next;
+        Ok(guard.exclusions.entries.clone())
+    })
+    .await
+    .map_err(|error| format!("exclusions task failed: {error}"))?
 }
 
 #[tauri::command]
-fn remove_cleanup_exclusion(
+async fn remove_cleanup_exclusion(
     state: tauri::State<'_, AppState>,
     exclusion_id: String,
 ) -> Result<Vec<CleanupExclusion>, String> {
-    let mut engine = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state unavailable")?;
-    let mut next = engine.exclusions.clone();
-    let before = next.entries.len();
-    next.entries.retain(|entry| entry.id != exclusion_id);
-    if next.entries.len() == before {
-        return Err("cleanup exclusion not found".into());
-    }
-    next.revision = next.revision.saturating_add(1);
-    persist_exclusions(&engine.home, &next)?;
-    engine.exclusions = next;
-    Ok(engine.exclusions.entries.clone())
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = engine.lock().map_err(|_| "engine state unavailable")?;
+        if let Some(error) = &guard.exclusions_error {
+            return Err(error.clone());
+        }
+        let mut next = guard.exclusions.clone();
+        let before = next.entries.len();
+        next.entries.retain(|entry| entry.id != exclusion_id);
+        if next.entries.len() == before {
+            return Err("cleanup exclusion not found".into());
+        }
+        next.revision = next.revision.saturating_add(1);
+        persist_exclusions(&guard.home, &next)?;
+        guard.exclusions = next;
+        Ok(guard.exclusions.entries.clone())
+    })
+    .await
+    .map_err(|error| format!("exclusions task failed: {error}"))?
 }
 
 fn run_path(home: &Path, id: &str) -> PathBuf {
@@ -2878,12 +4796,20 @@ fn persist_run_record(home: &Path, record: &RunRecord) -> Result<(), String> {
     write_json_atomically(&run_path(home, &record.id), record)
 }
 
+fn persist_run_record_checked(home: &Path, record: &RunRecord) -> Result<(), StorageWriteError> {
+    write_json_atomically_checked(&run_path(home, &record.id), record)
+}
+
 struct RunJournal {
     record: RunRecord,
+    /// When the volume is completely full (`ENOSPC`), Deslop switches to
+    /// in-memory journaling instead of refusing to clean the disk, then
+    /// retries saving the full record once `finish` runs after deletions.
+    degraded: bool,
 }
 
 impl RunJournal {
-    fn begin(home: &Path, run_nonce: u64) -> Result<Self, String> {
+    fn new_record(run_nonce: u64) -> RunRecord {
         let started_at = current_unix_seconds();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2893,31 +4819,53 @@ impl RunJournal {
             "run-{started_at}-{nanos}-{}-{run_nonce}",
             std::process::id()
         );
+        RunRecord {
+            id,
+            schema_version: RUN_SCHEMA_VERSION,
+            policy_fingerprint: POLICY_FINGERPRINT.into(),
+            started_at,
+            completed_at: 0,
+            status: "running".into(),
+            freed: 0,
+            freed_size_unknown: false,
+            deleted: 0,
+            completed: 0,
+            skipped: 0,
+            errors: 0,
+            actions: Vec::new(),
+            outcomes: Vec::new(),
+            free_space_before: None,
+            free_space_after: None,
+            free_space_delta: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn begin(home: &Path, run_nonce: u64) -> Result<Self, String> {
         let journal = Self {
-            record: RunRecord {
-                id,
-                schema_version: RUN_SCHEMA_VERSION,
-                policy_fingerprint: POLICY_FINGERPRINT.into(),
-                started_at,
-                completed_at: 0,
-                status: "running".into(),
-                freed: 0,
-                freed_size_unknown: false,
-                deleted: 0,
-                skipped: 0,
-                errors: 0,
-                actions: Vec::new(),
-                outcomes: Vec::new(),
-                free_space_before: None,
-                free_space_after: None,
-                free_space_delta: None,
-            },
+            record: Self::new_record(run_nonce),
+            degraded: false,
         };
         persist_run_record(home, &journal.record)?;
         Ok(journal)
     }
 
-    fn intent(&mut self, home: &Path, candidate: &CandidateInternal) -> Result<(), String> {
+    fn begin_for_clean(home: &Path, run_nonce: u64) -> Result<(Self, Option<String>), String> {
+        let mut journal = Self {
+            record: Self::new_record(run_nonce),
+            degraded: false,
+        };
+        match persist_run_record_checked(home, &journal.record) {
+            Ok(()) => Ok((journal, None)),
+            Err(error) if error.is_no_space => {
+                journal.degraded = true;
+                Ok((journal, Some(error.message)))
+            }
+            Err(error) => Err(error.message),
+        }
+    }
+
+    fn push_intent(&mut self, candidate: &CandidateInternal) {
         self.record.actions.push(RunAction {
             candidate_id: candidate.id.clone(),
             path: candidate.canonical_path.to_string_lossy().to_string(),
@@ -2933,10 +4881,38 @@ impl RunJournal {
                     .into(),
             updated_at: current_unix_seconds(),
         });
+    }
+
+    #[cfg(test)]
+    fn intent(&mut self, home: &Path, candidate: &CandidateInternal) -> Result<(), String> {
+        self.push_intent(candidate);
         persist_run_record(home, &self.record)
     }
 
-    fn record_outcome(&mut self, home: &Path, outcome: CandidateOutcome) -> Result<(), String> {
+    fn intent_checked(
+        &mut self,
+        home: &Path,
+        candidate: &CandidateInternal,
+        record_error: &mut Option<String>,
+    ) -> Result<(), String> {
+        self.push_intent(candidate);
+        if self.degraded {
+            return Ok(());
+        }
+        match persist_run_record_checked(home, &self.record) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_no_space => {
+                self.degraded = true;
+                if record_error.is_none() {
+                    *record_error = Some(error.message);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error.message),
+        }
+    }
+
+    fn push_outcome(&mut self, outcome: CandidateOutcome) {
         if let Some(action) = self
             .record
             .actions
@@ -2956,7 +4932,35 @@ impl RunJournal {
             action.updated_at = current_unix_seconds();
         }
         self.record.outcomes.push(outcome);
+    }
+
+    #[cfg(test)]
+    fn record_outcome(&mut self, home: &Path, outcome: CandidateOutcome) -> Result<(), String> {
+        self.push_outcome(outcome);
         persist_run_record(home, &self.record)
+    }
+
+    fn record_outcome_checked(
+        &mut self,
+        home: &Path,
+        outcome: CandidateOutcome,
+        record_error: &mut Option<String>,
+    ) -> Result<(), String> {
+        self.push_outcome(outcome);
+        if self.degraded {
+            return Ok(());
+        }
+        match persist_run_record_checked(home, &self.record) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_no_space => {
+                self.degraded = true;
+                if record_error.is_none() {
+                    *record_error = Some(error.message);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error.message),
+        }
     }
 
     fn finish(&mut self, home: &Path, result: &CleanResult) -> Result<(), String> {
@@ -2968,22 +4972,35 @@ impl RunJournal {
         self.record.free_space_after = result.free_space_after;
         self.record.free_space_delta = result.free_space_delta;
         self.record.deleted = result.deleted.len();
+        self.record.completed = result.completed.len();
         self.record.skipped = result.skipped.len();
         self.record.errors = result.errors.len();
         persist_run_record(home, &self.record)
     }
 }
 
-fn load_run_history(home: &Path) -> Vec<RunRecord> {
+fn load_run_history_with_active(home: &Path, active_run_id: Option<&str>) -> Vec<RunRecord> {
     let mut records: Vec<RunRecord> = fs::read_dir(runs_dir(home))
         .ok()
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| fs::read(entry.path()).ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            if name_str.starts_with('.') || !name_str.ends_with(".json") {
+                return None;
+            }
+            let ft = entry.file_type().ok()?;
+            if !ft.is_file() {
+                return None;
+            }
+            fs::read(entry.path()).ok()
+        })
         .filter_map(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+        .filter(|record| record.schema_version >= 1 && record.schema_version <= RUN_SCHEMA_VERSION)
         .map(|mut record| {
-            if record.status == "running" {
+            if record.status == "running" && active_run_id != Some(record.id.as_str()) {
                 record.status = "interrupted".into();
                 for action in &mut record.actions {
                     if action.status == "intended" {
@@ -2995,9 +5012,19 @@ fn load_run_history(home: &Path) -> Vec<RunRecord> {
             record
         })
         .collect();
-    records.sort_by(|a, b| b.completed_at.cmp(&a.completed_at));
+    records.sort_by(|a, b| {
+        b.completed_at
+            .max(b.started_at)
+            .cmp(&a.completed_at.max(a.started_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
     records.truncate(20);
     records
+}
+
+#[cfg(test)]
+fn load_run_history(home: &Path) -> Vec<RunRecord> {
+    load_run_history_with_active(home, None)
 }
 
 #[derive(Serialize)]
@@ -3091,6 +5118,16 @@ fn default_roots(state: tauri::State<'_, AppState>) -> Result<Vec<String>, Strin
 #[tauri::command]
 fn home_dir(state: tauri::State<'_, AppState>) -> Result<String, String> {
     Ok(state.home.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn full_disk_access_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<FullDiskAccessStatus, String> {
+    let home = state.home.clone();
+    tauri::async_runtime::spawn_blocking(move || Ok(probe_full_disk_access(&home)))
+        .await
+        .map_err(|error| format!("Full Disk Access check failed: {error}"))?
 }
 
 #[tauri::command]
@@ -3269,59 +5306,29 @@ fn cancel_scan(state: tauri::State<'_, AppState>, id: String) -> Result<ScanJobS
     Ok(job.status.clone())
 }
 
-#[tauri::command]
-async fn preflight(
-    state: tauri::State<'_, AppState>,
-    snapshot_id: String,
-    candidate_ids: Vec<String>,
-) -> Result<Preflight, String> {
-    let engine = state.engine.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut state = engine.lock().map_err(|_| "engine state unavailable")?;
-        create_preflight(&mut state, snapshot_id, candidate_ids)
-    })
-    .await
-    .map_err(|error| format!("preflight task failed: {error}"))?
+struct EvaluatedPreflight {
+    entries: Vec<Entry>,
+    warnings: Vec<String>,
+    running_apps: Vec<String>,
+    blocked_entries: Vec<Admission>,
+    allowed_ids: BTreeSet<String>,
+    yellow_count: usize,
 }
 
-fn create_preflight(
-    state: &mut EngineState,
-    snapshot_id: String,
-    candidate_ids: Vec<String>,
-) -> Result<Preflight, String> {
-    create_preflight_with_probe(state, snapshot_id, candidate_ids, &SystemSafetyProbe)
-}
-
-fn create_preflight_with_probe(
-    state: &mut EngineState,
-    snapshot_id: String,
-    candidate_ids: Vec<String>,
+fn evaluate_preflight_candidates(
+    candidates: &[CandidateInternal],
+    home: &Path,
+    exclusions: &ExclusionsDocument,
     probe: &dyn SafetyProbe,
-) -> Result<Preflight, String> {
-    if candidate_ids.is_empty() {
-        return Err("select at least one scanned entry".into());
-    }
-    let supplied_count = candidate_ids.len();
-    let requested: BTreeSet<String> = candidate_ids.into_iter().collect();
-    let snapshot = state
-        .snapshots
-        .get(&snapshot_id)
-        .ok_or("scan snapshot is unavailable; rescan before cleaning")?;
-    if requested.len() != supplied_count {
-        return Err("duplicate candidate ids".into());
-    }
+) -> EvaluatedPreflight {
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     let mut running_apps = BTreeSet::new();
     let mut blocked_entries = Vec::new();
     let mut allowed_ids = BTreeSet::new();
     let mut yellow_count = 0;
-    for id in &requested {
-        let candidate = snapshot
-            .candidates
-            .get(id)
-            .ok_or_else(|| format!("candidate {id} was not in this snapshot"))?;
-        let admission = candidate_admission(candidate, &state.home, &state.exclusions, probe);
+    for candidate in candidates {
+        let admission = candidate_admission(candidate, home, exclusions, probe);
         if admission.state != "allowed" {
             if admission.state == "busy" {
                 running_apps.insert(candidate.owner.clone());
@@ -3337,7 +5344,7 @@ fn create_preflight_with_probe(
         if candidate.tier == Tier::Yellow {
             yellow_count += 1;
         }
-        allowed_ids.insert(id.clone());
+        allowed_ids.insert(candidate.id.clone());
         entries.push(Entry {
             id: candidate.id.clone(),
             path: candidate.canonical_path.to_string_lossy().to_string(),
@@ -3349,76 +5356,254 @@ fn create_preflight_with_probe(
             tier: candidate.tier,
         });
     }
+    EvaluatedPreflight {
+        entries,
+        warnings,
+        running_apps: running_apps.into_iter().collect(),
+        blocked_entries,
+        allowed_ids,
+        yellow_count,
+    }
+}
+
+fn finalize_preflight(
+    state: &mut EngineState,
+    snapshot_id: String,
+    requested: BTreeSet<String>,
+    exclusion_revision: u64,
+    evaluated: EvaluatedPreflight,
+) -> Result<Preflight, String> {
+    if let Some(error) = &state.exclusions_error {
+        return Err(error.clone());
+    }
+    if state.exclusions.revision != exclusion_revision {
+        return Err("cleanup exclusions changed during review; review the selection again".into());
+    }
     let id = state.next_id("preflight");
     state.preflights.insert(
         id.clone(),
         PreflightInternal {
             snapshot_id: snapshot_id.clone(),
             requested_candidate_ids: requested,
-            candidate_ids: allowed_ids,
-            exclusion_revision: state.exclusions.revision,
+            candidate_ids: evaluated.allowed_ids,
+            exclusion_revision,
         },
     );
-    let total = entries.iter().map(|entry| entry.size).sum();
-    let has_entries = !entries.is_empty();
+    let total = evaluated.entries.iter().map(|entry| entry.size).sum();
+    let has_entries = !evaluated.entries.is_empty();
     Ok(Preflight {
         id,
         snapshot_id,
-        entries,
+        entries: evaluated.entries,
         total,
-        yellow_count,
-        warnings,
-        running_apps: running_apps.into_iter().collect(),
-        blocked_entries,
-        requires_yellow_confirmation: yellow_count > 0 && has_entries,
+        yellow_count: evaluated.yellow_count,
+        warnings: evaluated.warnings,
+        running_apps: evaluated.running_apps,
+        blocked_entries: evaluated.blocked_entries,
+        requires_yellow_confirmation: evaluated.yellow_count > 0 && has_entries,
     })
 }
 
 #[tauri::command]
-async fn clean(
+async fn preflight(
     state: tauri::State<'_, AppState>,
-    preflight_id: String,
-    confirm_yellow: bool,
-) -> Result<CleanResult, String> {
+    snapshot_id: String,
+    candidate_ids: Vec<String>,
+) -> Result<Preflight, String> {
     let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut state = engine.lock().map_err(|_| "engine state unavailable")?;
-        clean_engine(&mut state, preflight_id, confirm_yellow)
+        if candidate_ids.is_empty() {
+            return Err("select at least one scanned entry".into());
+        }
+        let supplied_count = candidate_ids.len();
+        let requested: BTreeSet<String> = candidate_ids.into_iter().collect();
+        if requested.len() != supplied_count {
+            return Err("duplicate candidate ids".into());
+        }
+        let (home, exclusions, candidates) = {
+            let guard = engine.lock().map_err(|_| "engine state unavailable")?;
+            if let Some(error) = &guard.exclusions_error {
+                return Err(error.clone());
+            }
+            let snapshot = guard
+                .snapshots
+                .get(&snapshot_id)
+                .ok_or("scan snapshot is unavailable; rescan before cleaning")?;
+            let mut list = Vec::with_capacity(requested.len());
+            for id in &requested {
+                let candidate = snapshot
+                    .candidates
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| format!("candidate {id} was not in this snapshot"))?;
+                list.push(candidate);
+            }
+            (guard.home.clone(), guard.exclusions.clone(), list)
+        };
+        // Run safety probes outside `engine.lock()` with one cached process snapshot.
+        let probe = SystemSafetyProbe::new();
+        let evaluated = evaluate_preflight_candidates(&candidates, &home, &exclusions, &probe);
+        let mut guard = engine.lock().map_err(|_| "engine state unavailable")?;
+        finalize_preflight(
+            &mut guard,
+            snapshot_id,
+            requested,
+            exclusions.revision,
+            evaluated,
+        )
     })
     .await
-    .map_err(|error| format!("cleanup task failed: {error}"))?
+    .map_err(|error| format!("preflight task failed: {error}"))?
 }
 
-fn clean_engine(
-    state: &mut EngineState,
+/// Re-evaluates the full originally requested candidate set of an open
+/// preflight so the user can quit a blocking app and click Recheck without
+/// closing the dialog or losing their selection.
+#[tauri::command]
+async fn recheck_preflight(
+    state: tauri::State<'_, AppState>,
     preflight_id: String,
-    confirm_yellow: bool,
-) -> Result<CleanResult, String> {
-    clean_engine_with_probe(state, preflight_id, confirm_yellow, &SystemSafetyProbe)
+) -> Result<Preflight, String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (snapshot_id, requested, home, exclusions, candidates) = {
+            let guard = engine.lock().map_err(|_| "engine state unavailable")?;
+            if let Some(error) = &guard.exclusions_error {
+                return Err(error.clone());
+            }
+            let existing = guard
+                .preflights
+                .get(&preflight_id)
+                .ok_or("preflight is unavailable or already used")?;
+            let snapshot_id = existing.snapshot_id.clone();
+            let requested = existing.requested_candidate_ids.clone();
+            let snapshot = guard
+                .snapshots
+                .get(&snapshot_id)
+                .ok_or("scan snapshot is unavailable; rescan before cleaning")?;
+            let mut list = Vec::with_capacity(requested.len());
+            for id in &requested {
+                let candidate = snapshot
+                    .candidates
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| format!("candidate {id} was not in this snapshot"))?;
+                list.push(candidate);
+            }
+            (
+                snapshot_id,
+                requested,
+                guard.home.clone(),
+                guard.exclusions.clone(),
+                list,
+            )
+        };
+        let probe = SystemSafetyProbe::new();
+        let evaluated = evaluate_preflight_candidates(&candidates, &home, &exclusions, &probe);
+        let mut guard = engine.lock().map_err(|_| "engine state unavailable")?;
+        let next = finalize_preflight(
+            &mut guard,
+            snapshot_id,
+            requested,
+            exclusions.revision,
+            evaluated,
+        )?;
+        guard.preflights.remove(&preflight_id);
+        Ok(next)
+    })
+    .await
+    .map_err(|error| format!("preflight recheck failed: {error}"))?
 }
 
-fn clean_engine_with_probe(
+#[cfg(test)]
+fn create_preflight(
     state: &mut EngineState,
-    preflight_id: String,
-    confirm_yellow: bool,
+    snapshot_id: String,
+    candidate_ids: Vec<String>,
+) -> Result<Preflight, String> {
+    let probe = SystemSafetyProbe::new();
+    create_preflight_with_probe(state, snapshot_id, candidate_ids, &probe)
+}
+
+#[cfg(test)]
+fn create_preflight_with_probe(
+    state: &mut EngineState,
+    snapshot_id: String,
+    candidate_ids: Vec<String>,
     probe: &dyn SafetyProbe,
-) -> Result<CleanResult, String> {
-    let preflight = state
-        .preflights
-        .remove(&preflight_id)
-        .ok_or("preflight is unavailable or already used")?;
-    if preflight.exclusion_revision != state.exclusions.revision {
+) -> Result<Preflight, String> {
+    if let Some(error) = &state.exclusions_error {
+        return Err(error.clone());
+    }
+    if candidate_ids.is_empty() {
+        return Err("select at least one scanned entry".into());
+    }
+    let supplied_count = candidate_ids.len();
+    let requested: BTreeSet<String> = candidate_ids.into_iter().collect();
+    if requested.len() != supplied_count {
+        return Err("duplicate candidate ids".into());
+    }
+    let snapshot = state
+        .snapshots
+        .get(&snapshot_id)
+        .ok_or("scan snapshot is unavailable; rescan before cleaning")?;
+    let mut candidates = Vec::with_capacity(requested.len());
+    for id in &requested {
+        let candidate = snapshot
+            .candidates
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("candidate {id} was not in this snapshot"))?;
+        candidates.push(candidate);
+    }
+    let evaluated =
+        evaluate_preflight_candidates(&candidates, &state.home, &state.exclusions, probe);
+    let revision = state.exclusions.revision;
+    finalize_preflight(state, snapshot_id, requested, revision, evaluated)
+}
+
+struct CleanPlan {
+    home: PathBuf,
+    exclusions: ExclusionsDocument,
+    candidates: Vec<CandidateInternal>,
+    run_nonce: u64,
+}
+
+/// Validates and consumes a single-use preflight without consuming it on a
+/// missing `confirm_yellow` flag (so the user can confirm without losing review).
+fn take_clean_plan(
+    state: &mut EngineState,
+    preflight_id: &str,
+    confirm_yellow: bool,
+) -> Result<CleanPlan, String> {
+    if let Some(error) = &state.exclusions_error {
+        return Err(error.clone());
+    }
+    let (snapshot_id, exclusion_revision, requested_empty, candidate_ids) = {
+        let preflight = state
+            .preflights
+            .get(preflight_id)
+            .ok_or("preflight is unavailable or already used")?;
+        (
+            preflight.snapshot_id.clone(),
+            preflight.exclusion_revision,
+            preflight.requested_candidate_ids.is_empty(),
+            preflight.candidate_ids.clone(),
+        )
+    };
+    if exclusion_revision != state.exclusions.revision {
+        state.preflights.remove(preflight_id);
         return Err("cleanup exclusions changed after review; review the selection again".into());
     }
-    if preflight.requested_candidate_ids.is_empty() {
+    if requested_empty {
+        state.preflights.remove(preflight_id);
         return Err("preflight has no reviewed candidates".into());
     }
     let snapshot = state
         .snapshots
-        .get(&preflight.snapshot_id)
+        .get(&snapshot_id)
         .ok_or("scan snapshot is unavailable; rescan before cleaning")?;
-    let candidates: Vec<CandidateInternal> = preflight
-        .candidate_ids
+    let candidates: Vec<CandidateInternal> = candidate_ids
         .iter()
         .filter_map(|id| snapshot.candidates.get(id).cloned())
         .collect();
@@ -3434,29 +5619,116 @@ fn clean_engine_with_probe(
     if has_yellow && !confirm_yellow {
         return Err("YELLOW entries require explicit preflight confirmation".into());
     }
-    // Persist the run before beginning an effect. If storage is unavailable,
-    // fail closed rather than creating an un-auditable deletion.
-    let mut journal =
-        RunJournal::begin(&state.home, state.counter.fetch_add(1, Ordering::Relaxed))?;
+    state.preflights.remove(preflight_id);
+    Ok(CleanPlan {
+        home: state.home.clone(),
+        exclusions: state.exclusions.clone(),
+        candidates,
+        run_nonce: state.counter.fetch_add(1, Ordering::Relaxed),
+    })
+}
+
+#[tauri::command]
+async fn clean(
+    state: tauri::State<'_, AppState>,
+    preflight_id: String,
+    confirm_yellow: bool,
+) -> Result<CleanResult, String> {
+    let engine = state.engine.clone();
+    let clean_lock = state.clean_lock.clone();
+    let active_run_id = state.active_run_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _clean_guard = clean_lock
+            .try_lock()
+            .map_err(|_| "another cleanup is already running")?;
+        let plan = {
+            let mut guard = engine.lock().map_err(|_| "engine state unavailable")?;
+            take_clean_plan(&mut guard, &preflight_id, confirm_yellow)?
+        };
+        // Execute deletions and journaling outside `engine.lock()` so status,
+        // exclusions, and scan reads stay responsive during long cleanups.
+        let probe = SystemSafetyProbe::new();
+        execute_clean_plan(plan, &probe, Some(active_run_id))
+    })
+    .await
+    .map_err(|error| format!("cleanup task failed: {error}"))?
+}
+
+struct ActiveRunGuard(Option<Arc<Mutex<Option<String>>>>);
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn clean_engine_with_probe(
+    state: &mut EngineState,
+    preflight_id: String,
+    confirm_yellow: bool,
+    probe: &dyn SafetyProbe,
+) -> Result<CleanResult, String> {
+    clean_engine_with_probe_and_tracker(state, preflight_id, confirm_yellow, probe, None)
+}
+
+#[cfg(test)]
+fn clean_engine_with_probe_and_tracker(
+    state: &mut EngineState,
+    preflight_id: String,
+    confirm_yellow: bool,
+    probe: &dyn SafetyProbe,
+    active_run_slot: Option<Arc<Mutex<Option<String>>>>,
+) -> Result<CleanResult, String> {
+    let plan = take_clean_plan(state, &preflight_id, confirm_yellow)?;
+    execute_clean_plan(plan, probe, active_run_slot)
+}
+
+fn execute_clean_plan(
+    plan: CleanPlan,
+    probe: &dyn SafetyProbe,
+    active_run_slot: Option<Arc<Mutex<Option<String>>>>,
+) -> Result<CleanResult, String> {
+    let home = &plan.home;
+    let exclusions = &plan.exclusions;
+    let candidates = plan.candidates;
+    // Persist the run before beginning an effect. Non-ENOSPC errors still fail
+    // closed; on a 100%-full disk (`ENOSPC`), continue in degraded in-memory
+    // mode so cleanup can actually reclaim space and write the record at finish.
+    let (mut journal, mut record_error) = RunJournal::begin_for_clean(home, plan.run_nonce)?;
+    if let Some(slot) = &active_run_slot {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(journal.record.id.clone());
+        }
+    }
+    let _active_run_guard = ActiveRunGuard(active_run_slot);
     // The volume delta is reported next to Deslop's own accounting so the
     // user can see snapshot/open-file effects instead of trusting one number.
-    let free_space_before = free_space(&state.home);
+    let free_space_before = free_space(home);
     let mut freed_size_unknown = false;
     let mut outcomes = Vec::new();
     let mut deleted = Vec::new();
+    let mut completed = Vec::new();
     let mut skipped = Vec::new();
     let mut errors = Vec::new();
     let mut reinstall = BTreeMap::new();
-    let mut record_error = None;
+    let mut journal_fatal = false;
     for candidate in &candidates {
         let id = &candidate.id;
         let path = candidate.canonical_path.clone();
-        let admission = candidate_admission(candidate, &state.home, &state.exclusions, probe);
+        let admission = candidate_admission(candidate, home, exclusions, probe);
         if admission.state != "allowed" {
             skipped.push(format!("{} — {}", path.display(), admission.detail));
             let outcome = CandidateOutcome::skipped(candidate, admission);
-            if let Err(error) = journal.record_outcome(&state.home, outcome.clone()) {
+            if let Err(error) =
+                journal.record_outcome_checked(home, outcome.clone(), &mut record_error)
+            {
                 record_error = Some(error);
+                journal_fatal = true;
                 outcomes.push(CandidateOutcome {
                     status: "unknown".into(),
                     detail: "cleanup journal could not record this skipped action".into(),
@@ -3480,14 +5752,18 @@ fn clean_engine_with_probe(
             }
         };
         // Measurement can take long enough for a concurrent rename,
-        // application start, or database open. Re-run the *entire* admission
-        // and identity policy at the final action boundary.
-        let final_admission = candidate_admission(candidate, &state.home, &state.exclusions, probe);
+        // application start, or database open. Invalidate cached process/lock
+        // snapshots and re-run the *entire* admission policy at the boundary.
+        probe.invalidate_process_cache();
+        let final_admission = candidate_admission(candidate, home, exclusions, probe);
         if final_admission.state != "allowed" {
             skipped.push(format!("{} — {}", path.display(), final_admission.detail));
             let outcome = CandidateOutcome::skipped(candidate, final_admission);
-            if let Err(error) = journal.record_outcome(&state.home, outcome.clone()) {
+            if let Err(error) =
+                journal.record_outcome_checked(home, outcome.clone(), &mut record_error)
+            {
                 record_error = Some(error);
+                journal_fatal = true;
                 outcomes.push(CandidateOutcome {
                     status: "unknown".into(),
                     detail: "cleanup journal could not record this skipped action".into(),
@@ -3501,8 +5777,9 @@ fn clean_engine_with_probe(
         // The durable intent is the last step before the effect. If the app
         // exits after this write and before the outcome write, history reports
         // the action as interrupted/unknown instead of claiming success.
-        if let Err(error) = journal.intent(&state.home, candidate) {
-            record_error = Some(error.clone());
+        if let Err(error) = journal.intent_checked(home, candidate, &mut record_error) {
+            record_error = Some(error);
+            journal_fatal = true;
             let detail = "cleanup journal could not persist the action intent; nothing was deleted"
                 .to_string();
             errors.push(format!("{} — {detail}", path.display()));
@@ -3513,7 +5790,7 @@ fn clean_engine_with_probe(
             break;
         }
         let outcome = match candidate.action {
-            ActionMethod::NativeTool => match execute_native_tool(candidate) {
+            ActionMethod::NativeTool => match execute_native_tool(candidate, home) {
                 Ok(()) => CandidateOutcome {
                     detail: "The installed tool completed its own prune operation; released space is not estimated.".into(),
                     ..CandidateOutcome::without_effect(id, &path, "completed", String::new())
@@ -3551,11 +5828,13 @@ fn clean_engine_with_probe(
             }
         };
         let outcome = outcome.for_candidate(candidate);
-        if let Err(error) = journal.record_outcome(&state.home, outcome.clone()) {
+        if let Err(error) = journal.record_outcome_checked(home, outcome.clone(), &mut record_error)
+        {
             // The filesystem effect may have completed, but it is not safe
             // to report it as a confirmed result without its journal record.
             // Do not process later candidates.
             record_error = Some(error);
+            journal_fatal = true;
             freed_size_unknown = true;
             errors.push(format!(
                 "{} — cleanup outcome is unknown because the journal write failed",
@@ -3579,7 +5858,16 @@ fn clean_engine_with_probe(
                 }
                 deleted.push(outcome.path.clone());
             }
-            "partial" | "error" => errors.push(format!("{} — {}", path.display(), outcome.detail)),
+            "completed" => {
+                freed_size_unknown = true;
+                completed.push(outcome.path.clone());
+            }
+            "partial" | "error" => {
+                if outcome.measurement == "unknown" {
+                    freed_size_unknown = true;
+                }
+                errors.push(format!("{} — {}", path.display(), outcome.detail));
+            }
             _ => {}
         }
         if matches!(
@@ -3596,7 +5884,7 @@ fn clean_engine_with_probe(
         .iter()
         .filter(|outcome| matches!(outcome.status.as_str(), "deleted" | "partial" | "recreated"))
         .fold(0u64, |total, outcome| total.saturating_add(outcome.freed));
-    let free_space_after = free_space(&state.home);
+    let free_space_after = free_space(home);
     let mut result = CleanResult {
         run_id: Some(journal.record.id.clone()),
         record_error,
@@ -3607,13 +5895,21 @@ fn clean_engine_with_probe(
         free_space_delta: free_space_delta(free_space_before, free_space_after),
         outcomes,
         deleted,
+        completed,
         skipped,
         errors,
         reinstall: reinstall.into_iter().collect(),
     };
-    if result.record_error.is_none() {
-        if let Err(error) = journal.finish(&state.home, &result) {
-            result.record_error = Some(error);
+    if !journal_fatal {
+        match journal.finish(home, &result) {
+            Ok(()) => {
+                // If we degraded earlier due to ENOSPC, space has now been
+                // reclaimed and the full record is durably persisted.
+                result.record_error = None;
+            }
+            Err(error) => {
+                result.record_error = Some(error);
+            }
         }
     }
     Ok(result)
@@ -3683,7 +5979,12 @@ fn classify_removal(
 
 #[tauri::command]
 fn run_history(state: tauri::State<'_, AppState>) -> Result<Vec<RunRecord>, String> {
-    Ok(load_run_history(&state.home))
+    let active = state
+        .active_run_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    Ok(load_run_history_with_active(&state.home, active.as_deref()))
 }
 
 const PREFERENCES_SCHEMA_VERSION: u32 = 1;
@@ -4339,6 +6640,63 @@ fn cancel_tree_scan(
     Ok(job.status.clone())
 }
 
+fn reveal_path_in_os(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(path)
+            .status()
+            .map_err(|error| format!("Finder could not be opened: {error}"))?;
+        if !status.success() {
+            return Err("Finder could not reveal the selected item".into());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let display = path.to_string_lossy();
+        let trimmed = display.strip_prefix(r"\\?\").unwrap_or(&display);
+        Command::new("explorer.exe")
+            .arg(format!("/select,{trimmed}"))
+            .spawn()
+            .map_err(|error| format!("Explorer could not be opened: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = path;
+        Err("File reveal is unavailable on this platform".into())
+    }
+}
+
+#[tauri::command]
+async fn reveal_candidate(
+    state: tauri::State<'_, AppState>,
+    snapshot_id: String,
+    candidate_id: String,
+) -> Result<(), String> {
+    let home = state.home.clone();
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = {
+            let guard = engine.lock().map_err(|_| "engine state unavailable")?;
+            guard
+                .snapshots
+                .get(&snapshot_id)
+                .and_then(|snapshot| snapshot.candidates.get(&candidate_id))
+                .map(|candidate| candidate.canonical_path.clone())
+                .ok_or("candidate is unavailable; rescan to reveal it")?
+        };
+        if !path.starts_with(&home) {
+            return Err("path is outside HOME".into());
+        }
+        reveal_path_in_os(&path)
+    })
+    .await
+    .map_err(|error| format!("reveal task failed: {error}"))?
+}
+
 #[tauri::command]
 fn reveal_map_node(
     state: tauri::State<'_, AppState>,
@@ -4352,34 +6710,7 @@ fn reveal_map_node(
             .map_err(|_| "map snapshot state unavailable")?;
         resolve_map_node(&snapshots, &snapshot_id, &node_id)?
     };
-    #[cfg(target_os = "macos")]
-    {
-        let status = Command::new("open")
-            .arg("-R")
-            .arg(&path)
-            .status()
-            .map_err(|error| format!("Finder could not be opened: {error}"))?;
-        if !status.success() {
-            return Err("Finder could not reveal the selected map node".into());
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        let status = Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.to_string_lossy()))
-            .status()
-            .map_err(|error| format!("Explorer could not reveal the selected map node: {error}"))?;
-        if !status.success() {
-            return Err("Explorer could not reveal the selected map node".into());
-        }
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = path;
-        Err("File reveal is unavailable on this platform".into())
-    }
+    reveal_path_in_os(&path)
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -4768,20 +7099,24 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             engine: Arc::new(Mutex::new(EngineState::new(home.clone()))),
+            clean_lock: Arc::new(Mutex::new(())),
             home,
             scan_jobs: Arc::new(Mutex::new(BTreeMap::new())),
             tree_jobs: Arc::new(Mutex::new(BTreeMap::new())),
             map_snapshots: Arc::new(Mutex::new(BTreeMap::new())),
+            active_run_id: Arc::new(Mutex::new(None)),
             next_job: AtomicU64::new(1),
         })
         .invoke_handler(tauri::generate_handler![
             default_roots,
             disk_info,
+            full_disk_access_status,
             scan,
             start_scan,
             scan_job_status,
             cancel_scan,
             preflight,
+            recheck_preflight,
             clean,
             run_history,
             cleanup_exclusions,
@@ -4793,6 +7128,7 @@ pub fn run() {
             start_tree_scan,
             tree_job_status,
             cancel_tree_scan,
+            reveal_candidate,
             reveal_map_node,
             external_link_availability,
             open_external_link,
@@ -4841,6 +7177,7 @@ mod tests {
             required_probe: ProbeRequirement::None,
             native_tool: None,
             project_root: None,
+            project_git_root: None,
             project_artifact: None,
             canonical_path,
             identity,
@@ -5193,6 +7530,7 @@ mod tests {
             freed: 0,
             freed_size_unknown: false,
             deleted: 0,
+            completed: 0,
             skipped: 0,
             errors: 0,
             outcomes: Vec::new(),
@@ -5236,12 +7574,17 @@ mod tests {
             .success());
         let state = engine(&home);
         let mut candidates = BTreeMap::new();
+        let mut skipped = Vec::new();
+        let cancelled = AtomicBool::new(false);
         add_project_artifact_candidates(
             &state,
             "project-snapshot",
             &[project.canonicalize().unwrap()],
             &mut candidates,
-        );
+            &mut skipped,
+            &cancelled,
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 1);
         let candidate = candidates.values().next().unwrap();
         assert_eq!(
@@ -5279,9 +7622,15 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        let cancelled = AtomicBool::new(false);
+        let canon_home = home.canonicalize().unwrap();
+        let canon_project = project.canonicalize().unwrap();
+        let canon_artifact = artifact.canonicalize().unwrap();
         assert!(inspect_project_artifact(
-            &project.canonicalize().unwrap(),
-            &artifact.canonicalize().unwrap()
+            Some(&canon_project),
+            &canon_artifact,
+            &canon_home,
+            &cancelled,
         )
         .is_err());
         assert!(Command::new("git")
@@ -5294,8 +7643,10 @@ mod tests {
         fs::remove_file(artifact.join("tracked")).unwrap();
         fs::create_dir_all(artifact.join("nested/.git")).unwrap();
         assert!(inspect_project_artifact(
-            &project.canonicalize().unwrap(),
-            &artifact.canonicalize().unwrap()
+            Some(&canon_project),
+            &canon_artifact,
+            &canon_home,
+            &cancelled,
         )
         .is_err());
         fs::remove_dir_all(home).unwrap();
@@ -5635,11 +7986,18 @@ mod tests {
         fs::create_dir_all(&code_cookies).unwrap();
         fs::create_dir_all(&npm_cache).unwrap();
         fs::create_dir_all(&generic_cache).unwrap();
-        let editors = rules::windows_paths_for_locations("editors", &home, &local, &roaming);
-        let packages = rules::windows_paths_for_locations("pkg", &home, &local, &roaming);
+        let editors =
+            rules::windows_paths_for_locations("editors", &home, Some(&local), Some(&roaming));
+        let packages =
+            rules::windows_paths_for_locations("pkg", &home, Some(&local), Some(&roaming));
+        let local_only_pkg = rules::windows_paths_for_locations("pkg", &home, Some(&local), None);
         assert!(editors.contains(&code_cache));
         assert!(!editors.contains(&code_cookies));
         assert!(packages.contains(&npm_cache));
+        assert!(local_only_pkg.contains(&npm_cache));
+        assert!(!packages
+            .iter()
+            .any(|p| p.to_string_lossy().contains("pnpm-store")));
         assert!(!editors.contains(&generic_cache));
         fs::remove_dir_all(home).unwrap();
     }
@@ -5861,6 +8219,10 @@ mod tests {
     const STABLE_REASON_CODES: &[&str] = &[
         "allowed",
         "identity_or_scope_changed",
+        "not_found",
+        "permission_denied",
+        "project_limit_or_symlink",
+        "tool_unavailable",
         "excluded",
         "manual_only",
         "owner_running",
@@ -5966,30 +8328,78 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn live_singleton_lock_blocks_and_dead_pid_lock_admits() {
+        let cursor_proc = ProcessEntry {
+            uid: 501,
+            pid: 4242,
+            comm_path: "/Applications/Cursor.app/Contents/MacOS/Cursor".into(),
+            comm_name: "Cursor".into(),
+        };
+        let unrelated_proc = ProcessEntry {
+            uid: 501,
+            pid: 4242,
+            comm_path: "/usr/bin/sleep".into(),
+            comm_name: "sleep".into(),
+        };
+        let other_user_proc = ProcessEntry {
+            uid: 502,
+            pid: 4242,
+            comm_path: "/Applications/Cursor.app/Contents/MacOS/Cursor".into(),
+            comm_name: "Cursor".into(),
+        };
+        // Same host + same UID + matching owner process → Busy.
+        assert!(matches!(
+            evaluate_singleton_lock_target(
+                "Cursor",
+                "my-mac.local",
+                4242,
+                Some("my-mac.local"),
+                501,
+                &mut |_| Ok(Some(cursor_proc.clone())),
+            ),
+            ProbeState::Busy(_)
+        ));
+        // Lock copied from another Mac → ignored (Idle).
+        assert_eq!(
+            evaluate_singleton_lock_target(
+                "Cursor",
+                "old-mac.local",
+                4242,
+                Some("my-mac.local"),
+                501,
+                &mut |_| Ok(Some(cursor_proc.clone())),
+            ),
+            ProbeState::Idle
+        );
+        // Recycled PID owned by an unrelated command → Idle.
+        assert_eq!(
+            evaluate_singleton_lock_target(
+                "Cursor",
+                "my-mac.local",
+                4242,
+                Some("my-mac.local"),
+                501,
+                &mut |_| Ok(Some(unrelated_proc.clone())),
+            ),
+            ProbeState::Idle
+        );
+        // Different UID → Idle.
+        assert_eq!(
+            evaluate_singleton_lock_target(
+                "Cursor",
+                "my-mac.local",
+                4242,
+                Some("my-mac.local"),
+                501,
+                &mut |_| Ok(Some(other_user_proc.clone())),
+            ),
+            ProbeState::Idle
+        );
+        // Dead PID on disk → allowed.
         let home = fixture();
         let state = engine(&home);
         let candidate = electron_candidate(&state.home, "Cursor");
-        write_singleton_lock(
-            &state.home,
-            "Cursor",
-            &format!("build-host.local-{}", std::process::id()),
-        );
-        let admission = candidate_admission(
-            &candidate,
-            &state.home,
-            &state.exclusions,
-            &FakeProbe::idle(),
-        );
-        assert_eq!(admission.state, "busy");
-        assert_eq!(admission.reason_code, "singleton_lock_live");
-        assert_eq!(admission.owner, "Cursor");
-        assert_stable_reason(&admission);
-
-        write_singleton_lock(
-            &state.home,
-            "Cursor",
-            &format!("build-host.local-{}", dead_pid()),
-        );
+        let host = local_hostname().unwrap_or_else(|| "localhost".into());
+        write_singleton_lock(&state.home, "Cursor", &format!("{host}-{}", dead_pid()));
         let admission = candidate_admission(
             &candidate,
             &state.home,
@@ -5998,6 +8408,19 @@ mod tests {
         );
         assert_eq!(admission.state, "allowed");
         assert_stable_reason(&admission);
+        // Foreign host pointing at current (live) PID → allowed.
+        write_singleton_lock(
+            &state.home,
+            "Cursor",
+            &format!("foreign-host-{}", std::process::id()),
+        );
+        let admission = candidate_admission(
+            &candidate,
+            &state.home,
+            &state.exclusions,
+            &FakeProbe::idle(),
+        );
+        assert_eq!(admission.state, "allowed");
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -6245,9 +8668,11 @@ mod tests {
         let preflight =
             create_preflight_with_probe(&mut state, snapshot_id, vec![id], &probe).unwrap();
         let result = clean_engine_with_probe(&mut state, preflight.id, false, &probe).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        if locked.exists() {
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+        }
         if result.outcomes[0].status == "deleted" {
-            eprintln!("SKIP: directory permissions are not enforced for this user");
+            eprintln!("SKIP: read-only directory was cleared or permissions are not enforced");
             fs::remove_dir_all(home).unwrap();
             return;
         }
@@ -6456,7 +8881,7 @@ mod tests {
                 &home.join("Library/Caches/com.openai.codex"),
                 &home
             ),
-            "Codex"
+            "Codex Desktop"
         );
         fs::remove_dir_all(home).unwrap();
     }
@@ -6494,7 +8919,7 @@ mod tests {
                 &arcadia.join("Library/Application Support/Claude/Cache"),
                 arcadia
             ),
-            "Claude"
+            "Claude Desktop"
         );
         let luvi = Path::new("/Users/luvi");
         assert_eq!(
@@ -6637,19 +9062,25 @@ mod tests {
             ],
         );
         let paths = rules::paths_for("xcode", &home);
-        assert_eq!(paths.len(), 5);
+        assert_eq!(paths.len(), 6);
+        assert!(paths.contains(&home.join("Library/Developer/CoreSimulator/Devices")));
         for excluded in [
             "Library/Developer/Xcode/Archives",
-            "Library/Developer/CoreSimulator/Devices",
             "Library/Caches/com.apple.dt.Xcode",
         ] {
             assert!(!paths.contains(&home.join(excluded)));
         }
+        assert!(rules::paths_for("review_dev", &home)
+            .contains(&home.join("Library/Developer/Xcode/Archives")));
         let rule = rule_for_id("xcode").unwrap();
         let tier = |relative: &str| candidate_tier(rule, &home.join(relative));
         assert_eq!(tier("Library/Developer/Xcode/DerivedData"), Tier::Yellow);
         assert_eq!(
             tier("Library/Developer/Xcode/iOS DeviceSupport"),
+            Tier::Yellow
+        );
+        assert_eq!(
+            tier("Library/Developer/CoreSimulator/Devices"),
             Tier::Yellow
         );
         assert_eq!(tier("Library/Developer/CoreSimulator/Caches"), Tier::Green);
@@ -6699,6 +9130,7 @@ mod tests {
             ".turbo/cache",
             "Library/Caches/Yarn",
             ".cargo/registry/cache",
+            ".cargo/registry/src",
             ".gradle/caches/build-cache-1",
             ".android/build-cache",
             "Library/Caches/Google/AndroidStudio2024.1",
@@ -6709,7 +9141,6 @@ mod tests {
             ".cache/other-tool",
             ".turbo/config",
             ".yarn/berry",
-            ".cargo/registry/src",
             ".cargo/bin",
             ".gradle/caches/modules-2",
             ".android/avd",
@@ -6719,8 +9150,8 @@ mod tests {
         }
         let rule = rule_for_id("devcaches").unwrap();
         let owner = |relative: &str| candidate_owner(rule, &home.join(relative), &home);
-        assert_eq!(owner(".cache/typescript"), "Node tooling");
-        assert_eq!(owner(".cache/mypy"), "Python tooling");
+        assert_eq!(owner(".cache/typescript"), "TypeScript");
+        assert_eq!(owner(".cache/mypy"), "mypy");
         assert_eq!(owner("Library/Caches/Yarn"), "Yarn");
         assert_eq!(owner(".cargo/registry/cache"), "Cargo");
         assert_eq!(owner(".gradle/caches/build-cache-1"), "Gradle");
@@ -6776,6 +9207,7 @@ mod tests {
             "Library/Application Support/Steam/steamapps/shadercache",
             "Library/Application Support/Adobe/Common/Media Cache Files",
             "Library/Caches/com.getdropbox.dropbox",
+            "Library/Caches/com.spotify.client",
             "Library/Caches/us.zoom.xos",
             "Library/Caches/notion.id",
         ] {
@@ -6788,7 +9220,6 @@ mod tests {
             "Library/Application Support/Steam/steamapps/common",
             "Library/Application Support/Steam/userdata",
             "Library/Application Support/Adobe/Common/Presets",
-            "Library/Caches/com.spotify.client",
             ".claude/projects",
             ".codex/sessions",
         ] {
@@ -6798,12 +9229,12 @@ mod tests {
         let owner = |relative: &str| candidate_owner(rule, &home.join(relative), &home);
         assert_eq!(
             owner("Library/Caches/com.anthropic.claudefordesktop"),
-            "Claude"
+            "Claude Desktop"
         );
-        assert_eq!(owner("Library/Logs/Claude"), "Claude");
+        assert_eq!(owner("Library/Logs/Claude"), "Claude Desktop");
         assert_eq!(
             owner("Library/Application Support/Codex/Crashpad/pending"),
-            "Codex"
+            "Codex Desktop"
         );
         assert_eq!(
             owner("Library/Application Support/discord/Cache"),
@@ -6823,6 +9254,11 @@ mod tests {
         let tier = |relative: &str| candidate_tier(rule, &home.join(relative));
         assert_eq!(tier("Library/Caches/us.zoom.xos"), Tier::Green);
         assert_eq!(
+            tier("Library/Application Support/Steam/steamapps/shadercache"),
+            Tier::Yellow
+        );
+        assert_eq!(tier("Library/Caches/com.spotify.client"), Tier::Yellow);
+        assert_eq!(
             tier("Library/Application Support/Adobe/Common/Media Cache Files"),
             Tier::Yellow
         );
@@ -6839,6 +9275,7 @@ mod tests {
             &[
                 "Library/Logs/Homebrew",
                 "Library/Logs/DiagnosticReports",
+                "Library/Logs/CrashReporter",
                 "Library/Logs/Claude",
                 "Library/Caches/com.apple.QuickLook.thumbnailcache",
                 "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard",
@@ -6846,16 +9283,36 @@ mod tests {
             ],
         );
         fs::write(home.join("Library/Logs/DiagnosticReports/crash.ips"), b"x").unwrap();
-        fs::write(home.join("Library/Logs/app.log"), b"x").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(48 * 3600);
+        let old_root_log = home.join("Library/Logs/old.log");
+        fs::File::create(&old_root_log)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let old_nested_log = home.join("Library/Logs/Homebrew/old.log");
+        fs::File::create(&old_nested_log)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let fresh_log = home.join("Library/Logs/fresh.log");
+        fs::write(&fresh_log, b"new").unwrap();
+        let crash_reporter_log = home.join("Library/Logs/CrashReporter/old.plist");
+        fs::File::create(&crash_reporter_log)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
         let paths = rules::paths_for("maclogs", &home);
-        assert!(paths.contains(&home.join("Library/Logs/Homebrew")));
-        assert!(paths.contains(&home.join("Library/Logs/app.log")));
+        assert!(paths.contains(&old_root_log));
+        assert!(paths.contains(&old_nested_log));
+        assert!(!paths.contains(&fresh_log));
+        assert!(!paths.contains(&home.join("Library/Logs/Homebrew")));
+        assert!(!paths.contains(&crash_reporter_log));
         assert!(paths.contains(&home.join("Library/Caches/com.apple.QuickLook.thumbnailcache")));
         assert!(paths.contains(&home.join(
             "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard"
         )));
+        assert!(paths.contains(&home.join("Library/Logs/DiagnosticReports")));
         assert!(!paths.contains(&home.join("Library/Logs")));
-        assert!(!paths.contains(&home.join("Library/Logs/DiagnosticReports")));
         assert!(!paths.contains(&home.join("Library/Logs/DiagnosticReports/crash.ips")));
         assert!(!paths.contains(&home.join("Library/Logs/Claude")));
         assert!(!paths.contains(
@@ -6865,6 +9322,19 @@ mod tests {
         let rule = rule_for_id("maclogs").unwrap();
         assert_eq!(rule.required_probe, ProbeRequirement::None);
         assert_eq!(rule.tier, Tier::Green);
+        assert_eq!(
+            candidate_tier(rule, &home.join("Library/Logs/DiagnosticReports")),
+            Tier::Yellow
+        );
+        assert_eq!(
+            candidate_tier(
+                rule,
+                &home.join(
+                    "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard"
+                )
+            ),
+            Tier::Yellow
+        );
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -6969,12 +9439,36 @@ mod tests {
             "Obsidian",
             "Steam",
             "Microsoft Teams",
-            "Adobe",
             "Dropbox",
             "Google Drive",
             "OneDrive",
-            "Node tooling",
-            "Python tooling",
+            "Dia",
+            "Arc",
+            "Claude Desktop",
+            "Claude Code",
+            "Codex Desktop",
+            "Codex CLI",
+            "Spotify",
+            "Linear",
+            "Raycast",
+            "Windsurf",
+            "Zed",
+            "Antigravity",
+            "Opera",
+            "Zen",
+            "Orion",
+            "JetBrains",
+            "Playwright",
+            "CoreSimulator",
+            "TypeScript",
+            "Vite",
+            "Ruff",
+            "mypy",
+            "Go",
+            "Rustup",
+            "CocoaPods",
+            "Poetry",
+            "SwiftPM",
             "Yarn",
             "Cargo",
             "Gradle",
@@ -6982,8 +9476,8 @@ mod tests {
             "Android Studio",
         ] {
             assert!(
-                !process_names_for_owner(owner).is_empty(),
-                "no process names for {owner}"
+                !process_matchers_for_owner(owner).is_empty(),
+                "no process matchers for {owner}"
             );
         }
         assert!(process_names_for_owner("Google Chrome").contains(&"Google Chrome Helper"));
@@ -6993,6 +9487,540 @@ mod tests {
             .contains(&home.join("Library/Application Support/Google/Chrome")));
         assert!(singleton_lock_dirs("Discord", &chrome_cache, &home)
             .contains(&home.join("Library/Application Support/discord")));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_timeout_drains_large_stdout_without_deadlock() {
+        let mut command = Command::new("sh");
+        // 256 KiB exceeds the macOS/Linux OS pipe buffer (~16-64 KiB).
+        command
+            .arg("-c")
+            .arg("dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'x'");
+        let output = output_with_timeout(&mut command, Duration::from_secs(3))
+            .expect("large stdout should drain without deadlocking");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 256 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn best_effort_removal_clears_readonly_dir_and_preserves_symlink_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = fixture();
+        let outside = root.join("outside-keep.txt");
+        fs::write(&outside, b"important").unwrap();
+        let cache = root.join("cache");
+        let ro_dir = cache.join("readonly");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_file = ro_dir.join("file.bin");
+        fs::write(&ro_file, b"data").unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("link")).unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        remove_authorized_candidate(&cache, true).unwrap();
+        assert!(!cache.exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"important");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_exclusions_fails_closed_on_corrupt_json_and_blocks_preflight() {
+        let home = fixture();
+        let excl = exclusions_path(&home);
+        fs::create_dir_all(excl.parent().unwrap()).unwrap();
+        fs::write(&excl, b"{not valid json").unwrap();
+        assert!(load_exclusions(&home).is_err());
+
+        let cache = home.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let mut state = engine(&home);
+        assert!(state.exclusions_error.is_some());
+        let candidate = fixture_candidate(cache, "pkg");
+        let id = candidate.id.clone();
+        let snapshot_id = snapshot_with_candidate(&mut state, candidate);
+        let err =
+            create_preflight_with_probe(&mut state, snapshot_id, vec![id], &FakeProbe::idle())
+                .err()
+                .expect("preflight must fail closed on corrupt exclusions");
+        assert!(err.contains("corrupt"));
+        // File must not have been overwritten or removed.
+        assert_eq!(fs::read(&excl).unwrap(), b"{not valid json");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn run_history_keeps_active_run_orders_interrupted_and_ignores_tmp() {
+        let home = fixture();
+        let runs = runs_dir(&home);
+        fs::create_dir_all(&runs).unwrap();
+        let mut old_done = RunJournal::new_record(1);
+        old_done.id = "run-old".into();
+        old_done.started_at = 100;
+        old_done.completed_at = 110;
+        old_done.status = "completed".into();
+        persist_run_record(&home, &old_done).unwrap();
+
+        let mut interrupted = RunJournal::new_record(2);
+        interrupted.id = "run-mid".into();
+        interrupted.started_at = 200;
+        interrupted.completed_at = 0;
+        interrupted.status = "running".into();
+        persist_run_record(&home, &interrupted).unwrap();
+
+        let mut active = RunJournal::new_record(3);
+        active.id = "run-live".into();
+        active.started_at = 300;
+        active.completed_at = 0;
+        active.status = "running".into();
+        persist_run_record(&home, &active).unwrap();
+
+        fs::write(runs.join(".run-orphan.tmp"), b"{}").unwrap();
+
+        let history = load_run_history_with_active(&home, Some("run-live"));
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].id, "run-live");
+        assert_eq!(history[0].status, "running");
+        assert_eq!(history[1].id, "run-mid");
+        assert_eq!(history[1].status, "interrupted");
+        assert_eq!(history[2].id, "run-old");
+        assert_eq!(history[2].status, "completed");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_artifacts_allow_internal_symlinks_fixture_keys_monorepo_and_report_empty_root() {
+        let home = fixture();
+        let repo = home.join("mono");
+        let app_dir = repo.join("app");
+        let nm = app_dir.join("node_modules");
+        let bin = nm.join(".bin");
+        let pkg_dir = nm.join("some-pkg");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(app_dir.join("package.json"), br#"{"name":"web"}"#).unwrap();
+        fs::write(pkg_dir.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        fs::write(pkg_dir.join("fixture.pem"), b"cert").unwrap();
+        fs::write(pkg_dir.join("test.key"), b"key").unwrap();
+        fs::write(pkg_dir.join(".env.example"), b"A=1").unwrap();
+        std::os::unix::fs::symlink(pkg_dir.join("cli.js"), bin.join("some-cli")).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        let empty = home.join("empty-folder");
+        fs::create_dir_all(&empty).unwrap();
+
+        let state = engine(&home);
+        let mut candidates = BTreeMap::new();
+        let mut skipped = Vec::new();
+        let cancelled = AtomicBool::new(false);
+        add_project_artifact_candidates(
+            &state,
+            "snap",
+            &[repo.canonicalize().unwrap(), empty.canonicalize().unwrap()],
+            &mut candidates,
+            &mut skipped,
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(candidates.len(), 1);
+        let candidate = candidates.values().next().unwrap();
+        assert_eq!(
+            candidate.project_artifact,
+            Some(ProjectArtifactKind::NodeModules)
+        );
+        assert!(candidate.project_git_root.is_some());
+        assert!(validate_project_artifact(candidate, &state.home).is_ok());
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].contains("no node_modules"));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn parse_scope_output_line_ignores_update_banners() {
+        let out = "! Corepack is about to download pnpm\nUpdate available\n/Users/dev/Library/pnpm/store/v10\n";
+        assert_eq!(
+            parse_scope_output_line(out),
+            Some("/Users/dev/Library/pnpm/store/v10")
+        );
+        let win = "notice: hello\r\nC:\\Users\\dev\\AppData\\Local\\pnpm\\store\\v10\r\n";
+        assert_eq!(
+            parse_scope_output_line(win),
+            Some("C:\\Users\\dev\\AppData\\Local\\pnpm\\store\\v10")
+        );
+    }
+
+    #[test]
+    fn breakdown_prefers_measured_delete_over_zero_byte_native_tool_at_same_path() {
+        let home = fixture();
+        let uv_cache = home.join(".cache/uv");
+        fs::create_dir_all(&uv_cache).unwrap();
+        let mut native = fixture_candidate(uv_cache.clone(), "pkg");
+        native.id = "candidate-1".into(); // sorts before candidate-2
+        native.action = ActionMethod::NativeTool;
+        native.size = 0;
+        native.size_known = false;
+        let mut delete = fixture_candidate(uv_cache, "pkg");
+        delete.id = "candidate-2".into();
+        delete.action = ActionMethod::Delete;
+        delete.size = 15_000_000_000;
+        delete.size_known = true;
+        let mut candidates = BTreeMap::new();
+        candidates.insert(native.id.clone(), native);
+        candidates.insert(delete.id.clone(), delete);
+        let snap =
+            cleanup_breakdown_snapshot("s", &home.canonicalize().unwrap(), &candidates, &[], false);
+        assert_eq!(snap.categories.len(), 1);
+        assert_eq!(snap.categories[0].measured_bytes, 15_000_000_000);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_executable_preserves_shim_invocation_and_skips_non_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = fixture();
+        let first = root.join("first");
+        let second = root.join("second");
+        let real = root.join("real-bin");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(&real, b"#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        // Non-executable file earlier on PATH must be skipped.
+        let non_exec = first.join("mytool");
+        fs::write(&non_exec, b"not exec").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        // Symlink shim later on PATH preserves invocation path.
+        let shim = second.join("mytool");
+        std::os::unix::fs::symlink(&real, &shim).unwrap();
+
+        let path_env = std::env::join_paths([&first, &second]).unwrap();
+        let resolved = resolve_executable("mytool", &path_env).unwrap();
+        assert_eq!(resolved.invocation, shim);
+        assert_eq!(resolved.canonical, real.canonicalize().unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_protected_and_never_name_handle_case_non_utf8_and_agent_dirs() {
+        use std::os::unix::ffi::OsStrExt;
+        let home = Path::new("/Users/tester");
+        assert!(is_protected(&home.join(".CLAUDE/MEMORY")));
+        assert!(is_protected(&home.join(".codex/SKILLS/foo")));
+        assert!(is_protected(&home.join(".cursor/rules")));
+        assert!(is_protected(&home.join(".gemini")));
+        assert!(is_protected(&home.join(".ssh/id_rsa")));
+        assert!(is_protected(&home.join("library/keychains")));
+        assert!(is_never_name("AGENTS.md"));
+        assert!(is_never_name("agents.md"));
+        assert!(is_never_name("ID_ED25519"));
+        assert!(is_never_name("bun.lock"));
+        assert!(is_never_os_name(OsStr::from_bytes(b"bad-\xff-name")));
+        // Non-UTF-8 segment between `.claude` and `projects` must NOT collapse into `.claude/projects`.
+        let mut tricky = home.join(".claude");
+        tricky.push(OsStr::from_bytes(b"seg-\xff"));
+        tricky.push("projects");
+        assert!(!is_protected(&tricky));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn rules_env_overrides_and_outside_home_symlink_reporting() {
+        let home = fixture();
+        let outside = fixture();
+        let custom_uv = home.join("custom-uv");
+        let custom_go = home.join("custom-go");
+        let custom_ollama = home.join("custom-ollama");
+        let ext_cache = outside.join("ext-brew");
+        let link_target = home.join("real-pip");
+        let link_pip = home.join(".cache/pip");
+        make_dirs(
+            &home,
+            &[
+                "custom-uv",
+                "custom-go",
+                "custom-ollama",
+                "real-pip",
+                ".cache",
+            ],
+        );
+        fs::create_dir_all(&ext_cache).unwrap();
+        std::os::unix::fs::symlink(&link_target, &link_pip).unwrap();
+
+        let env = rules::RuleEnv::from_pairs([
+            ("UV_CACHE_DIR", custom_uv.to_string_lossy().to_string()),
+            ("GOCACHE", custom_go.to_string_lossy().to_string()),
+            ("OLLAMA_MODELS", custom_ollama.to_string_lossy().to_string()),
+            ("HOMEBREW_CACHE", ext_cache.to_string_lossy().to_string()),
+        ]);
+        let mut state = EngineState::with_env(home.canonicalize().unwrap(), env);
+        let snap = scan_snapshot(&mut state, &[], None);
+        let found: Vec<&str> = snap
+            .categories
+            .iter()
+            .flat_map(|c| c.entries.iter().map(|e| e.path.as_str()))
+            .collect();
+        assert!(found.iter().any(|p| p.ends_with("custom-uv")));
+        assert!(found.iter().any(|p| p.ends_with("custom-go")));
+        assert!(found.iter().any(|p| p.ends_with("custom-ollama")));
+        assert!(snap
+            .skipped_roots
+            .iter()
+            .any(|s| s.contains("ext-brew") && s.contains("outside HOME")));
+        assert!(snap
+            .skipped_roots
+            .iter()
+            .any(|s| s.contains("pip") && s.contains("symlink")));
+        fs::remove_dir_all(home).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn dia_telegram_pnpm_drivefs_and_sparkle_rules_and_owners() {
+        let home = fixture();
+        make_dirs(
+            &home,
+            &[
+                "Library/Caches/Dia",
+                "Library/Caches/company.thebrowser.dia/org.sparkle-project.Sparkle",
+                "Library/Application Support/Dia/User Data/Default/Service Worker/CacheStorage",
+                "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-1/postbox/media",
+                "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/temp",
+                "Library/pnpm/store/v10",
+                "Library/Application Support/Google/DriveFS/Logs",
+                "Library/Application Support/Google/DriveFS/12345/content_cache",
+                "Library/Application Support/Google/DriveFS/12345/thumbnails_cache",
+                "Library/Caches/orca-updater",
+                "Library/Caches/com.example.App/org.sparkle-project.Sparkle",
+            ],
+        );
+        let app = rule_for_id("appcache").unwrap();
+        let pkg = rule_for_id("pkg").unwrap();
+        let app_paths = rules::paths_for("appcache", &home);
+        assert!(app_paths.contains(&home.join("Library/Caches/Dia")));
+        assert!(app_paths.contains(&home.join("Library/Caches/company.thebrowser.dia")));
+        assert!(!app_paths.contains(
+            &home.join("Library/Caches/company.thebrowser.dia/org.sparkle-project.Sparkle")
+        ));
+        assert!(app_paths
+            .contains(&home.join("Library/Caches/com.example.App/org.sparkle-project.Sparkle")));
+        assert!(app_paths.contains(&home.join("Library/Caches/orca-updater")));
+        assert!(app_paths.contains(&home.join(
+            "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-1/postbox/media"
+        )));
+        assert!(app_paths.contains(&home.join("Library/Application Support/Google/DriveFS/Logs")));
+        assert!(app_paths.contains(
+            &home.join("Library/Application Support/Google/DriveFS/12345/thumbnails_cache")
+        ));
+        assert!(!app_paths.contains(
+            &home.join("Library/Application Support/Google/DriveFS/12345/content_cache")
+        ));
+        assert!(rules::paths_for("review_dev", &home).contains(
+            &home.join("Library/Application Support/Google/DriveFS/12345/content_cache")
+        ));
+        assert!(rules::paths_for("pkg", &home).contains(&home.join("Library/pnpm/store/v10")));
+        assert_eq!(
+            candidate_owner(
+                app,
+                &home.join("Library/Caches/company.thebrowser.dia"),
+                &home
+            ),
+            "Dia"
+        );
+        assert_eq!(
+            candidate_owner(
+                app,
+                &home.join("Library/Caches/company.thebrowser.Browser"),
+                &home
+            ),
+            "Arc"
+        );
+        assert_eq!(
+            candidate_tier(
+                app,
+                &home.join(
+                    "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-1/postbox/media"
+                )
+            ),
+            Tier::Yellow
+        );
+        assert_eq!(
+            candidate_tier(pkg, &home.join("Library/pnpm/store/v10")),
+            Tier::Yellow
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_snapshot_matches_literals_scopes_dia_vs_arc_and_ignores_ruby() {
+        let entries = parse_ps_output(
+            "501 100 /Applications/Dia.app/Contents/Frameworks/ArcCore.framework/Helpers/Browser Helper (Aperitif Renderer).app/Contents/MacOS/Browser Helper (Aperitif Renderer)\n\
+             501 101 /usr/bin/ruby\n\
+             501 102 /Users/tester/.codex/bin/codex\n\
+             501 103 /Applications/Adobe Photoshop 2027/Adobe Photoshop 2027.app/Contents/MacOS/Adobe Photoshop 2027\n\
+             501 104 /Applications/zoom.us.app/Contents/MacOS/zoom.us\n\
+             502 105 /Applications/Slack.app/Contents/MacOS/Slack\n\
+             501 106 /Users/tester/Library/Caches/ms-playwright/chromium-1255/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing\n",
+        );
+        assert!(matches!(
+            owner_state_from_snapshot("Dia", &entries, 501),
+            ProbeState::Busy(_)
+        ));
+        assert_eq!(
+            owner_state_from_snapshot("Arc", &entries, 501),
+            ProbeState::Idle
+        );
+        assert_eq!(
+            owner_state_from_snapshot("Homebrew", &entries, 501),
+            ProbeState::Idle
+        );
+        assert_eq!(
+            owner_state_from_snapshot("Codex Desktop", &entries, 501),
+            ProbeState::Idle
+        );
+        assert!(matches!(
+            owner_state_from_snapshot("Codex CLI", &entries, 501),
+            ProbeState::Busy(_)
+        ));
+        assert!(matches!(
+            owner_state_from_snapshot("Adobe", &entries, 501),
+            ProbeState::Busy(_)
+        ));
+        assert!(matches!(
+            owner_state_from_snapshot("Zoom", &entries, 501),
+            ProbeState::Busy(_)
+        ));
+        // Other UID (502) does not block current user (501).
+        assert_eq!(
+            owner_state_from_snapshot("Slack", &entries, 501),
+            ProbeState::Idle
+        );
+        assert!(matches!(
+            owner_state_from_snapshot("Playwright", &entries, 501),
+            ProbeState::Busy(_)
+        ));
+        assert_eq!(
+            owner_state_from_snapshot("Google Chrome", &entries, 501),
+            ProbeState::Idle
+        );
+        assert!(!process_names_for_owner("Android SDK").contains(&"adb"));
+        assert!(!process_names_for_owner("CoreSimulator").contains(&"swift-frontend"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn lsof_holders_ignores_read_only_indexers_and_sqlite_uses_bfs() {
+        let only_indexers = parse_lsof_holders("p12\ncmdworker_shared\np34\ncbackupd\n");
+        assert!(only_indexers.saw_any_entry);
+        assert!(only_indexers.holders.is_empty());
+
+        let with_app = parse_lsof_holders("p12\ncmdworker_shared\np56\ncCursor\n");
+        assert_eq!(with_app.holders, vec!["Cursor"]);
+
+        let root = fixture();
+        let big = root.join("000-big");
+        fs::create_dir_all(&big).unwrap();
+        for i in 0..2_500 {
+            fs::write(big.join(format!("f-{i}")), b"x").unwrap();
+        }
+        let top_db = root.join("zzz.sqlite");
+        fs::write(&top_db, b"db").unwrap();
+        // BFS visits depth-1 `zzz.sqlite` before draining 2,500 depth-2 files.
+        let families = sqlite_families(&root);
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0], vec![top_db]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn take_clean_plan_preserves_preflight_when_yellow_unconfirmed_and_splits_reason_codes() {
+        let home = fixture();
+        let path = home.join("yellow-cache");
+        fs::write(&path, b"data").unwrap();
+        let mut state = engine(&home);
+        let mut candidate = fixture_candidate(path.clone(), "hf");
+        candidate.tier = Tier::Yellow;
+        let id = candidate.id.clone();
+        let snapshot_id = snapshot_with_candidate(&mut state, candidate.clone());
+        let preflight =
+            create_preflight_with_probe(&mut state, snapshot_id, vec![id], &FakeProbe::idle())
+                .unwrap();
+        // Missing `confirm_yellow` must NOT burn the single-use preflight.
+        assert!(take_clean_plan(&mut state, &preflight.id, false).is_err());
+        assert!(state.preflights.contains_key(&preflight.id));
+        let plan = take_clean_plan(&mut state, &preflight.id, true).unwrap();
+        assert_eq!(plan.candidates.len(), 1);
+        assert!(!state.preflights.contains_key(&preflight.id));
+
+        // Removing the file classifies as `not_found` instead of generic `identity_or_scope_changed`.
+        fs::remove_file(&path).unwrap();
+        let admission = candidate_admission(
+            &candidate,
+            &state.home,
+            &state.exclusions,
+            &FakeProbe::idle(),
+        );
+        assert_eq!(admission.reason_code, "not_found");
+        assert_stable_reason(&admission);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn cold_cache_leaves_skip_owner_probe_and_figma_non_dir_version_is_ignored() {
+        let home = fixture();
+        make_dirs(
+            &home,
+            &[
+                "Library/Caches/com.figma.Desktop.ShipIt",
+                "Library/Application Support/Figma/DesktopProfile/v44",
+                "Library/Application Support/Code/CachedExtensionVSIXs",
+            ],
+        );
+        // A regular file named `version` must not become a SingletonLock directory.
+        fs::write(
+            home.join("Library/Application Support/Figma/DesktopProfile/version"),
+            b"44",
+        )
+        .unwrap();
+        let state = engine(&home);
+        let dirs = singleton_lock_dirs(
+            "Figma",
+            &state.home.join("Library/Caches/com.figma.Desktop"),
+            &state.home,
+        );
+        assert!(!dirs
+            .iter()
+            .any(|d| d.file_name().is_some_and(|n| n == "version")));
+        assert!(dirs
+            .iter()
+            .any(|d| d.file_name().is_some_and(|n| n == "v44")));
+
+        let mut candidates = BTreeMap::new();
+        add_candidate(
+            &state,
+            "s1",
+            rule_for_id("editors").unwrap(),
+            state
+                .home
+                .join("Library/Application Support/Code/CachedExtensionVSIXs"),
+            &mut candidates,
+        );
+        let c = candidates.values().next().unwrap();
+        assert_eq!(c.required_probe, ProbeRequirement::None);
         fs::remove_dir_all(home).unwrap();
     }
 }

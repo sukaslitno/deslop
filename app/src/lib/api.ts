@@ -33,7 +33,15 @@ export interface ScanSnapshot {
   policy_fingerprint: string;
   categories: Category[];
   skipped_roots: string[];
+  denied_paths?: string[];
+  full_disk_access?: "granted" | "denied" | "unknown" | "not_applicable";
   breakdown: CleanupBreakdownSnapshot;
+}
+
+export interface FullDiskAccessStatus {
+  state: "granted" | "denied" | "unknown" | "not_applicable";
+  checkedPaths: string[];
+  deniedPaths: string[];
 }
 
 export type CleanupCategoryId =
@@ -98,6 +106,10 @@ export interface Preflight {
 export type AdmissionReasonCode =
   | "allowed"
   | "identity_or_scope_changed"
+  | "not_found"
+  | "permission_denied"
+  | "project_limit_or_symlink"
+  | "tool_unavailable"
   | "excluded"
   | "manual_only"
   | "owner_running"
@@ -160,6 +172,7 @@ export interface CleanResult {
   freed_size_unknown: boolean;
   outcomes: CandidateOutcome[];
   deleted: string[];
+  completed?: string[];
   skipped: string[];
   errors: string[];
   reinstall: [string, string][];
@@ -179,6 +192,7 @@ export interface RunRecord {
   freed: number;
   freed_size_unknown: boolean;
   deleted: number;
+  completed?: number;
   skipped: number;
   errors: number;
   outcomes: CandidateOutcome[];
@@ -267,6 +281,7 @@ export interface EntitlementResponse {
 export const api = {
   defaultRoots: () => invoke<string[]>("default_roots"),
   diskInfo: () => invoke<DiskInfo>("disk_info"),
+  fullDiskAccessStatus: () => invoke<FullDiskAccessStatus>("full_disk_access_status"),
   scan: (roots: string[], only?: string[]) =>
     invoke<ScanSnapshot>("scan", { roots, only: only ?? null }),
   startScan: (roots: string[], only?: string[]) =>
@@ -275,6 +290,8 @@ export const api = {
   cancelScan: (id: string) => invoke<ScanJobStatus>("cancel_scan", { id }),
   preflight: (snapshotId: string, candidateIds: string[]) =>
     invoke<Preflight>("preflight", { snapshotId, candidateIds }),
+  recheckPreflight: (preflightId: string) =>
+    invoke<Preflight>("recheck_preflight", { preflightId }),
   clean: (preflightId: string, confirmYellow: boolean) =>
     invoke<CleanResult>("clean", { preflightId, confirmYellow }),
   runHistory: () => invoke<RunRecord[]>("run_history"),
@@ -296,6 +313,8 @@ export const api = {
     }),
   treeJobStatus: (id: string) => invoke<TreeJobStatus>("tree_job_status", { id }),
   cancelTreeScan: (id: string) => invoke<TreeJobStatus>("cancel_tree_scan", { id }),
+  revealCandidate: (snapshotId: string, candidateId: string) =>
+    invoke<void>("reveal_candidate", { snapshotId, candidateId }),
   revealMapNode: (snapshotId: string, nodeId: string) =>
     invoke<void>("reveal_map_node", { snapshotId, nodeId }),
   externalLinkAvailability: () =>

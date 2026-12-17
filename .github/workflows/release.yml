@@ -6,17 +6,22 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     name: Build ${{ matrix.name }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: macOS Apple Silicon
-            runner: macos-14
+            runner: macos-latest
             target: aarch64-apple-darwin
           - name: macOS Intel
             runner: macos-15-intel
@@ -29,9 +34,24 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
           cache-dependency-path: app/pnpm-lock.yaml
+      - name: Verify tag matches package versions
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = (process.env.TAG_NAME || "").replace(/^v/, "");
+            const pkg = JSON.parse(fs.readFileSync("app/package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("app/src-tauri/tauri.conf.json", "utf8")).version;
+            const cargo = fs.readFileSync("app/src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            if (!tag || pkg !== tag || tauri !== tag || cargo !== tag) {
+              console.error(`Version mismatch: tag=${tag}, package.json=${pkg}, tauri.conf.json=${tauri}, Cargo.toml=${cargo}`);
+              process.exit(1);
+            }
+          '
       - name: Install dependencies
         working-directory: app
         run: pnpm install --frozen-lockfile
@@ -39,7 +59,9 @@ jobs:
         run: rustup toolchain install 1.88.0 --profile minimal --target ${{ matrix.target }}
       - name: Build DMG
         working-directory: app
-        run: pnpm tauri build --bundles dmg --target ${{ matrix.target }}
+        env:
+          DESLOP_BUILD: ${{ github.sha }}
+        run: pnpm tauri build --bundles dmg --target ${{ matrix.target }} -- --locked
       - uses: actions/upload-artifact@v4
         with:
           name: deslop-${{ matrix.target }}
@@ -50,6 +72,9 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    timeout-minutes: 15
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Deslop reads the Documents folder only when you explicitly choose it to inspect storage or scan project build artifacts.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Deslop reads the Desktop folder only when you explicitly choose it to inspect storage or scan project build artifacts.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Deslop reads the Downloads folder only when you explicitly choose it to inspect storage or scan project build artifacts.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Deslop accesses a removable volume only when you explicitly inspect it in Disk Map.</string>
+</dict>
+</plist>

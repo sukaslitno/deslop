@@ -11,7 +11,8 @@ const { en } = await import(pathToFileURL(resolve(i18n, "en.js")).href);
 const { ru } = await import(pathToFileURL(resolve(i18n, "ru.js")).href);
 
 const CODES = [
-  "allowed", "identity_or_scope_changed", "excluded", "manual_only", "owner_running", "singleton_lock_live",
+  "allowed", "identity_or_scope_changed", "not_found", "permission_denied", "project_limit_or_symlink", "tool_unavailable",
+  "excluded", "manual_only", "owner_running", "singleton_lock_live",
   "sqlite_in_use", "process_probe_unavailable", "process_probe_timeout", "process_probe_unsupported",
   "sqlite_probe_unavailable", "sqlite_probe_timeout", "sqlite_probe_unsupported", "sqlite_family_incomplete",
   "probe_timeout", "lock_unreadable",
@@ -37,6 +38,10 @@ test("running owners are named, and an unnamed owner gets a neutral sentence", (
 
 test("specific codes map to specific explanations", () => {
   assert.equal(admissionReasonKey("identity_or_scope_changed", "protected"), "reasonIdentityChanged");
+  assert.equal(admissionReasonKey("not_found", "protected"), "reasonNotFound");
+  assert.equal(admissionReasonKey("permission_denied", "protected"), "reasonPermissionDenied");
+  assert.equal(admissionReasonKey("project_limit_or_symlink", "protected"), "reasonProjectLimitOrSymlink");
+  assert.equal(admissionReasonKey("tool_unavailable", "protected"), "reasonToolUnavailable");
   assert.equal(admissionReasonKey("excluded", "protected"), "reasonExcluded");
   assert.equal(admissionReasonKey("manual_only", "protected"), "reasonManualOnly");
   assert.equal(admissionReasonKey("sqlite_in_use", "busy"), "reasonSqliteInUse");
@@ -53,10 +58,13 @@ test("unknown codes fall back by state, never to raw backend text", () => {
   assert.equal(admissionReasonKey(undefined, undefined), "reasonNotIncluded");
 });
 
-test("outcome labels: partial and recreated are notes, skipped uses its reason when known", () => {
+test("outcome labels: partial and recreated are notes, skipped ignores default allowed code", () => {
+  assert.equal(outcomeLabelKey("deleted"), "outcomeDeleted");
+  assert.equal(outcomeLabelKey("completed"), "outcomeCompleted");
   assert.equal(outcomeLabelKey("partial"), "outcomePartial");
   assert.equal(outcomeLabelKey("recreated"), "outcomeRecreated");
   assert.equal(outcomeLabelKey("skipped"), "outcomeSkipped");
+  assert.equal(outcomeLabelKey("skipped", "allowed"), "outcomeSkipped");
   assert.equal(outcomeLabelKey("skipped", "owner_running", "Cursor"), "reasonOwnerRunning");
   assert.equal(outcomeLabelKey("error"), "outcomeError");
   assert.equal(outcomeLabelKey("unknown"), "outcomeUnknown");

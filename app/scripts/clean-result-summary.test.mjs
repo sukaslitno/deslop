@@ -31,23 +31,36 @@ test("an unmeasured delta stays null and never triggers the explanation", () => 
   assert.equal(legacy.freeSpaceDelta, null);
 });
 
-test("a negative delta is clamped to zero", () => {
+test("a negative delta is preserved rather than clamped to zero", () => {
   const summary = summarizeCleanResult({ ...base, freed: GB, free_space_delta: -5, outcomes: [{ status: "deleted", freed: GB }] });
-  assert.equal(summary.freeSpaceDelta, 0);
+  assert.equal(summary.freeSpaceDelta, -5);
   assert.equal(summary.spaceHeld, true);
 });
 
-test("partial and recreated outcomes are successes with notes, not failures", () => {
+test("partial and recreated outcomes raise issues and are counted separately from deleted", () => {
   const summary = summarizeCleanResult({ ...base, freed: GB, outcomes: [
     { status: "partial", freed: GB / 2, remaining: GB / 4, measurement: "allocated" },
     { status: "recreated", freed: GB / 2, measurement: "scanEstimate" },
   ] });
-  assert.equal(summary.succeeded, 2);
+  assert.equal(summary.succeeded, 0);
+  assert.equal(summary.deleted, 0);
   assert.equal(summary.partial, 1);
   assert.equal(summary.recreated, 1);
   assert.equal(summary.failed, 0);
-  assert.equal(summary.hasIssues, false);
+  assert.equal(summary.hasIssues, true);
   assert.equal(summary.removedIsEstimate, true);
+  assert.equal(summary.title, "finishedWithIssues");
+});
+
+test("completed native tool marks removed size unknown and counts separately from deleted", () => {
+  const summary = summarizeCleanResult({ ...base, outcomes: [
+    { status: "completed", freed: 0, measurement: "unknown" },
+  ] });
+  assert.equal(summary.completed, 1);
+  assert.equal(summary.deleted, 0);
+  assert.equal(summary.succeeded, 1);
+  assert.equal(summary.removedUnknown, true);
+  assert.equal(summary.hasIssues, false);
   assert.equal(summary.title, "finished");
 });
 

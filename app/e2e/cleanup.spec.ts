@@ -9,7 +9,7 @@ async function boot(page: Page, options = { sixCategories: false }) {
     const categoryIds = ["packageCaches", "applicationCaches", "editorCaches", "agentCaches", "developerCaches", "modelCaches"];
     const categories = rules.slice(0, sixCategories ? 6 : 1).map((id, i) => ({
       id, title: id, tier: "GREEN", note: "fixture", manual: null, total: 1024,
-      entries: [{ id: `entry-${i}`, path: `/fixture/${id}/cache`, size: 1024, reason: "fixture", restore: null }],
+      entries: [{ id: `entry-${i}`, path: `/fixture/${id}/cache`, size: 1024, size_known: true, reason: "fixture", scope: "Exact owned cache path", restore: null }],
     }));
     const snapshot = { id: "snapshot-test", policy_fingerprint: "test", categories, skipped_roots: [], breakdown: {
       snapshotId: "snapshot-test", volumeId: "fixture", volumeCapacityBytes: 1e11, volumeAvailableBytes: 5e10, measurementKind: "logicalFallback", completedAt: Date.now() / 1000,
@@ -29,11 +29,15 @@ async function boot(page: Page, options = { sixCategories: false }) {
         case "default_roots": return ["/fixture"];
         case "disk_info": return { total: 1e11, free: 5e10 };
         case "app_info": return { name: "Deslop", version: "test", build: "fixture", license: "MIT" };
+        case "cleanup_exclusions": return [];
+        case "reveal_candidate": return undefined;
         case "start_scan": case "scan_job_status": return job();
         case "cancel_scan":
           if (harness.cancelError) throw new Error("Fixture cancellation failed");
           harness.phase = "cancelled"; return job();
-        case "preflight": return { id: "preflight-test", snapshot_id: snapshot.id, total: 1024, entries: categories.flatMap(c => c.entries), yellow_count: 1, warnings: [], running_apps: [], blocked_entries: harness.blocked, requires_yellow_confirmation: true };
+        case "preflight":
+        case "recheck_preflight":
+          return { id: "preflight-test", snapshot_id: snapshot.id, total: 1024, entries: categories.flatMap(c => c.entries), yellow_count: 1, warnings: [], running_apps: [], blocked_entries: harness.blocked, requires_yellow_confirmation: true };
         case "clean": return new Promise(resolve => { harness.finishClean = resolve; });
         case "home_dir": return harness.homeBlocked ? new Promise(resolve => { harness.releaseHome = () => resolve("/fixture"); }) : "/fixture";
         case "start_tree_scan": case "tree_job_status": return { id: "map-test", phase: harness.mapPhase, visited_nodes: 1, message: "fixture", snapshot: null, error: null };
@@ -155,23 +159,24 @@ test("all six legends fit at minimum size and Settings returns keyboard focus", 
   await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeFocused();
 });
 
-test("result shows data removed and free-space gain as two numbers and explains the gap", async ({ page }) => {
+test("result shows data removed and free-space change, flags partial/recreated as issues, and keeps error detail", async ({ page }) => {
   await boot(page);
   await scanAndConfirm(page);
   await page.getByRole("button", { name: "Confirm and clean", exact: true }).click();
   await page.evaluate(result => { (window as any).__deslopTest.finishClean(result); }, heldSpaceResult);
-  await expect(page.getByText("Cleanup completed", { exact: true })).toBeVisible();
+  await expect(page.getByText("Cleanup completed with issues", { exact: true })).toBeVisible();
   const removed = page.getByTestId("result-removed");
   await expect(removed).toContainText("Data removed");
   await expect(removed).toContainText("3 GiB");
   await expect(removed).toContainText("≈ scan estimate");
   const freeSpace = page.getByTestId("result-free-space");
-  await expect(freeSpace).toContainText("Free space increased by");
+  await expect(freeSpace).toContainText("Free space change");
   await expect(freeSpace).toContainText("256 MiB");
-  await expect(page.getByText(/local Time Machine snapshots can hold space/)).toBeVisible();
+  await expect(page.getByText(/Free space grew less than the data removed/)).toBeVisible();
   await expect(page.getByText(/Partially removed: 2 GiB, 512 MiB left/)).toBeVisible();
+  await expect(page.getByText("Permission denied")).toBeVisible();
   await expect(page.getByText("Removed; the app immediately recreated its cache", { exact: false })).toBeVisible();
-  await expect(page.getByText(/0 skipped · 0 errors/)).toBeVisible();
+  await expect(page.getByText(/0 deleted · 0 skipped · 0 errors · 1 partial · 1 recreated/)).toBeVisible();
 });
 
 test("a blocked preflight entry shows a localized reason with the raw detail as a caption", async ({ page }) => {
@@ -184,5 +189,10 @@ test("a blocked preflight entry shows a localized reason with the raw detail as 
   const blocked = dialog.getByRole("region", { name: "Not included in this cleanup" });
   await expect(blocked).toContainText("Cursor is running — quit the app and try again");
   await expect(blocked).toContainText("Cursor is running (Cursor Helper)");
+  await expect(dialog.getByText(/1 ready to clean \(1 blocked\)/)).toBeVisible();
+  await page.evaluate(() => { (window as any).__deslopTest.blocked = []; });
+  await dialog.getByRole("button", { name: "Recheck", exact: true }).click();
+  await expect(blocked).toBeHidden();
+  expect(await count(page, "recheck_preflight")).toBe(1);
   expect(await count(page, "clean")).toBe(0);
 });
