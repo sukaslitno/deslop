@@ -1,16 +1,14 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-// Pending Figma export: no local equivalent for the preflight shield yet (see DESIGN_AUDIT_PLAN 5.1).
-import { SafeShield2Line } from "@mingcute/react";
 import diskIcon from "@/assets/storage-drive-3d-256.png";
 import automationEmptyIcon from "@/assets/figma/automation-empty.svg?no-inline";
-import scanStatusCheck from "@/assets/figma/scan-status-check.svg?no-inline";
 import warningHex from "@/assets/figma/warning-hex.svg?no-inline";
 import {
   api,
   type Category,
   type CleanupExclusion,
   type DiskInfo,
+  type Entry,
   type Preflight,
   type ScanJobStatus,
   type Tier,
@@ -37,9 +35,8 @@ import {
   DiskStats,
   Icon,
   Island,
+  Progress,
   TabBar,
-} from "@/design-system";
-import {
   Tooltip,
   TooltipContent,
   TooltipProvider,
@@ -51,24 +48,103 @@ import { mapScreenState } from "@/lib/map-screen-state";
 import { OrbitingCircles } from "@/components/orbiting-circles";
 import { ScanningGlow } from "@/components/scanning-glow";
 import { scanCtaFor } from "@/lib/clean-screen-state";
-import { appCacheName } from "@/lib/app-cache-name";
+import { resolveAppGroupName } from "@/lib/app-cache-name";
+import {
+  cacheLeaf,
+  describeEntryPath,
+  disambiguateLabels,
+  filterNoiseCategories,
+  splitCategoriesByTier,
+  tierCategoryKey,
+} from "@/lib/cleanup-display";
+import {
+  blockerHintKey,
+  formatProcessPreview,
+  isAlreadyRemovedCode,
+  isRawOsDetail,
+  parseBlockerProcesses,
+  splitAdmissions,
+} from "@/lib/blocker-guidance";
+import { groupRestoreInstructions } from "@/lib/restore-guidance";
 import { admissionReasonKey, outcomeLabelKey } from "@/lib/admission-reason";
 import { isSuccessfulOutcome, summarizeCleanResult } from "@/lib/clean-result-summary";
 import { entryTier, initialSelection as computeInitialSelection, selectableEntries } from "@/lib/initial-selection";
 import { normalizeMapTree } from "@/lib/map-snapshot";
 import { initialMessage, LocaleProvider, useLocale } from "@/i18n";
 
-const TIER_ORDER: Record<Tier, number> = { GREEN: 0, YELLOW: 1, RED: 2 };
 type AppRoute = "clean" | "map" | "automations" | "assistant" | "settings";
 type WorkspaceRoute = Exclude<AppRoute, "settings">;
+type Translator = ReturnType<typeof useLocale>["t"];
+
+type CleanContext = {
+  requestedCount: number;
+  requestedTotal: number;
+  requestedHasUnknown: boolean;
+  blockedCount: number;
+  blockedTotal: number;
+  blockedHasUnknown: boolean;
+};
 
 function diskLabel(bytes: number) {
   return human(bytes);
 }
 
-function cacheLeaf(path: string) {
+function formatNumber(value: number, locale: string) {
+  return new Intl.NumberFormat(locale).format(value);
+}
+
+function formatEntryLabel(
+  path: string,
+  t: Translator,
+  options?: { owner?: string | null; omitOwner?: boolean },
+): string {
+  const described = describeEntryPath(path, options);
+  if (!described.key) return described.fallback;
+  return described.owner ? t(described.key, { owner: described.owner }) : t(described.key);
+}
+
+function projectFolderName(path: string): string {
   const parts = path.split(/[\\/]+/).filter(Boolean);
-  return parts.slice(-2).join(" / ") || path;
+  const last = parts[parts.length - 1]?.toLowerCase();
+  if ((last === "node_modules" || last === "target" || last === ".next") && parts.length >= 2) {
+    return parts[parts.length - 2];
+  }
+  return cacheLeaf(path);
+}
+
+function admissionReasonCode(admission: Admission): string | undefined {
+  // The backend struct is camelCase; accept the snake_case spelling too so a
+  // serde change on either side cannot regress the UI to raw text.
+  return admission.reasonCode ?? (admission as { reason_code?: string }).reason_code;
+}
+
+function PathLabel({
+  label,
+  path,
+  className,
+  wrapperClassName,
+}: {
+  label: string;
+  path: string;
+  className?: string;
+  wrapperClassName?: string;
+}) {
+  return (
+    <span className={cn("inline-flex min-w-0 max-w-full items-center [&>span]:min-w-0 [&>span]:max-w-full", wrapperClassName)}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            className={cn("block min-w-0 max-w-full truncate select-text", className)}
+            style={{ lineHeight: "1.3" }}
+            title={path}
+          >
+            {label}
+          </span>
+        </TooltipTrigger>
+        <TooltipContent className="select-text break-all">{path}</TooltipContent>
+      </Tooltip>
+    </span>
+  );
 }
 
 function formatTotalSize(
@@ -159,9 +235,13 @@ const RULE_TITLE_KEYS = {
   review_dev: "ruleReviewDev",
 } as const;
 
-function localizedCategoryTitle(category: Category, t: ReturnType<typeof useLocale>["t"]) {
+function localizedCategoryTitle(category: Pick<Category, "id" | "title">, t: Translator) {
   const key = RULE_TITLE_KEYS[category.id as keyof typeof RULE_TITLE_KEYS];
   return key ? t(key) : category.title;
+}
+
+function localizedRuleLabel(label: string, t: Translator) {
+  return localizedCategoryTitle({ id: label, title: label }, t);
 }
 
 function StorageBreakdownBar({
@@ -256,12 +336,14 @@ export default function App() {
 
 function ScanningWorkspace({
   disk,
+  isMac,
   onCancel,
   onOpenSettings,
   onViewChange,
   scanJob,
 }: {
   disk: DiskInfo | null;
+  isMac: boolean;
   onCancel: () => void;
   onOpenSettings: () => void;
   onViewChange: (view: WorkspaceRoute) => void;
@@ -270,15 +352,91 @@ function ScanningWorkspace({
   const { t } = useLocale();
   const used = disk ? Math.max(0, disk.total - disk.free) : 0;
   const usedPercentage = disk?.total ? (used / disk.total) * 100 : 0;
-  const detail = scanJob?.total_rules
-    ? t("scanProgressDetail", { completed: scanJob.completed_rules, total: scanJob.total_rules })
-    : t("preparingRules");
+  const stage = scanJob?.stage;
+  const jobId = scanJob?.id ?? null;
+  const completed = scanJob?.completed_rules ?? 0;
+  const total = scanJob?.total_rules ?? 0;
+  const completedItems = scanJob?.completed_items ?? 0;
+  const totalItems = scanJob?.total_items ?? 0;
+
+  const measuringStartRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (stage === "measuring" && jobId) {
+      measuringStartRef.current = Date.now();
+    } else {
+      measuringStartRef.current = null;
+    }
+  }, [stage, jobId]);
+
+  let detail: string;
+  let progressPct: number;
+  switch (stage) {
+    case "discovering":
+      detail = total > 0 ? t("scanStageDiscovering", { completed, total }) : t("preparingRules");
+      progressPct = Math.round((completed / Math.max(1, total)) * 25);
+      break;
+    case "tools":
+      detail = t("scanStageTools");
+      progressPct = 28;
+      break;
+    case "projects":
+      detail = t("scanStageProjects");
+      progressPct = 32;
+      break;
+    case "measuring":
+      detail = totalItems > 0
+        ? t("scanStageMeasuring", { completed: completedItems, total: totalItems })
+        : t("scanStageMeasuringStart");
+      progressPct = totalItems === 0 ? 40 : 35 + Math.round((completedItems / Math.max(1, totalItems)) * 60);
+      break;
+    case "finalizing":
+      detail = t("scanStageFinalizing");
+      progressPct = 97;
+      break;
+    default:
+      detail = total > 0 ? t("scanProgressDetail", { completed, total }) : t("preparingRules");
+      progressPct = Math.min(85, Math.round((completed / Math.max(1, total)) * 85));
+      break;
+  }
+  progressPct = Math.min(100, Math.max(0, progressPct));
+
+  let etaText: string | null = null;
+  if (
+    stage === "measuring" &&
+    completedItems >= 2 &&
+    totalItems > completedItems &&
+    measuringStartRef.current !== null
+  ) {
+    const elapsedMs = Date.now() - measuringStartRef.current;
+    if (elapsedMs >= 1500) {
+      const remainingSec = Math.round(((elapsedMs / completedItems) * (totalItems - completedItems)) / 1000);
+      if (remainingSec <= 2) {
+        etaText = t("scanEtaAlmostDone");
+      } else if (remainingSec < 90) {
+        etaText = t("scanEtaSeconds", { seconds: remainingSec });
+      } else {
+        etaText = t("scanEtaMinutes", { minutes: Math.round(remainingSec / 60) });
+      }
+    }
+  }
+
+  const currentItemText = scanJob?.current_label?.trim()
+    ? t("scanCurrentItem", {
+        item: stage === "discovering"
+          ? localizedRuleLabel(scanJob.current_label.trim(), t)
+          : scanJob.current_label.trim(),
+      })
+    : null;
+  const subDetail = [currentItemText, etaText].filter(Boolean).join(" · ");
 
   return (
-    <main className="vc-corner-smooth relative h-full min-h-0 w-full overflow-hidden rounded-[var(--vc-radius-32)] bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]">
+    <main className="relative min-h-0 w-full flex-1 overflow-hidden bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]">
       <ScanningGlow />
 
-      <div className="absolute inset-[var(--vc-gap-32)] flex min-h-0 flex-col items-start gap-[var(--vc-gap-32)]">
+      <div className={cn(
+        "relative z-10 flex h-full min-h-0 flex-col items-start gap-[var(--vc-gap-32)] px-[var(--vc-gap-32)] pb-[var(--vc-gap-32)]",
+        isMac ? "pt-[44px]" : "pt-[var(--vc-gap-24)]",
+      )}>
         <Controls
           actionLabel={t("settings")}
           onActionClick={onOpenSettings}
@@ -297,13 +455,19 @@ function ScanningWorkspace({
           usedPercentage={usedPercentage}
         />
 
-        <section className="flex w-full min-h-0 flex-1 flex-col items-center justify-center gap-[var(--vc-gap-24)] overflow-hidden text-center" role="status" aria-live="polite">
+        <section className="flex min-h-0 w-full flex-1 flex-col items-center justify-center gap-[var(--vc-gap-24)] overflow-hidden text-center" role="status" aria-live="polite">
           <div className="vc-corner-smooth grid size-16 place-items-center overflow-hidden rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)]">
-            <img alt="" src={scanStatusCheck} />
+            <OrbitingCircles size={44} tone="aqua" />
           </div>
-          <div className="flex flex-col items-center gap-[var(--vc-gap-16)] whitespace-nowrap">
+          <div className="flex max-w-md flex-col items-center gap-[var(--vc-gap-8)] px-2">
             <h1 className="text-style-heading font-medium tracking-[-0.02em]">{t("scanningLocations")}</h1>
             <p className="text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)]">{detail}</p>
+            <Progress className="mt-[var(--vc-gap-8)] w-64" value={progressPct} />
+            {subDetail ? (
+              <p className="max-w-md text-center text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)] break-words">
+                {subDetail}
+              </p>
+            ) : null}
           </div>
           <Button disabled={!scanJob} icon="x" onClick={onCancel} variant="destructive">
             {t("cancelScanShort")}
@@ -317,6 +481,8 @@ function ScanningWorkspace({
 type CleanupResultsWorkspaceProps = {
   breakdown: CleanupBreakdownSnapshot | null;
   cats: Category[];
+  cleanContext: CleanContext | null;
+  cleanPathOwners: ReadonlyMap<string, string>;
   cleaning: boolean;
   cleanResult: CleanResult | null;
   cleanSnapshotId: string | null;
@@ -330,18 +496,20 @@ type CleanupResultsWorkspaceProps = {
   isProjectScan: boolean;
   onBackToFullScan: () => void;
   onCancelScan: () => void;
+  onDismissCleanResult: () => void;
   onOpenSettings: () => void;
   onRequestClean: (ids: string[]) => void;
   onRetryCleanRefresh: () => void;
   onRevealCandidate: (snapshotId: string, candidateId: string) => void;
   onScan: () => void;
   onScanProjects: () => void;
-  onToggleCategory: (category: Category) => void;
+  onToggleCategory: (entryIds: string[]) => void;
   onToggleEntry: (id: string) => void;
   onToggleExpand: (id: string) => void;
   onViewChange: (view: WorkspaceRoute) => void;
   preflighting: boolean;
   scanCta: ReturnType<typeof scanCtaFor>;
+  scannedOnce: boolean;
   scanJob: ScanJobStatus | null;
   scanning: boolean;
   selectable: readonly Category["entries"][number][];
@@ -350,12 +518,14 @@ type CleanupResultsWorkspaceProps = {
   selectedTotal: number;
   skippedRoots: readonly string[];
   snapshotId: string | null;
-  sortedCats: readonly Category[];
+  visibleCats: readonly Category[];
 };
 
 function CleanupResultsWorkspace({
   breakdown,
   cats,
+  cleanContext,
+  cleanPathOwners,
   cleaning,
   cleanResult,
   cleanSnapshotId,
@@ -369,6 +539,7 @@ function CleanupResultsWorkspace({
   isProjectScan,
   onBackToFullScan,
   onCancelScan,
+  onDismissCleanResult,
   onOpenSettings,
   onRequestClean,
   onRetryCleanRefresh,
@@ -381,6 +552,7 @@ function CleanupResultsWorkspace({
   onViewChange,
   preflighting,
   scanCta,
+  scannedOnce,
   scanJob,
   scanning,
   selectable,
@@ -389,9 +561,9 @@ function CleanupResultsWorkspace({
   selectedTotal,
   skippedRoots,
   snapshotId,
-  sortedCats,
+  visibleCats,
 }: CleanupResultsWorkspaceProps) {
-  const { locale, t } = useLocale();
+  const { collator, locale, t } = useLocale();
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!breakdown) return;
@@ -445,11 +617,36 @@ function CleanupResultsWorkspace({
       ? relativeTime.format(-Math.floor(elapsedSeconds / 60), "minute")
       : relativeTime.format(-Math.floor(elapsedSeconds / 3600), "hour");
   const categoryGroups = ["GREEN", "YELLOW", "RED"] as const;
+  const showIsland = visibleCats.length > 0 && (selectable.length > 0 || scanCta.location === "header");
+  const logicalTooltip = breakdown?.measurementKind === "logicalFallback" ? (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          aria-label={t("logicalEstimateTooltip")}
+          className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--vc-text-secondary)] outline-none hover:text-[var(--vc-text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+          type="button"
+        >
+          <Icon className="size-3.5" name="info" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>{t("logicalEstimateTooltip")}</TooltipContent>
+    </Tooltip>
+  ) : null;
+  const diskLastScanLabel = breakdown ? (
+    <span className="inline-flex items-center gap-[var(--vc-gap-4)]">
+      <span>{t("lastScan", { age: scanAge })}</span>
+      {logicalTooltip}
+    </span>
+  ) : undefined;
 
   return (
-    <main className="relative h-full min-h-0 w-full overflow-hidden rounded-[var(--vc-radius-32)] bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]">
+    <main className="relative min-h-0 w-full flex-1 overflow-hidden bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]">
       <div className="h-full min-h-0 overflow-y-auto">
-        <div className="flex min-h-full flex-col gap-[var(--vc-gap-32)] p-[var(--vc-gap-32)] pb-[calc(var(--vc-gap-64)+var(--vc-gap-32))]">
+        <div className={cn(
+          "flex min-h-full flex-col gap-[var(--vc-gap-32)] px-[var(--vc-gap-32)]",
+          isMac ? "pt-[44px]" : "pt-[var(--vc-gap-24)]",
+          showIsland ? "pb-[calc(var(--vc-gap-64)+var(--vc-gap-32))]" : "pb-[var(--vc-gap-32)]",
+        )}>
           <Controls
             actionLabel={t("settings")}
             onActionClick={onOpenSettings}
@@ -463,24 +660,22 @@ function CleanupResultsWorkspace({
           />
           <DiskStats
             capacityLabel={capacity > 0 ? diskLabel(capacity) : "—"}
-            lastScanLabel={breakdown ? t("lastScan", { age: scanAge }) : undefined}
+            lastScanLabel={diskLastScanLabel}
             segments={segments}
-            state={cats.length ? "results" : "empty"}
+            state={visibleCats.length ? "results" : "empty"}
             usedLabel={capacity > 0 ? diskLabel(used) : "—"}
             usedPercentage={neutralUsedPercentage}
           />
 
-          {isMac ? (
-            <section className="vc-corner-smooth flex flex-wrap items-center justify-between gap-[var(--vc-gap-16)] rounded-[var(--vc-radius-16)] border border-[var(--vc-border-subtle)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-16)]">
+          {isProjectScan ? (
+            <section className="vc-corner-smooth flex flex-wrap items-center justify-between gap-[var(--vc-gap-16)] rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-24)]">
               <p className="min-w-0 flex-1 text-style-caption text-[var(--vc-text-secondary)]">
-                {isProjectScan ? t("projectScanActive") : t("projectRootsHelp")}
+                {t("projectScanActive")}
               </p>
               <div className="flex flex-wrap items-center gap-[var(--vc-gap-8)]">
-                {isProjectScan ? (
-                  <Button disabled={cleaning || scanning || preflighting} icon="arrowLeft" onClick={onBackToFullScan} variant="gray">
-                    {t("backToFullScan")}
-                  </Button>
-                ) : null}
+                <Button disabled={cleaning || scanning || preflighting} icon="arrowLeft" onClick={onBackToFullScan} variant="gray">
+                  {t("backToFullScan")}
+                </Button>
                 <Button disabled={cleaning || scanning || preflighting} icon="folder" onClick={onScanProjects} variant="gray">
                   {t("selectProjectRoots")}
                 </Button>
@@ -510,23 +705,26 @@ function CleanupResultsWorkspace({
             </Notice>
           ) : null}
 
-          {breakdown?.measurementKind === "logicalFallback" ? (
-            <p className="text-style-caption text-[var(--vc-text-secondary)]">{t("candidateDataLogicalEstimate")}</p>
-          ) : null}
-
           {cleanResult ? (
             <CleanupResultSummary
+              cleanContext={cleanContext}
               cleanRefreshFailed={cleanRefreshFailed}
               cleanSnapshotId={cleanSnapshotId}
               isMac={isMac}
+              onDismiss={onDismissCleanResult}
               onRetryRefresh={onRetryCleanRefresh}
               onRevealCandidate={onRevealCandidate}
+              pathOwners={cleanPathOwners}
               result={cleanResult}
             />
           ) : null}
 
           {categoryGroups.map((tier) => {
-            const categories = sortedCats.filter((category) => category.tier === tier);
+            const categories = splitCategoriesByTier<Entry, Category>(visibleCats, tier).sort(
+              (a, b) =>
+                b.total - a.total ||
+                collator.compare(localizedCategoryTitle(a, t), localizedCategoryTitle(b, t)),
+            );
             return categories.length ? (
               <CleanupTierSection
                 categories={categories}
@@ -542,15 +740,33 @@ function CleanupResultsWorkspace({
               />
             ) : null;
           })}
+
+          {isMac && (scannedOnce || cats.length > 0) && !isProjectScan ? (
+            <section className="vc-corner-smooth flex flex-wrap items-center justify-between gap-[var(--vc-gap-16)] rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-24)]">
+              <div className="min-w-0 flex-1">
+                <h2 className="text-style-body font-medium tracking-[-0.02em] text-[var(--vc-text-primary)]" style={{ lineHeight: "1.4" }}>
+                  {t("projectFoldersTitle")}
+                </h2>
+                <p className="mt-[var(--vc-gap-4)] text-style-caption text-[var(--vc-text-secondary)]">
+                  {t("projectRootsHelp")}
+                </p>
+              </div>
+              <Button disabled={cleaning || scanning || preflighting} icon="folder" onClick={onScanProjects} variant="gray">
+                {t("selectProjectRoots")}
+              </Button>
+            </section>
+          ) : null}
         </div>
       </div>
 
-      {selectable.length > 0 ? (
+      {showIsland ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-[var(--vc-gap-24)] z-30 flex justify-center px-[var(--vc-gap-24)]">
           <Island className="pointer-events-auto">
-            <div className="flex h-full items-center justify-center px-[var(--vc-gap-16)] text-style-body font-medium tracking-[-0.02em] text-[var(--vc-text-secondary)]">
-              {t("selectedSummary", { count: selected.size, bytes: formatTotalSize(selectedTotal, selectedHasUnknown, t) })}
-            </div>
+            {selectable.length > 0 ? (
+              <div className="flex h-full items-center justify-center px-[var(--vc-gap-16)] text-style-body font-medium tabular-nums tracking-[-0.02em] text-[var(--vc-text-secondary)]">
+                {t("selectedSummary", { count: selected.size, bytes: formatTotalSize(selectedTotal, selectedHasUnknown, t) })}
+              </div>
+            ) : null}
             {scanCta.location === "header" ? (
               scanCta.label === "Cancel scan" ? (
                 <Button
@@ -567,14 +783,16 @@ function CleanupResultsWorkspace({
                 </Button>
               )
             ) : null}
-            <Button
-              disabled={cleaning || scanning || preflighting || selected.size === 0}
-              icon="delete"
-              onClick={() => onRequestClean([...selected])}
-              variant="destructive"
-            >
-              {preflighting ? t("checking") : t("cleanAction")}
-            </Button>
+            {selectable.length > 0 ? (
+              <Button
+                disabled={cleaning || scanning || preflighting || selected.size === 0}
+                icon="delete"
+                onClick={() => onRequestClean([...selected])}
+                variant="destructive"
+              >
+                {preflighting ? t("checking") : t("cleanAction")}
+              </Button>
+            ) : null}
           </Island>
         </div>
       ) : null}
@@ -584,34 +802,109 @@ function CleanupResultsWorkspace({
 
 function CleanupResultSummary({
   result,
+  cleanContext,
+  pathOwners,
   cleanRefreshFailed,
   cleanSnapshotId,
   isMac,
+  onDismiss,
   onRetryRefresh,
   onRevealCandidate,
 }: {
   result: CleanResult;
+  cleanContext: CleanContext | null;
+  pathOwners: ReadonlyMap<string, string>;
   cleanRefreshFailed: boolean;
   cleanSnapshotId: string | null;
   isMac: boolean;
+  onDismiss: () => void;
   onRetryRefresh: () => void;
   onRevealCandidate: (snapshotId: string, candidateId: string) => void;
 }) {
   const { t } = useLocale();
+  const [restoreOpen, setRestoreOpen] = useState(false);
   const summary = summarizeCleanResult(result);
-  const notes = result.outcomes.filter((outcome) => outcome.status === "partial" || outcome.status === "recreated");
-  const issues = result.outcomes.filter(
-    (outcome) => !isSuccessfulOutcome(outcome.status) && outcome.status !== "partial" && outcome.status !== "recreated",
+  const notes = useMemo(
+    () => result.outcomes.filter((outcome) => outcome.status === "partial" || outcome.status === "recreated"),
+    [result.outcomes],
+  );
+  const alreadyRemovedOutcomes = useMemo(
+    () => result.outcomes.filter((outcome) => outcome.status === "skipped" && isAlreadyRemovedCode(outcome.reason_code)),
+    [result.outcomes],
+  );
+  const issues = useMemo(
+    () => result.outcomes.filter(
+      (outcome) =>
+        !isSuccessfulOutcome(outcome.status) &&
+        outcome.status !== "partial" &&
+        outcome.status !== "recreated" &&
+        !(outcome.status === "skipped" && isAlreadyRemovedCode(outcome.reason_code)),
+    ),
+    [result.outcomes],
+  );
+  const labelForOutcome = useCallback(
+    (outcome: CandidateOutcome) =>
+      formatEntryLabel(outcome.path, t, { owner: outcome.owner ?? pathOwners.get(outcome.path) }),
+    [pathOwners, t],
+  );
+  const noteLabels = useMemo(
+    () => disambiguateLabels(notes.map((outcome) => ({ id: outcome.id, path: outcome.path, label: labelForOutcome(outcome) }))),
+    [notes, labelForOutcome],
+  );
+  const issueLabels = useMemo(
+    () => disambiguateLabels(issues.map((outcome) => ({ id: outcome.id, path: outcome.path, label: labelForOutcome(outcome) }))),
+    [issues, labelForOutcome],
+  );
+  const alreadyRemovedLabels = useMemo(
+    () => disambiguateLabels(alreadyRemovedOutcomes.map((outcome) => ({ id: outcome.id, path: outcome.path, label: labelForOutcome(outcome) }))),
+    [alreadyRemovedOutcomes, labelForOutcome],
+  );
+  const restoreGroups = useMemo(
+    () => groupRestoreInstructions(result.reinstall, pathOwners),
+    [result.reinstall, pathOwners],
   );
   const title = summary.title === "finishedWithIssues"
     ? t("cleanupFinishedWithIssues")
     : summary.title === "finished" ? t("cleanupFinished") : t("nothingRemoved");
   const summaryParts = [
-    t("cleanupOutcomeSummary", { deleted: summary.deleted, skipped: summary.skipped, errors: summary.failed }),
+    t("cleanupOutcomeSummary", { deleted: summary.deleted, skipped: summary.blockedSkipped, errors: summary.failed }),
   ];
   if (summary.completed > 0) summaryParts.push(t("summaryCompleted", { count: summary.completed }));
   if (summary.partial > 0) summaryParts.push(t("summaryPartial", { count: summary.partial }));
   if (summary.recreated > 0) summaryParts.push(t("summaryRecreated", { count: summary.recreated }));
+  if (summary.alreadyRemoved > 0) summaryParts.push(t("resultAlreadyRemovedCount", { count: summary.alreadyRemoved }));
+
+  const showBreakdown = (cleanContext?.blockedCount ?? 0) > 0 || summary.blockedSkipped > 0;
+  const selectedCount = cleanContext?.requestedCount ?? (summary.succeeded + summary.partial + summary.recreated + summary.skipped + summary.failed);
+  const selectedBytes = cleanContext?.requestedTotal ?? 0;
+  const bCount = Math.max(summary.blockedSkipped, cleanContext?.blockedCount ?? 0);
+  const bBytes = summary.blockedBytes > 0 ? summary.blockedBytes : (cleanContext?.blockedTotal ?? 0);
+  const hasUnknownBlockedOutcome = result.outcomes.some(
+    (outcome) =>
+      outcome.status === "skipped" &&
+      !isAlreadyRemovedCode(outcome.reason_code) &&
+      (outcome.measurement === "unknown" || outcome.remaining === undefined),
+  );
+  const selectedHasUnknown =
+    Boolean(cleanContext?.requestedHasUnknown) ||
+    (summary.blockedSkipped > (cleanContext?.blockedCount ?? 0) && hasUnknownBlockedOutcome);
+  const blockedHasUnknown =
+    Boolean(cleanContext?.blockedHasUnknown) ||
+    (summary.blockedSkipped > 0 && hasUnknownBlockedOutcome);
+  const breakdownText = showBreakdown
+    ? selectedBytes > 0 || selectedHasUnknown
+      ? t("resultSelectedBreakdown", {
+          selectedCount,
+          selectedBytes: formatTotalSize(selectedBytes, selectedHasUnknown, t),
+          blockedCount: bCount,
+          blockedBytes: formatTotalSize(bBytes, blockedHasUnknown, t),
+        })
+      : t("resultSelectedBreakdownNoBytes", {
+          selectedCount,
+          blockedCount: bCount,
+        })
+    : null;
+
   const removedValue = summary.removedUnknown && summary.removedBytes === 0
     ? null
     : summary.removedUnknown
@@ -622,20 +915,41 @@ function CleanupResultSummary({
     : summary.freeSpaceDelta < 0
       ? t("resultFreeSpaceDecreased", { bytes: human(Math.abs(summary.freeSpaceDelta)) })
       : human(summary.freeSpaceDelta);
+
   return (
     <section
       aria-live="polite"
       aria-label={title}
-      className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-16)] rounded-[var(--vc-radius-16)] border border-[var(--vc-border-subtle)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-16)]"
+      className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-16)] rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-24)]"
     >
-      <div className="flex flex-wrap items-start justify-between gap-[var(--vc-gap-16)]">
-        <div>
-          <h2 className="text-style-body font-medium tracking-[-0.02em]">{title}</h2>
-          <p className="mt-[var(--vc-gap-4)] text-style-caption text-[var(--vc-text-secondary)]">
-            {summaryParts.join(" · ")}
-          </p>
+      <div className="flex items-start justify-between gap-[var(--vc-gap-16)]">
+        <div className="flex min-w-0 items-start gap-[var(--vc-gap-16)]">
+          <span className={cn(
+            "vc-corner-smooth grid size-12 shrink-0 place-items-center rounded-[var(--vc-radius-16)]",
+            summary.title === "finished"
+              ? "bg-[var(--vc-success-foreground)] text-[var(--vc-success)]"
+              : summary.title === "finishedWithIssues"
+                ? "bg-[var(--vc-warning-foreground)] text-[var(--vc-warning)]"
+                : "bg-[var(--vc-surface-active)] text-[var(--vc-text-secondary)]",
+          )}>
+            <Icon className="size-6" name={summary.title === "finished" ? "check24" : "info"} />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-style-heading font-medium tracking-[-0.02em]" style={{ lineHeight: "1.2" }}>{title}</h2>
+            <p className="mt-[var(--vc-gap-4)] text-style-caption text-[var(--vc-text-secondary)]">
+              {summaryParts.join(" · ")}
+            </p>
+            {breakdownText ? (
+              <p className="mt-[var(--vc-gap-2)] text-style-caption tabular-nums text-[var(--vc-text-secondary)]">
+                {breakdownText}
+              </p>
+            ) : null}
+          </div>
         </div>
-        {cleanRefreshFailed ? <Button icon="refresh" onClick={onRetryRefresh} variant="gray">{t("retryRefresh")}</Button> : null}
+        <div className="flex shrink-0 items-center gap-[var(--vc-gap-8)]">
+          {cleanRefreshFailed ? <Button icon="refresh" onClick={onRetryRefresh} variant="gray">{t("retryRefresh")}</Button> : null}
+          <ButtonIcon icon="x" label={t("dismissSummary")} onClick={onDismiss} size="small" />
+        </div>
       </div>
       <dl className="grid grid-cols-1 gap-[var(--vc-gap-8)] sm:grid-cols-2">
         <ResultMetric
@@ -658,11 +972,12 @@ function CleanupResultSummary({
         </p>
       ) : null}
       {notes.length > 0 ? (
-        <ul className="flex flex-col gap-[var(--vc-gap-8)]">
+        <ul className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)] p-[var(--vc-gap-16)]">
           {notes.map((outcome) => (
             <OutcomeRow
               isMac={isMac}
               key={outcome.id}
+              label={noteLabels.get(outcome.id) ?? labelForOutcome(outcome)}
               onReveal={cleanSnapshotId ? () => onRevealCandidate(cleanSnapshotId, outcome.id) : undefined}
               outcome={outcome}
             />
@@ -670,28 +985,95 @@ function CleanupResultSummary({
         </ul>
       ) : null}
       {issues.length > 0 ? (
-        <ul className="flex flex-col gap-[var(--vc-gap-8)]">
+        <ul className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)] p-[var(--vc-gap-16)]">
           {issues.map((outcome) => (
             <OutcomeRow
               isMac={isMac}
               key={outcome.id}
+              label={issueLabels.get(outcome.id) ?? labelForOutcome(outcome)}
               onReveal={cleanSnapshotId ? () => onRevealCandidate(cleanSnapshotId, outcome.id) : undefined}
               outcome={outcome}
             />
           ))}
         </ul>
       ) : null}
-      {result.reinstall.length > 0 ? (
-        <Notice tone="neutral">
-          <span className="font-medium">{t("restoreProjects")}</span>
-          <ul className="mt-[var(--vc-gap-4)] flex flex-col gap-[var(--vc-gap-4)] text-style-caption text-[var(--vc-text-secondary)]">
-            {result.reinstall.map(([path, hint]) => (
-              <li className="select-text break-words" key={path}>
-                <span className="text-[var(--vc-text-primary)]">{cacheLeaf(path)}</span>: {hint}
+      {alreadyRemovedOutcomes.length > 0 ? (
+        <section
+          aria-labelledby="result-already-removed-title"
+          className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)] p-[var(--vc-gap-16)]"
+        >
+          <h3 id="result-already-removed-title" className="text-style-caption font-medium text-[var(--vc-text-secondary)]">
+            {t("resultAlreadyRemovedSection", { count: alreadyRemovedOutcomes.length })}
+          </h3>
+          <ul className="flex flex-col gap-[var(--vc-gap-8)]">
+            {alreadyRemovedOutcomes.map((outcome) => (
+              <li className="flex min-w-0 items-center justify-between gap-[var(--vc-gap-8)]" data-outcome-status={outcome.status} key={outcome.id}>
+                <PathLabel
+                  className="text-style-body-small text-[var(--vc-text-secondary)]"
+                  label={alreadyRemovedLabels.get(outcome.id) ?? labelForOutcome(outcome)}
+                  path={outcome.path}
+                  wrapperClassName="flex-1"
+                />
+                <span className="shrink-0 text-style-caption text-[var(--vc-text-secondary)]">{t("outcomeAlreadyRemoved")}</span>
               </li>
             ))}
           </ul>
-        </Notice>
+        </section>
+      ) : null}
+      {restoreGroups.totalCount > 0 ? (
+        <section className="vc-corner-smooth flex flex-col rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)]">
+          <button
+            aria-expanded={restoreOpen}
+            className="flex w-full cursor-pointer items-center justify-between gap-[var(--vc-gap-16)] rounded-[var(--vc-radius-16)] p-[var(--vc-gap-16)] text-left text-style-body-small font-medium tracking-[-0.02em] text-[var(--vc-text-primary)] outline-none transition-colors hover:bg-[var(--vc-surface-active)]/40 focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+            onClick={() => setRestoreOpen((openState) => !openState)}
+            type="button"
+          >
+            <span>{t("restoreAccordionTitle", { count: restoreGroups.totalCount })}</span>
+            <Icon className="size-4 text-[var(--vc-text-secondary)]" name={restoreOpen ? "arrowUp" : "arrowDown"} />
+          </button>
+          {restoreOpen ? (
+            <div className="flex flex-col gap-[var(--vc-gap-16)] px-[var(--vc-gap-16)] pb-[var(--vc-gap-16)]">
+              {restoreGroups.project.length > 0 ? (
+                <div className="flex flex-col gap-[var(--vc-gap-8)]">
+                  <h3 className="text-style-caption font-medium text-[var(--vc-text-secondary)]">{t("restoreProjectsHeading")}</h3>
+                  <ul className="flex flex-col gap-[var(--vc-gap-4)] text-style-caption text-[var(--vc-text-secondary)]">
+                    {restoreGroups.project.map((group) => {
+                      const projectPath = group.paths[0] ?? "";
+                      const commandText = group.key ? t(group.key) : group.rawText;
+                      return (
+                        <li className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 select-text break-words" key={group.id}>
+                          <PathLabel
+                            className="font-medium text-[var(--vc-text-primary)]"
+                            label={projectFolderName(projectPath)}
+                            path={projectPath}
+                          />
+                          <span>— {commandText}</span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ) : null}
+              {restoreGroups.other.length > 0 ? (
+                <div className="flex flex-col gap-[var(--vc-gap-8)]">
+                  <h3 className="text-style-caption font-medium text-[var(--vc-text-secondary)]">{t("restoreAppsHeading")}</h3>
+                  <ul className="flex flex-col gap-[var(--vc-gap-4)] text-style-caption text-[var(--vc-text-secondary)]">
+                    {restoreGroups.other.map((group) => {
+                      const line = group.key
+                        ? group.owners.length > 0
+                          ? t(group.key, { owners: group.owners.join(", ") })
+                          : t(group.key)
+                        : group.rawText;
+                      return (
+                        <li className="select-text break-words" key={group.id}>{line}</li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
       ) : null}
       {result.record_error ? <Notice tone="warning">{t("historyWriteError")} <ReasonCaption>{result.record_error}</ReasonCaption></Notice> : null}
       {cleanRefreshFailed ? <p className="text-style-caption text-[var(--vc-text-secondary)]">{t("cleanupRefreshFailed")}</p> : null}
@@ -701,7 +1083,7 @@ function CleanupResultSummary({
 
 function ResultMetric({ label, value, fallback, suffix, testId }: { label: string; value: string | null; fallback: string; suffix?: string; testId: string }) {
   return (
-    <div className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-14)] bg-[var(--vc-surface-active)] p-[var(--vc-gap-16)]" data-testid={testId}>
+    <div className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)] p-[var(--vc-gap-16)]" data-testid={testId}>
       <dt className="text-style-caption text-[var(--vc-text-secondary)]">{label}</dt>
       <dd className="flex flex-wrap items-baseline gap-[var(--vc-gap-8)]">
         {value === null
@@ -716,10 +1098,12 @@ function ResultMetric({ label, value, fallback, suffix, testId }: { label: strin
 /** One cleanup outcome: localized primary line, raw backend detail as a muted caption. */
 function OutcomeRow({
   outcome,
+  label: displayLabel,
   isMac,
   onReveal,
 }: {
   outcome: CandidateOutcome;
+  label: string;
   isMac: boolean;
   onReveal?: () => void;
 }) {
@@ -733,44 +1117,119 @@ function OutcomeRow({
   const estimate = outcome.measurement === "scanEstimate" && (
     isSuccessfulOutcome(outcome.status) || outcome.status === "partial" || outcome.status === "recreated"
   );
+  const showDetail = Boolean(outcome.detail?.trim()) && !(isAlreadyRemovedCode(outcome.reason_code) && isRawOsDetail(outcome.detail));
   return (
     <li className="flex min-w-0 flex-col gap-[var(--vc-gap-2)]" data-outcome-status={outcome.status}>
       <div className="flex min-w-0 items-center justify-between gap-[var(--vc-gap-8)]">
-        <span className="min-w-0 truncate select-text text-style-body-small font-medium text-[var(--vc-text-primary)]" title={outcome.path}>{cacheLeaf(outcome.path)}</span>
+        <PathLabel
+          className="text-style-body-small font-medium text-[var(--vc-text-primary)]"
+          label={displayLabel}
+          path={outcome.path}
+          wrapperClassName="flex-1"
+        />
         <PathActions isMac={isMac} onReveal={onReveal} path={outcome.path} />
       </div>
       <span className="text-style-caption text-[var(--vc-text-primary)]">
         {label}{estimate ? ` ${t("resultScanEstimate")}` : ""}
       </span>
-      {outcome.detail ? <ReasonCaption>{outcome.detail}</ReasonCaption> : null}
+      {showDetail ? <ReasonCaption>{outcome.detail}</ReasonCaption> : null}
     </li>
   );
 }
 
-/** Blocked preflight entry with a localized reason and the raw detail underneath. */
+/** Blocked preflight entry with localized reason, actionable hints, process chips, and collapsible raw detail. */
 function AdmissionRow({
   admission,
+  label,
   isMac,
   onReveal,
 }: {
   admission: Admission;
+  label: string;
   isMac: boolean;
   onReveal?: () => void;
 }) {
   const { t } = useLocale();
-  // The backend struct is camelCase; accept the snake_case spelling too so a
-  // serde change on either side cannot regress the UI to raw text.
-  const code = admission.reasonCode ?? (admission as { reason_code?: string }).reason_code;
+  const [showAllProcesses, setShowAllProcesses] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const code = admissionReasonCode(admission);
   const owner = admission.owner?.trim() ?? "";
   const key = admissionReasonKey(code, admission.state, owner);
+  const hintKey = blockerHintKey(admission.owner, code, admission.detail);
+  const processes = useMemo(() => parseBlockerProcesses(admission.detail, code), [admission.detail, code]);
+  const preview = formatProcessPreview(processes, 3);
+  const visibleProcesses = showAllProcesses ? processes : preview.visible;
+  const canShowDetails = Boolean(admission.detail?.trim()) && !(isAlreadyRemovedCode(code) && isRawOsDetail(admission.detail));
+  const showActivityMonitor = isMac && (hintKey !== null || admission.state === "busy");
+
   return (
-    <li className="flex min-w-0 flex-col gap-[var(--vc-gap-2)]" data-reason-code={code}>
+    <li className="flex min-w-0 flex-col gap-[var(--vc-gap-4)]" data-reason-code={code}>
       <div className="flex min-w-0 items-center justify-between gap-[var(--vc-gap-8)]">
-        <span className="min-w-0 truncate select-text text-style-body-small font-medium text-[var(--vc-text-primary)]" title={admission.path}>{cacheLeaf(admission.path)}</span>
-        <PathActions isMac={isMac} onReveal={onReveal} path={admission.path} />
+        <PathLabel
+          className="text-style-body-small font-medium text-[var(--vc-text-primary)]"
+          label={label}
+          path={admission.path}
+          wrapperClassName="flex-1"
+        />
+        <div className="flex shrink-0 items-center gap-[var(--vc-gap-8)]">
+          {admission.size != null ? (
+            <span className="w-[104px] shrink-0 text-right text-style-caption tabular-nums whitespace-nowrap text-[var(--vc-text-secondary)]">
+              {formatTotalSize(admission.size, admission.sizeKnown === false, t)}
+            </span>
+          ) : null}
+          <PathActions isMac={isMac} onReveal={onReveal} path={admission.path} />
+        </div>
       </div>
       <span className="text-style-caption text-[var(--vc-text-primary)]">{t(key, { owner })}</span>
-      {admission.detail ? <ReasonCaption>{admission.detail}</ReasonCaption> : null}
+      {hintKey !== null ? (
+        <span className="text-style-caption text-[var(--vc-text-secondary)]">{t(hintKey)}</span>
+      ) : null}
+      {processes.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-[var(--vc-gap-4)]">
+          {visibleProcesses.map((proc) => (
+            <span
+              className="vc-corner-smooth max-w-full truncate rounded-[var(--vc-radius-4)] bg-[var(--vc-surface-background)]/75 px-2 py-0.5 text-style-caption text-[var(--vc-text-primary)] select-text"
+              key={proc}
+              title={proc}
+            >
+              {proc}
+            </span>
+          ))}
+          {preview.hiddenCount > 0 ? (
+            <button
+              className="vc-corner-smooth cursor-pointer rounded-[var(--vc-radius-4)] px-1.5 py-0.5 text-style-caption text-[var(--vc-text-secondary)] outline-none hover:text-[var(--vc-text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+              onClick={() => setShowAllProcesses((value) => !value)}
+              type="button"
+            >
+              {showAllProcesses ? t("blockerProcessesHide") : t("blockerProcessesMore", { count: preview.hiddenCount })}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {showActivityMonitor || canShowDetails ? (
+        <div className="flex flex-wrap items-center gap-[var(--vc-gap-8)]">
+          {showActivityMonitor ? (
+            <button
+              className="vc-corner-smooth inline-flex cursor-pointer items-center gap-1 rounded-[var(--vc-radius-8)] bg-[var(--vc-surface-active)] px-2.5 py-1 text-style-caption font-medium text-[var(--vc-text-primary)] outline-none transition-colors hover:bg-[var(--vc-surface-active-hover)] focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+              onClick={() => void api.openActivityMonitor().catch(() => toast(t("openActivityMonitorFailed"), "danger"))}
+              type="button"
+            >
+              {t("openActivityMonitor")}
+            </button>
+          ) : null}
+          {canShowDetails ? (
+            <button
+              aria-expanded={showDetails}
+              className="vc-corner-smooth cursor-pointer rounded-[var(--vc-radius-4)] text-style-caption text-[var(--vc-text-secondary)] underline-offset-2 outline-none hover:text-[var(--vc-text-primary)] hover:underline focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+              onClick={() => setShowDetails((value) => !value)}
+              type="button"
+            >
+              {showDetails ? t("blockerDetailsHide") : t("blockerDetailsShow")}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {canShowDetails && showDetails ? <ReasonCaption>{admission.detail}</ReasonCaption> : null}
     </li>
   );
 }
@@ -794,7 +1253,7 @@ function CleanupTierSection({
   expanded: Set<string>;
   isMac: boolean;
   onRevealCandidate?: (candidateId: string) => void;
-  onToggleCategory: (category: Category) => void;
+  onToggleCategory: (entryIds: string[]) => void;
   onToggleEntry: (id: string) => void;
   onToggleExpand: (id: string) => void;
   selected: Set<string>;
@@ -802,11 +1261,12 @@ function CleanupTierSection({
 }) {
   const { t } = useLocale();
   const isSafe = tier === "GREEN";
-  const title = isSafe ? t("readyToClean") : tier === "YELLOW" ? t("questionable") : t("manualOnly");
+  const isWarning = tier === "YELLOW";
+  const title = isSafe ? t("readyToClean") : isWarning ? t("questionable") : t("manualOnly");
   const description = isSafe
     ? t("tierRecommendedDetail")
-    : tier === "YELLOW"
-      ? t("questionableDetail")
+    : isWarning
+      ? t("tierReviewDetail")
       : t("tierManualDetail");
 
   return (
@@ -814,33 +1274,45 @@ function CleanupTierSection({
       <header className="flex h-12 items-center gap-[var(--vc-gap-16)]">
         <span className={cn(
           "vc-corner-smooth grid size-12 shrink-0 place-items-center rounded-[var(--vc-radius-16)]",
-          isSafe ? "bg-[var(--vc-success-foreground)]" : "bg-[var(--vc-warning-foreground)]",
+          isSafe
+            ? "bg-[var(--vc-success-foreground)]"
+            : isWarning
+              ? "bg-[var(--vc-warning-foreground)]"
+              : "bg-[var(--vc-danger-foreground)] text-[var(--vc-danger)]",
         )}>
           {isSafe ? (
             <span className="grid size-6 place-items-center rounded-full bg-[var(--vc-success)]">
               <span aria-hidden className="mb-px h-[9px] w-[5px] rotate-45 border-b-2 border-r-2 border-[var(--vc-success-foreground)]" />
             </span>
-          ) : <img alt="" className="size-8" src={warningHex} />}
+          ) : isWarning ? (
+            <img alt="" className="size-8" src={warningHex} />
+          ) : (
+            <Icon className="size-6" name="info" />
+          )}
         </span>
         <div className="min-w-0">
           <h1 id={`tier-${tier}`} className="text-style-heading font-normal tracking-[-0.02em]">{title}</h1>
-          <p className="mt-[var(--vc-gap-8)] text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)]">{description}</p>
+          <p className="mt-[var(--vc-gap-4)] text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)]">{description}</p>
         </div>
       </header>
       <div className="flex flex-col gap-[var(--vc-gap-8)]">
-        {categories.map((category) => (
-          <CleanupCategoryRow
-            category={category}
-            expanded={expanded}
-            isMac={isMac}
-            key={category.id}
-            onRevealCandidate={onRevealCandidate}
-            onToggleCategory={onToggleCategory}
-            onToggleEntry={onToggleEntry}
-            onToggleExpand={onToggleExpand}
-            selected={selected}
-          />
-        ))}
+        {categories.map((category) => {
+          const categoryKey = tierCategoryKey(tier, category.id);
+          return (
+            <CleanupCategoryRow
+              category={category}
+              categoryKey={categoryKey}
+              expanded={expanded}
+              isMac={isMac}
+              key={categoryKey}
+              onRevealCandidate={onRevealCandidate}
+              onToggleCategory={onToggleCategory}
+              onToggleEntry={onToggleEntry}
+              onToggleExpand={onToggleExpand}
+              selected={selected}
+            />
+          );
+        })}
       </div>
     </section>
   );
@@ -848,6 +1320,7 @@ function CleanupTierSection({
 
 function CleanupCategoryRow({
   category,
+  categoryKey,
   expanded,
   isMac,
   onRevealCandidate,
@@ -857,68 +1330,101 @@ function CleanupCategoryRow({
   selected,
 }: {
   category: Category;
+  categoryKey: string;
   expanded: Set<string>;
   isMac: boolean;
   onRevealCandidate?: (candidateId: string) => void;
-  onToggleCategory: (category: Category) => void;
+  onToggleCategory: (entryIds: string[]) => void;
   onToggleEntry: (id: string) => void;
   onToggleExpand: (id: string) => void;
   selected: Set<string>;
 }) {
   const { t } = useLocale();
   const categoryTitle = localizedCategoryTitle(category, t);
-  const isOpen = expanded.has(category.id);
-  const checkable = category.tier !== "RED";
+  const isOpen = expanded.has(categoryKey);
   const entryIds = category.entries.filter((entry) => entryTier(entry, category) !== "RED").map((entry) => entry.id);
+  const checkable = category.tier !== "RED" && entryIds.length > 0;
   const hasUnknownSize = category.entries.some((entry) => entry.size_known === false);
   const allSelected = entryIds.length > 0 && entryIds.every((id) => selected.has(id));
   const someSelected = !allSelected && entryIds.some((id) => selected.has(id));
-  const sortedEntries = [...category.entries].sort((a, b) => b.size - a.size || a.path.localeCompare(b.path));
-  const applicationGroups = category.id === "appcache"
-    ? Object.entries(sortedEntries.reduce<Record<string, typeof sortedEntries>>((groups, entry) => {
-      const name = appCacheName(entry.path, t("otherApplication"));
-      (groups[name] ??= []).push(entry);
-      return groups;
-    }, {})).sort(([, left], [, right]) => (
-      right.reduce((sum, entry) => sum + entry.size, 0) - left.reduce((sum, entry) => sum + entry.size, 0)
-    ))
-    : [];
+  const sortedEntries = useMemo(
+    () => [...category.entries].sort((a, b) => b.size - a.size || a.path.localeCompare(b.path)),
+    [category.entries],
+  );
+  const isGroupedByApp = category.id === "appcache" || category.id === "browsers";
+  const applicationGroups = useMemo(
+    () =>
+      isGroupedByApp
+        ? Object.entries(sortedEntries.reduce<Record<string, typeof sortedEntries>>((groups, entry) => {
+          const name = resolveAppGroupName(entry.path, t("otherApplication"), entry.owner);
+          (groups[name] ??= []).push(entry);
+          return groups;
+        }, {})).sort(([, left], [, right]) => (
+          right.reduce((sum, entry) => sum + entry.size, 0) - left.reduce((sum, entry) => sum + entry.size, 0)
+        ))
+        : [],
+    [isGroupedByApp, sortedEntries, t],
+  );
+  const ungroupedLabels = useMemo(
+    () =>
+      isGroupedByApp
+        ? new Map<string, string>()
+        : disambiguateLabels(
+          sortedEntries.map((entry) => ({
+            id: entry.id,
+            path: entry.path,
+            label: formatEntryLabel(entry.path, t, { owner: entry.owner }),
+          })),
+        ),
+    [isGroupedByApp, sortedEntries, t],
+  );
 
   return (
     <article className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-16)] overflow-hidden rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-active)] p-[var(--vc-gap-16)]">
       <div className="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-[var(--vc-gap-16)]">
         <div className="flex min-w-0 items-center gap-[var(--vc-gap-16)]">
-          <Checkbox
-            aria-label={t("select", { path: categoryTitle })}
-            checked={allSelected ? true : someSelected ? "indeterminate" : false}
-            disabled={!checkable}
-            onCheckedChange={() => onToggleCategory(category)}
-          />
+          {checkable ? (
+            <Checkbox
+              aria-label={t("select", { path: categoryTitle })}
+              checked={allSelected ? true : someSelected ? "indeterminate" : false}
+              onCheckedChange={() => onToggleCategory(entryIds)}
+            />
+          ) : (
+            <Icon className="size-4 shrink-0 text-[var(--vc-text-disabled)]" name="folder" />
+          )}
           <div className="flex min-w-0 items-center gap-[var(--vc-gap-8)]">
             <button
               aria-expanded={isOpen}
-              className="min-w-0 text-left text-style-body font-medium tracking-[-0.02em] outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
-              onClick={() => onToggleExpand(category.id)}
+              className="min-w-0 cursor-pointer text-left text-style-body font-medium tracking-[-0.02em] outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+              onClick={() => onToggleExpand(categoryKey)}
               type="button"
             >
-              <span className="block truncate">{categoryTitle}</span>
+              <span className="block truncate" style={{ lineHeight: "1.3" }}>{categoryTitle}</span>
             </button>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex -translate-y-[0.5px]" tabIndex={0}>
-                  <Icon className="size-4 text-[var(--vc-text-secondary)]" name="info" />
-                </span>
-              </TooltipTrigger>
-              <TooltipContent>{category.note}</TooltipContent>
-            </Tooltip>
+            {category.note ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex -translate-y-[0.5px] cursor-pointer" tabIndex={0}>
+                    <Icon className="size-4 text-[var(--vc-text-secondary)]" name="info" />
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{category.note}</TooltipContent>
+              </Tooltip>
+            ) : null}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-[var(--vc-gap-16)]">
-          <span className="text-style-numeric-large tracking-[-0.02em]">{formatTotalSize(category.total, hasUnknownSize, t)}</span>
+          <span className={cn(
+            "min-w-[104px] shrink-0 text-right tabular-nums whitespace-nowrap tracking-[-0.02em]",
+            hasUnknownSize ? "text-style-body" : "text-style-numeric-large",
+          )}>
+            {formatTotalSize(category.total, hasUnknownSize, t)}
+          </span>
           <button
+            aria-expanded={isOpen}
             aria-label={isOpen ? t("collapse") : t("expand")}
-            className="grid size-4 place-items-center outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
-            onClick={() => onToggleExpand(category.id)}
+            className="flex w-6 shrink-0 cursor-pointer items-center justify-end outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+            onClick={() => onToggleExpand(categoryKey)}
             type="button"
           >
             <Icon className="size-4 text-[var(--vc-text-primary)]" name={isOpen ? "arrowUp" : "arrowDown"} />
@@ -928,11 +1434,6 @@ function CleanupCategoryRow({
 
       {isOpen ? (
         <div className="flex w-full flex-col gap-[var(--vc-gap-8)]">
-          {category.tier === "RED" && category.manual ? (
-            <Notice tone="neutral">
-              <span className="select-text break-words text-style-caption">{category.manual}</span>
-            </Notice>
-          ) : null}
           {applicationGroups.length ? (
             <div className="flex flex-col gap-[var(--vc-gap-8)]">
               {applicationGroups.map(([name, entries]) => (
@@ -940,7 +1441,7 @@ function CleanupCategoryRow({
                   category={category}
                   entries={entries}
                   expanded={expanded}
-                  groupId={`${category.id}:${name}`}
+                  groupId={`${categoryKey}:${name}`}
                   isMac={isMac}
                   key={name}
                   name={name}
@@ -958,11 +1459,12 @@ function CleanupCategoryRow({
                   checkable={checkable && entryTier(entry, category) !== "RED"}
                   entry={entry}
                   isMac={isMac}
-                  stricterTier={entryTier(entry, category) !== category.tier ? entryTier(entry, category) : undefined}
                   key={entry.id}
+                  label={ungroupedLabels.get(entry.id) ?? formatEntryLabel(entry.path, t, { owner: entry.owner })}
                   onReveal={onRevealCandidate ? () => onRevealCandidate(entry.id) : undefined}
                   onToggleEntry={onToggleEntry}
                   selected={selected.has(entry.id)}
+                  stricterTier={entryTier(entry, category) !== category.tier ? entryTier(entry, category) : undefined}
                 />
               ))}
             </ul>
@@ -999,37 +1501,53 @@ function CleanupApplicationGroup({
   const { t } = useLocale();
   const isOpen = expanded.has(groupId);
   const checkableEntries = entries.filter((entry) => entryTier(entry, category) !== "RED");
+  const checkable = category.tier !== "RED" && checkableEntries.length > 0;
   const allSelected = checkableEntries.length > 0 && checkableEntries.every((entry) => selected.has(entry.id));
   const someSelected = !allSelected && checkableEntries.some((entry) => selected.has(entry.id));
   const total = entries.reduce((sum, entry) => sum + entry.size, 0);
   const hasUnknownSize = entries.some((entry) => entry.size_known === false);
+  const entryLabels = useMemo(
+    () =>
+      disambiguateLabels(
+        entries.map((entry) => ({
+          id: entry.id,
+          path: entry.path,
+          label: formatEntryLabel(entry.path, t, { owner: entry.owner, omitOwner: true }),
+        })),
+      ),
+    [entries, t],
+  );
 
   return (
     <section className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-16)]">
       <div className="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-[var(--vc-gap-16)]">
         <div className="flex min-w-0 items-center gap-[var(--vc-gap-8)]">
-          <Checkbox
-            aria-label={t("select", { path: name })}
-            checked={allSelected ? true : someSelected ? "indeterminate" : false}
-            disabled={checkableEntries.length === 0}
-            onCheckedChange={() => checkableEntries.forEach((entry) => {
-              if (allSelected === selected.has(entry.id)) onToggleEntry(entry.id);
-            })}
-          />
+          {checkable ? (
+            <Checkbox
+              aria-label={t("select", { path: name })}
+              checked={allSelected ? true : someSelected ? "indeterminate" : false}
+              onCheckedChange={() => checkableEntries.forEach((entry) => {
+                if (allSelected === selected.has(entry.id)) onToggleEntry(entry.id);
+              })}
+            />
+          ) : null}
           <button
             aria-expanded={isOpen}
-            className="min-w-0 flex-1 text-left text-style-body font-medium tracking-[-0.02em] outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+            className="min-w-0 flex-1 cursor-pointer text-left text-style-body font-medium tracking-[-0.02em] outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
             onClick={() => onToggleExpand(groupId)}
             type="button"
           >
-            <span className="block truncate">{name}</span>
+            <span className="block truncate" style={{ lineHeight: "1.3" }}>{name}</span>
           </button>
         </div>
-        <div className="flex shrink-0 items-center gap-[var(--vc-gap-8)]">
-          <span className="text-style-body tabular-nums tracking-[-0.02em]">{formatTotalSize(total, hasUnknownSize, t)}</span>
+        <div className="flex shrink-0 items-center gap-[var(--vc-gap-16)]">
+          <span className="min-w-[104px] shrink-0 text-right text-style-body tabular-nums whitespace-nowrap tracking-[-0.02em]">
+            {formatTotalSize(total, hasUnknownSize, t)}
+          </span>
           <button
+            aria-expanded={isOpen}
             aria-label={isOpen ? t("collapse") : t("expand")}
-            className="grid size-4 place-items-center outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+            className="flex w-6 shrink-0 cursor-pointer items-center justify-end outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
             onClick={() => onToggleExpand(groupId)}
             type="button"
           >
@@ -1041,10 +1559,11 @@ function CleanupApplicationGroup({
         <ul className="flex flex-col gap-[var(--vc-gap-8)]">
           {entries.map((entry) => (
             <CleanupEntryRow
-              checkable={entryTier(entry, category) !== "RED"}
+              checkable={checkable && entryTier(entry, category) !== "RED"}
               entry={entry}
               isMac={isMac}
               key={entry.id}
+              label={entryLabels.get(entry.id) ?? formatEntryLabel(entry.path, t, { owner: entry.owner, omitOwner: true })}
               nested
               onReveal={onRevealCandidate ? () => onRevealCandidate(entry.id) : undefined}
               onToggleEntry={onToggleEntry}
@@ -1062,6 +1581,7 @@ function CleanupEntryRow({
   checkable = true,
   entry,
   isMac,
+  label,
   nested = false,
   onReveal,
   onToggleEntry,
@@ -1071,6 +1591,7 @@ function CleanupEntryRow({
   checkable?: boolean;
   entry: Category["entries"][number];
   isMac: boolean;
+  label: string;
   nested?: boolean;
   onReveal?: () => void;
   onToggleEntry: (id: string) => void;
@@ -1084,31 +1605,55 @@ function CleanupEntryRow({
   return (
     <li className={cn(
       "flex w-full flex-col gap-[var(--vc-gap-2)]",
-      nested && "px-[var(--vc-gap-24)]",
+      nested && "pl-[var(--vc-gap-24)]",
     )}>
       <div className="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-[var(--vc-gap-16)]">
         <div className="flex min-w-0 items-center gap-[var(--vc-gap-8)]">
-          <Checkbox
-            aria-label={t("select", { path: entry.path })}
-            checked={selected}
-            disabled={!checkable}
-            onCheckedChange={() => onToggleEntry(entry.id)}
+          {checkable ? (
+            <Checkbox
+              aria-label={t("select", { path: entry.path })}
+              checked={selected}
+              onCheckedChange={() => onToggleEntry(entry.id)}
+            />
+          ) : null}
+          <PathLabel
+            className={cn(
+              "text-[var(--vc-text-secondary)] tracking-[-0.02em]",
+              nested ? "text-style-body-small font-medium" : "text-style-body",
+            )}
+            label={label}
+            path={entry.path}
           />
-          <span className={cn(
-            "min-w-0 flex-1 truncate select-text text-[var(--vc-text-secondary)] tracking-[-0.02em]",
-            nested ? "text-style-body-small font-medium" : "text-style-body",
-          )} title={entry.path}>{cacheLeaf(entry.path)}</span>
           {stricterTier && stricterTier !== "GREEN" ? (
-            <Badge title={entry.reason} variant="secondary">{stricterTier === "YELLOW" ? t("questionable") : t("manualOnly")}</Badge>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  aria-label={stricterTier === "YELLOW" ? t("questionable") : t("manualOnly")}
+                  className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--vc-warning)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
+                  type="button"
+                >
+                  <Icon className="size-3.5" name="info" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>{entry.reason || t("questionableEntryTooltip")}</TooltipContent>
+            </Tooltip>
           ) : null}
         </div>
-        <div className="flex shrink-0 items-center gap-[var(--vc-gap-8)]">
-          {isManual ? <PathActions isMac={isMac} onReveal={onReveal} path={entry.path} /> : null}
-          <span className="shrink-0 text-style-body tabular-nums tracking-[-0.02em]">{formatEntrySize(entry, t)}</span>
+        <div className={cn("flex shrink-0 items-center", isManual ? "gap-[var(--vc-gap-8)]" : "gap-[var(--vc-gap-16)]")}>
+          <span className="min-w-[104px] shrink-0 text-right text-style-body tabular-nums whitespace-nowrap tracking-[-0.02em]">
+            {formatEntrySize(entry, t)}
+          </span>
+          {isManual ? (
+            <div className="flex w-[52px] shrink-0 items-center justify-end">
+              <PathActions isMac={isMac} onReveal={onReveal} path={entry.path} />
+            </div>
+          ) : (
+            <span aria-hidden className="w-6 shrink-0" />
+          )}
         </div>
       </div>
       {showDetail ? (
-        <span className="pl-6 select-text break-words text-style-caption text-[var(--vc-text-secondary)]">
+        <span className={cn("select-text break-words text-style-caption text-[var(--vc-text-secondary)]", checkable && "pl-6")}>
           {entry.reason || entry.scope}
         </span>
       ) : null}
@@ -1117,7 +1662,7 @@ function CleanupEntryRow({
 }
 
 function AppShell({ preferences, onPreferencesChange }: { preferences: AppPreferences; onPreferencesChange: (preferences: AppPreferences) => void }) {
-  const { t, collator } = useLocale();
+  const { t } = useLocale();
   const isMac = navigator.userAgent.includes("Macintosh");
   const map = usePersistentMap(preferences, t);
   const [roots, setRoots] = useState<string[]>([]);
@@ -1132,6 +1677,8 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [exclusions, setExclusions] = useState<CleanupExclusion[]>([]);
   const [cleanResult, setCleanResult] = useState<CleanResult | null>(null);
+  const [cleanContext, setCleanContext] = useState<CleanContext | null>(null);
+  const [cleanPathOwners, setCleanPathOwners] = useState<Map<string, string>>(() => new Map());
   const [cleanSnapshotId, setCleanSnapshotId] = useState<string | null>(null);
   const [skippedRoots, setSkippedRoots] = useState<string[]>([]);
   const [fdaDenied, setFdaDenied] = useState(false);
@@ -1147,10 +1694,24 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
   const [initializing, setInitializing] = useState(true);
   const [preflighting, setPreflighting] = useState(false);
   const [rechecking, setRechecking] = useState(false);
+  const [excluding, setExcluding] = useState(false);
   const cleanInFlight = useRef(false);
+  const recheckInFlight = useRef(false);
+  const excludeInFlight = useRef(false);
+  const activePreflightIdRef = useRef<string | null>(null);
+  activePreflightIdRef.current = preflight?.id ?? null;
   const scanInFlight = useRef(false);
   const settingsReturnFocus = useRef<HTMLElement | null>(null);
   const preflightInitiator = useRef<HTMLElement | null>(null);
+
+  function updatePreflight(next: Preflight | null) {
+    activePreflightIdRef.current = next?.id ?? null;
+    setPreflight(next);
+  }
+
+  function isPreflightBusy() {
+    return cleanInFlight.current || recheckInFlight.current || excludeInFlight.current || cleaning || rechecking || excluding;
+  }
 
   async function applyPreferences(patch: AppPreferencesPatch) {
     const previous = preferences;
@@ -1167,7 +1728,8 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
 
   function initialSelection(snapshot: ScanSnapshot) {
     // Per entry: an entry's own tier (when reported) wins over its category.
-    return computeInitialSelection(snapshot.categories, preferences.safeCandidateSelection);
+    // Filter noise entries first so hidden 0 B / tiny review items are never pre-selected.
+    return computeInitialSelection(filterNoiseCategories<Entry, Category>(snapshot.categories), preferences.safeCandidateSelection);
   }
 
   async function runScan(scanRoots?: string[], only?: string[]): Promise<boolean> {
@@ -1237,11 +1799,12 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
     void api.cleanupExclusions().then(setExclusions).catch(() => undefined);
   }, []);
 
-  const selectable = useMemo(() => selectableEntries(cats), [cats]);
+  const visibleCats = useMemo(() => filterNoiseCategories<Entry, Category>(cats), [cats]);
+  const selectable = useMemo(() => selectableEntries(visibleCats), [visibleCats]);
   const { selectedTotal, selectedHasUnknown } = useMemo(() => {
     let total = 0;
     let hasUnknown = false;
-    for (const category of cats) {
+    for (const category of visibleCats) {
       for (const entry of category.entries) {
         if (selected.has(entry.id)) {
           total += entry.size;
@@ -1250,17 +1813,15 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
       }
     }
     return { selectedTotal: total, selectedHasUnknown: hasUnknown };
-  }, [cats, selected]);
-  const sortedCats = useMemo(
-    () =>
-      [...cats].sort(
-        (a, b) =>
-          TIER_ORDER[a.tier] - TIER_ORDER[b.tier] ||
-          b.total - a.total ||
-          collator.compare(localizedCategoryTitle(a, t), localizedCategoryTitle(b, t)),
-      ),
-    [cats, collator, t],
-  );
+  }, [visibleCats, selected]);
+
+  function dismissCleanResult() {
+    setCleanResult(null);
+    setCleanContext(null);
+    setCleanPathOwners(new Map());
+    setCleanSnapshotId(null);
+    setCleanRefreshFailed(false);
+  }
 
   function toggleEntry(id: string) {
     setSelected((prev) => {
@@ -1269,12 +1830,12 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
       return next;
     });
   }
-  function toggleCategory(category: Category) {
-    const ids = category.entries.filter((entry) => entryTier(entry, category) !== "RED").map((entry) => entry.id);
+  function toggleCategory(entryIds: string[]) {
+    if (!entryIds.length) return;
     setSelected((previous) => {
       const next = new Set(previous);
-      const allSelected = ids.every((id) => next.has(id));
-      ids.forEach((id) => allSelected ? next.delete(id) : next.add(id));
+      const allSelected = entryIds.every((id) => next.has(id));
+      entryIds.forEach((id) => allSelected ? next.delete(id) : next.add(id));
       return next;
     });
   }
@@ -1287,12 +1848,12 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
   }
 
   async function requestClean(ids: string[]) {
-    if (!snapshotId || !ids.length) return;
+    if (!snapshotId || !ids.length || isPreflightBusy()) return;
     preflightInitiator.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setPreflighting(true);
     setError("");
     try {
-      setPreflight(await api.preflight(snapshotId, ids));
+      updatePreflight(await api.preflight(snapshotId, ids));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -1301,23 +1862,28 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
   }
 
   async function recheckPreflight() {
-    if (!preflight || cleaning || rechecking) return;
+    if (!preflight || isPreflightBusy()) return;
+    const currentId = preflight.id;
+    recheckInFlight.current = true;
     setRechecking(true);
     setError("");
     try {
-      setPreflight(await api.recheckPreflight(preflight.id));
+      const next = await api.recheckPreflight(currentId);
+      if (activePreflightIdRef.current === currentId) updatePreflight(next);
     } catch (e) {
       const message = String(e);
       setError(message);
       toast(message, "danger");
     } finally {
+      recheckInFlight.current = false;
       setRechecking(false);
     }
   }
 
   async function scanProjects() {
     try {
-      const chosen = await open({ directory: true, multiple: true, title: t("selectProjectRoots") });
+      const defaultPath = await api.homeDir().catch(() => undefined);
+      const chosen = await open({ directory: true, multiple: true, defaultPath, title: t("projectDialogTitle") });
       const selectedRoots = Array.isArray(chosen) ? chosen : chosen ? [chosen] : [];
       if (!selectedRoots.length) return;
       await runScan(selectedRoots, ["project"]);
@@ -1337,19 +1903,26 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
   }
 
   async function excludeFromPreflight(entry: Preflight["entries"][number]) {
-    if (!preflight) return;
+    if (!preflight || isPreflightBusy()) return;
+    const currentId = preflight.id;
+    const targetSnapshotId = preflight.snapshot_id;
+    excludeInFlight.current = true;
+    setExcluding(true);
     try {
-      setExclusions(await api.addCleanupExclusion(preflight.snapshot_id, entry.id));
+      setExclusions(await api.addCleanupExclusion(targetSnapshotId, entry.id));
       setSelected((previous) => {
         const next = new Set(previous);
         next.delete(entry.id);
         return next;
       });
-      setPreflight(null);
+      if (activePreflightIdRef.current === currentId) updatePreflight(null);
       toast(t("excludeFromCleanup"), "success");
     } catch (reason) {
       setError(String(reason));
       toast(String(reason), "danger");
+    } finally {
+      excludeInFlight.current = false;
+      setExcluding(false);
     }
   }
 
@@ -1363,16 +1936,44 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
     }
   }
   async function confirmClean() {
-    if (!preflight || cleanInFlight.current) return;
+    if (!preflight || isPreflightBusy()) return;
+    const reviewedPreflight = preflight;
     cleanInFlight.current = true;
     setCleaning(true);
     setError("");
     let shouldRefresh = false;
     try {
-      const reviewedSnapshotId = preflight.snapshot_id;
-      const r = await api.clean(preflight.id, preflight.requires_yellow_confirmation);
-      setPreflight(null);
+      const reviewedSnapshotId = reviewedPreflight.snapshot_id;
+      const blockedAll = reviewedPreflight.blocked_entries ?? [];
+      const { blocked } = splitAdmissions(blockedAll);
+      const readyHasUnknown = reviewedPreflight.entries.some((entry) => entry.size_known === false);
+      const blockedHasUnknown = blocked.some((item) => item.sizeKnown === false);
+      const requestedHasUnknown = readyHasUnknown || blockedAll.some((item) => item.sizeKnown === false);
+      const nextCleanContext: CleanContext = {
+        requestedCount: reviewedPreflight.requested_count ?? (reviewedPreflight.entries.length + blockedAll.length),
+        requestedTotal: reviewedPreflight.requested_total ?? (reviewedPreflight.total + blockedAll.reduce((sum, item) => sum + (item.size ?? 0), 0)),
+        requestedHasUnknown,
+        blockedCount: blocked.length,
+        blockedTotal: reviewedPreflight.blocked_total ?? blocked.reduce((sum, item) => sum + (item.size ?? 0), 0),
+        blockedHasUnknown,
+      };
+      const nextPathOwners = new Map<string, string>();
+      for (const category of cats) {
+        for (const entry of category.entries) {
+          if (entry.owner?.trim()) nextPathOwners.set(entry.path, entry.owner.trim());
+        }
+      }
+      for (const admission of blockedAll) {
+        if (admission.owner?.trim()) nextPathOwners.set(admission.path, admission.owner.trim());
+      }
+      for (const entry of reviewedPreflight.entries) {
+        if (entry.owner?.trim()) nextPathOwners.set(entry.path, entry.owner.trim());
+      }
+      const r = await api.clean(reviewedPreflight.id, reviewedPreflight.requires_yellow_confirmation);
+      if (activePreflightIdRef.current === reviewedPreflight.id) updatePreflight(null);
       setCleanResult(r);
+      setCleanContext(nextCleanContext);
+      setCleanPathOwners(nextPathOwners);
       setCleanSnapshotId(reviewedSnapshotId);
       setCleanRefreshFailed(false);
       const summary = summarizeCleanResult(r);
@@ -1394,7 +1995,7 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
     } catch (e) {
       // A preflight is single-use once confirmation starts. Never leave a
       // stale dialog that can accidentally repeat a destructive operation.
-      setPreflight(null);
+      if (activePreflightIdRef.current === reviewedPreflight.id) updatePreflight(null);
       setError(String(e));
       toast(String(e), "danger");
     } finally {
@@ -1414,7 +2015,7 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
     initializing,
     scanning,
     scannedOnce,
-    resultCount: cats.length,
+    resultCount: visibleCats.length,
     hasInitialScanError: !scannedOnce && scanError.length > 0,
   });
   const isScanningClean = view === "clean" && scanCta.location === "progress";
@@ -1467,12 +2068,22 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
 
   return (
     <TooltipProvider>
-      <div ref={(element) => { if (element) element.inert = Boolean(preflight); }} aria-hidden={preflight ? true : undefined} className={cn("flex h-screen flex-col bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]", preflight && "pointer-events-none")}>
-        {/* Windows has its native title bar; only macOS needs this drag/traffic-light region. */}
-        {isMac ? <div data-tauri-drag-region className="h-14 shrink-0" /> : null}
+      <div
+        ref={(element) => { if (element) element.inert = Boolean(preflight); }}
+        aria-hidden={preflight ? true : undefined}
+        className={cn("relative flex h-screen flex-col overflow-hidden bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]", preflight && "pointer-events-none")}
+      >
+        {/* Windows has its native title bar; only macOS needs this floating drag/traffic-light region. */}
+        {isMac ? (
+          <>
+            <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 z-30 h-11 bg-gradient-to-b from-[var(--vc-surface-background)] via-[var(--vc-surface-background)]/85 to-transparent" />
+            <div data-tauri-drag-region className="absolute inset-x-0 top-0 z-40 h-9" />
+          </>
+        ) : null}
         {isScanningClean ? (
           <ScanningWorkspace
             disk={disk}
+            isMac={isMac}
             onCancel={cancelScan}
             onOpenSettings={openSettings}
             onViewChange={(nextView) => setView(nextView)}
@@ -1482,6 +2093,8 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
           <CleanupResultsWorkspace
             breakdown={breakdown}
             cats={cats}
+            cleanContext={cleanContext}
+            cleanPathOwners={cleanPathOwners}
             cleaning={cleaning}
             cleanResult={cleanResult}
             cleanSnapshotId={cleanSnapshotId}
@@ -1495,6 +2108,7 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
             isProjectScan={isProjectScan}
             onBackToFullScan={() => void runScan(undefined, undefined)}
             onCancelScan={cancelScan}
+            onDismissCleanResult={dismissCleanResult}
             onOpenSettings={openSettings}
             onRequestClean={requestClean}
             onRetryCleanRefresh={() => {
@@ -1505,6 +2119,8 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
             // Button callbacks receive a MouseEvent. Keep that event out of
             // the backend scan contract, which accepts only validated paths.
             onScan={() => {
+              if (scanInFlight.current) return;
+              dismissCleanResult();
               const scope = lastScanScope.current;
               void runScan(scope.roots, scope.only);
             }}
@@ -1515,6 +2131,7 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
             onViewChange={(nextView) => setView(nextView)}
             preflighting={preflighting}
             scanCta={scanCta}
+            scannedOnce={scannedOnce}
             scanJob={scanJob}
             scanning={scanning}
             selectable={selectable}
@@ -1523,11 +2140,12 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
             selectedTotal={selectedTotal}
             skippedRoots={skippedRoots}
             snapshotId={snapshotId}
-            sortedCats={sortedCats}
+            visibleCats={visibleCats}
           />
         ) : view === "map" ? (
           <MapView
             disk={disk}
+            isMac={isMac}
             map={map}
             onOpenSettings={openSettings}
             onViewChange={(nextView) => setView(nextView)}
@@ -1535,11 +2153,13 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
         ) : view === "automations" ? (
           <AutomationsView
             disk={disk}
+            isMac={isMac}
             onOpenSettings={openSettings}
             onViewChange={(nextView) => setView(nextView)}
           />
         ) : view === "settings" ? (
           <SettingsView
+            isMac={isMac}
             onBack={closeSettings}
             exclusions={exclusions}
             onRemoveExclusion={(id) => void removeExclusion(id)}
@@ -1547,7 +2167,7 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
             preferences={preferences}
           />
         ) : <>
-        <header className="flex shrink-0 flex-col gap-3 px-5 pb-5">
+        <header className={cn("flex shrink-0 flex-col gap-3 px-5 pb-5", isMac ? "pt-[44px]" : "pt-[var(--vc-gap-24)]")}>
           <StorageBreakdownBar disk={disk} breakdown={breakdown} scanning={scanning} />
 
           <div className="flex flex-wrap items-center justify-between gap-[var(--vc-gap-16)]">
@@ -1577,9 +2197,10 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
           preflight={preflight}
           cleaning={cleaning}
           rechecking={rechecking}
+          excluding={excluding}
           isMac={isMac}
           returnFocus={preflightInitiator.current}
-          onCancel={() => setPreflight(null)}
+          onCancel={() => { if (!isPreflightBusy()) updatePreflight(null); }}
           onExclude={excludeFromPreflight}
           onRecheck={() => void recheckPreflight()}
           onRevealCandidate={(candidateId) => void revealCandidate(preflight.snapshot_id, candidateId)}
@@ -1592,11 +2213,13 @@ function AppShell({ preferences, onPreferencesChange }: { preferences: AppPrefer
 
 function MapView({
   disk,
+  isMac,
   map,
   onOpenSettings,
   onViewChange,
 }: {
   disk: DiskInfo | null;
+  isMac: boolean;
   map: PersistentMapController;
   onOpenSettings: () => void;
   onViewChange: (view: WorkspaceRoute) => void;
@@ -1623,11 +2246,25 @@ function MapView({
   const used = disk ? Math.max(0, disk.total - disk.free) : 0;
   const screenState = mapScreenState({ hasSnapshot: Boolean(snapshot), scanning: loading });
   const isInitialMapScan = !snapshot && screenState.showsProgress;
+  const scannedBytes = treeJob?.scanned_bytes ?? 0;
+  const visitedNodes = treeJob?.visited_nodes ?? 0;
+  const hasMapProgress = scannedBytes > 0 || visitedNodes > 0;
+  const mapProgressText = scannedBytes > 0
+    ? t("mapProgressStats", { bytes: human(scannedBytes), count: formatNumber(visitedNodes, locale) })
+    : visitedNodes > 0
+      ? t("mapProgressNodesOnly", { count: formatNumber(visitedNodes, locale) })
+      : t("buildingDiskMapDetail");
+  const mapFolderText = treeJob?.current_folder?.trim()
+    ? t("mapProgressFolder", { folder: treeJob.current_folder.trim() })
+    : null;
 
   return (
-    <main className="vc-corner-smooth relative h-full min-h-0 w-full overflow-hidden rounded-[var(--vc-radius-32)] bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]">
+    <main className="relative min-h-0 w-full flex-1 overflow-hidden bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]">
       {isInitialMapScan ? <ScanningGlow /> : null}
-      <div className="relative z-10 flex h-full min-h-0 flex-col items-start gap-[var(--vc-gap-32)] p-[var(--vc-gap-32)]">
+      <div className={cn(
+        "relative z-10 flex h-full min-h-0 flex-col items-start gap-[var(--vc-gap-32)] px-[var(--vc-gap-32)] pb-[var(--vc-gap-32)]",
+        isMac ? "pt-[44px]" : "pt-[var(--vc-gap-24)]",
+      )}>
         <Controls
           actionLabel={t("settings")}
           onActionClick={onOpenSettings}
@@ -1641,7 +2278,7 @@ function MapView({
         />
         <DiskStats
           capacityLabel={disk?.total ? diskLabel(disk.total) : "—"}
-          className="max-w-none shrink-0"
+          className="shrink-0"
           lastScanLabel={snapshot ? snapshotAge() : t("mapNotScanned")}
           state="compact"
           usedLabel={disk?.total ? diskLabel(used) : "—"}
@@ -1655,9 +2292,9 @@ function MapView({
             <div className="flex w-full shrink-0 items-center justify-end gap-[var(--vc-gap-16)]" role={loading ? "status" : undefined} aria-live="polite">
               {loading ? (
                 <>
-                  <span className="flex min-w-0 items-center gap-[var(--vc-gap-8)] text-style-caption text-[var(--vc-text-secondary)]">
+                  <span className="flex min-w-0 items-center gap-[var(--vc-gap-8)] text-style-caption tabular-nums text-[var(--vc-text-secondary)]">
                     <OrbitingCircles size={16} />
-                    <span className="truncate">{t("diskMapLoading")}</span>
+                    <span className="truncate">{hasMapProgress ? mapProgressText : t("diskMapLoading")}</span>
                   </span>
                   <Button disabled={!treeJob} icon="x" onClick={() => void cancelTreeScan()} variant="gray">
                     {t("cancelScanShort")}
@@ -1673,11 +2310,14 @@ function MapView({
           {isInitialMapScan && (
             <section className="flex min-h-0 w-full flex-1 flex-col items-center justify-center gap-[var(--vc-gap-24)] overflow-hidden text-center" role="status" aria-busy="true" aria-live="polite">
               <div className="vc-corner-smooth grid size-16 place-items-center overflow-hidden rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)]">
-                <img alt="" src={scanStatusCheck} />
+                <OrbitingCircles size={44} tone="aqua" />
               </div>
-              <div className="flex flex-col items-center gap-[var(--vc-gap-16)] whitespace-nowrap">
+              <div className="flex max-w-md flex-col items-center gap-[var(--vc-gap-8)] px-2">
                 <h1 className="text-style-heading font-medium tracking-[-0.02em]">{t("buildingDiskMap")}</h1>
-                <p className="text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)]">{t("buildingDiskMapDetail")}</p>
+                <p className="text-style-caption tabular-nums tracking-[-0.02em] text-[var(--vc-text-secondary)]">{mapProgressText}</p>
+                {mapFolderText ? (
+                  <p className="max-w-full truncate text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)]">{mapFolderText}</p>
+                ) : null}
               </div>
               <Button disabled={!treeJob} icon="x" onClick={() => void cancelTreeScan()} variant="destructive">
                 {t("cancelScanShort")}
@@ -1696,9 +2336,14 @@ function MapView({
               </div>
               <div className="flex flex-col items-center gap-[var(--vc-gap-16)]">
                 <h1 className="text-style-heading font-medium tracking-[-0.02em]">{t("diskMapEmptyTitle")}</h1>
-                <p className="max-w-[416px] whitespace-pre-line text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)]">
-                  {t("diskMapEmptyBody")}
-                </p>
+                <div className="flex flex-col items-center gap-[var(--vc-gap-8)]">
+                  <p className="max-w-[416px] whitespace-pre-line text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)]">
+                    {t("diskMapEmptyBody")}
+                  </p>
+                  <p className="max-w-md text-center text-style-caption tracking-[-0.02em] text-[var(--vc-text-secondary)]">
+                    {t("mapSeparateFromCleanNote")}
+                  </p>
+                </div>
               </div>
               <Button icon="layers" onClick={() => void scanHome()}>
                 {t("viewDiskMap")}
@@ -1712,12 +2357,14 @@ function MapView({
 }
 
 function SettingsView({
+  isMac,
   onBack,
   exclusions,
   onRemoveExclusion,
   preferences,
   onPreferencesUpdate,
 }: {
+  isMac: boolean;
   onBack: () => void;
   exclusions: CleanupExclusion[];
   onRemoveExclusion: (id: string) => void;
@@ -1736,60 +2383,68 @@ function SettingsView({
   };
 
   return (
-    <main className="vc-corner-smooth relative h-full min-h-0 w-full overflow-hidden rounded-[var(--vc-radius-32)] bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]" aria-label={t("settings")}>
-      <header className="absolute left-[var(--vc-gap-32)] right-[var(--vc-gap-32)] top-[var(--vc-gap-32)] flex h-12 items-center gap-[var(--vc-gap-8)]">
-        <button
-          aria-label={t("back")}
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded-[var(--vc-radius-4)] text-[var(--vc-text-primary)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]"
-          onClick={onBack}
-          type="button"
+    <main className="min-h-0 w-full flex-1 overflow-y-auto bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]" aria-label={t("settings")}>
+      <div className={cn(
+        "mx-auto flex w-full max-w-[720px] flex-col gap-[var(--vc-gap-24)] px-[var(--vc-gap-32)] pb-[var(--vc-gap-32)]",
+        isMac ? "pt-[44px]" : "pt-[var(--vc-gap-24)]",
+      )}>
+        <header className="flex h-12 items-center gap-[var(--vc-gap-8)]">
+          <button
+            aria-label={t("back")}
+            className="vc-corner-smooth inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-[var(--vc-radius-16)] text-[var(--vc-text-primary)] outline-none transition-[background-color,transform] duration-150 hover:bg-[var(--vc-surface-foreground)] focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)] active:scale-[0.96]"
+            onClick={onBack}
+            type="button"
+          >
+            <Icon aria-hidden className="size-6" name="arrowLeft" />
+          </button>
+          <h1 className="text-style-heading font-medium tracking-[-0.02em]">{t("settings")}</h1>
+        </header>
+
+        <section
+          className="vc-corner-smooth flex flex-col gap-[var(--vc-gap-24)] rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-24)]"
+          data-testid="settings-card"
         >
-          <Icon aria-hidden className="size-6" name="arrowLeft" />
-        </button>
-        <h1 className="text-style-heading font-medium tracking-[-0.02em]">{t("settings")}</h1>
-      </header>
-
-      <section className="vc-corner-smooth absolute bottom-[var(--vc-gap-32)] left-[var(--vc-gap-32)] right-[var(--vc-gap-32)] top-[calc(var(--vc-gap-64)+var(--vc-gap-32)+var(--vc-gap-8))] flex flex-col gap-[var(--vc-gap-24)] overflow-y-auto rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-24)]">
-        <section className="flex flex-col gap-[var(--vc-gap-16)]" aria-labelledby="settings-general-title">
-          <h2 className="text-style-body font-medium tracking-[-0.02em]" id="settings-general-title">{t("settingsGeneral")}</h2>
-          <div className="vc-corner-smooth flex items-center justify-between gap-[var(--vc-gap-16)] overflow-hidden rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-active)] p-[var(--vc-gap-16)]">
-            <span className="text-style-body font-medium tracking-[-0.02em]">{t("language")}</span>
-            <div className="flex shrink-0 items-center gap-[var(--vc-gap-4)]" role="group" aria-label={t("language")}>
-              <ButtonSmall active={preferences.locale === "ru"} onClick={() => void onPreferencesUpdate({ locale: "ru" })}>RU</ButtonSmall>
-              <ButtonSmall active={preferences.locale === "en"} onClick={() => void onPreferencesUpdate({ locale: "en" })}>EN</ButtonSmall>
+          <section className="flex flex-col gap-[var(--vc-gap-16)]" aria-labelledby="settings-general-title">
+            <h2 className="text-style-body font-medium tracking-[-0.02em]" id="settings-general-title">{t("settingsGeneral")}</h2>
+            <div className="vc-corner-smooth flex items-center justify-between gap-[var(--vc-gap-16)] overflow-hidden rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-active)] p-[var(--vc-gap-16)]">
+              <span className="text-style-body font-medium tracking-[-0.02em]">{t("language")}</span>
+              <div className="flex shrink-0 items-center gap-[var(--vc-gap-4)]" role="group" aria-label={t("language")}>
+                <ButtonSmall active={preferences.locale === "ru"} onClick={() => void onPreferencesUpdate({ locale: "ru" })}>RU</ButtonSmall>
+                <ButtonSmall active={preferences.locale === "en"} onClick={() => void onPreferencesUpdate({ locale: "en" })}>EN</ButtonSmall>
+              </div>
             </div>
-          </div>
-        </section>
+          </section>
 
-        <section className="flex flex-col gap-[var(--vc-gap-16)]" aria-labelledby="settings-exclusions-title">
-          <h2 className="text-style-body font-medium tracking-[-0.02em]" id="settings-exclusions-title">{t("exclusions")}</h2>
-          {exclusions.length ? (
-            <ul className="flex flex-col gap-[var(--vc-gap-8)]">
-              {exclusions.map((exclusion) => (
-                <li className="vc-corner-smooth flex min-w-0 items-center justify-between gap-[var(--vc-gap-16)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-active)] p-[var(--vc-gap-16)]" key={exclusion.id}>
-                  <span className="min-w-0 truncate text-style-caption text-[var(--vc-text-secondary)]" title={exclusion.path}>{exclusion.path}</span>
-                  <Button icon="x" onClick={() => onRemoveExclusion(exclusion.id)} variant="gray">{t("removeExclusion")}</Button>
-                </li>
-              ))}
-            </ul>
-          ) : <p className="text-style-caption text-[var(--vc-text-secondary)]">{t("noExclusions")}</p>}
-        </section>
+          <section className="flex flex-col gap-[var(--vc-gap-16)]" aria-labelledby="settings-exclusions-title">
+            <h2 className="text-style-body font-medium tracking-[-0.02em]" id="settings-exclusions-title">{t("exclusions")}</h2>
+            {exclusions.length ? (
+              <ul className="flex flex-col gap-[var(--vc-gap-8)]">
+                {exclusions.map((exclusion) => (
+                  <li className="vc-corner-smooth flex min-w-0 items-center justify-between gap-[var(--vc-gap-16)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-active)] p-[var(--vc-gap-16)]" key={exclusion.id}>
+                    <span className="min-w-0 truncate text-style-caption text-[var(--vc-text-secondary)]" title={exclusion.path}>{exclusion.path}</span>
+                    <Button icon="x" onClick={() => onRemoveExclusion(exclusion.id)} variant="gray">{t("removeExclusion")}</Button>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="text-style-caption text-[var(--vc-text-secondary)]">{t("noExclusions")}</p>}
+          </section>
 
-        <section className="flex flex-col gap-[var(--vc-gap-16)]" aria-labelledby="settings-about-title">
-          <h2 className="text-style-body font-medium tracking-[-0.02em]" id="settings-about-title">{t("about")}</h2>
-          <div className="flex flex-col gap-[var(--vc-gap-8)]">
-            <div className="vc-corner-smooth flex h-12 items-center justify-between rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-active)] px-[var(--vc-gap-16)] text-style-body font-medium tracking-[-0.02em]">
-              <span>{t("version")}</span>
-              <span className="tabular-nums">{version}</span>
+          <section className="flex flex-col gap-[var(--vc-gap-16)]" aria-labelledby="settings-about-title">
+            <h2 className="text-style-body font-medium tracking-[-0.02em]" id="settings-about-title">{t("about")}</h2>
+            <div className="flex flex-col gap-[var(--vc-gap-8)]">
+              <div className="vc-corner-smooth flex h-12 items-center justify-between rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-active)] px-[var(--vc-gap-16)] text-style-body font-medium tracking-[-0.02em]">
+                <span>{t("version")}</span>
+                <span className="tabular-nums">{version}</span>
+              </div>
+              <div className="grid grid-cols-3 gap-[var(--vc-gap-8)]">
+                <SettingsLink icon="github" label={t("github")} onClick={() => openSettingsLink("github_repository")} tone="purple" />
+                <SettingsLink icon="telegram" label={t("telegramChannel")} onClick={() => openSettingsLink("telegram_channel")} tone="aqua" />
+                <SettingsLink icon="chat" label={t("betaTestersChat")} onClick={() => openSettingsLink("beta_testers_chat")} tone="blue" />
+              </div>
             </div>
-            <div className="grid grid-cols-3 gap-[var(--vc-gap-8)]">
-              <SettingsLink icon="github" label={t("github")} onClick={() => openSettingsLink("github_repository")} tone="purple" />
-              <SettingsLink icon="telegram" label={t("telegramChannel")} onClick={() => openSettingsLink("telegram_channel")} tone="aqua" />
-              <SettingsLink icon="chat" label={t("betaTestersChat")} onClick={() => openSettingsLink("beta_testers_chat")} tone="blue" />
-            </div>
-          </div>
+          </section>
         </section>
-      </section>
+      </div>
     </main>
   );
 }
@@ -1811,10 +2466,10 @@ function SettingsLink({
     blue: "text-[var(--vc-color-blue)]",
   }[tone];
 
-  const content = <><Icon aria-hidden className="size-4" name={icon} /><span className="truncate">{label}</span></>;
+  const content = <><Icon aria-hidden className="size-4" name={icon} /><span className="truncate" style={{ lineHeight: "1.3" }}>{label}</span></>;
   const className = cn(
     "vc-corner-smooth flex h-12 min-w-0 items-center justify-center gap-[var(--vc-gap-8)] overflow-hidden rounded-[var(--vc-radius-14)] bg-[var(--vc-surface-active)] px-[var(--vc-gap-16)] py-[var(--vc-gap-2)] text-style-body font-medium tracking-[-0.02em]",
-    onClick && "cursor-pointer border border-transparent outline-none transition-[background-color,transform] duration-150 hover:bg-[var(--vc-surface-foreground)] focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)] active:scale-[0.98]",
+    onClick && "cursor-pointer border border-transparent outline-none transition-[background-color,transform] duration-150 hover:bg-[var(--vc-surface-active-hover)] focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)] active:scale-[0.98]",
     toneClass,
   );
 
@@ -1822,15 +2477,17 @@ function SettingsLink({
 }
 
 function InformationCallout({ title, detail }: { title: string; detail: string }) {
-  return <section className="vc-corner-smooth mt-[var(--vc-gap-16)] flex gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-16)]"><SafeShield2Line className="mt-[var(--vc-gap-2)] size-4 shrink-0 text-[var(--vc-text-primary)]" aria-hidden="true" /><div className="min-w-0"><h2 className="text-style-body-small font-medium">{title}</h2><p className="mt-[var(--vc-gap-4)] text-style-body-small text-pretty text-[var(--vc-text-secondary)]">{detail}</p></div></section>;
+  return <section className="vc-corner-smooth mt-[var(--vc-gap-16)] flex gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-16)]"><Icon className="mt-[var(--vc-gap-2)] size-4 shrink-0 text-[var(--vc-text-primary)]" name="info" /><div className="min-w-0"><h2 className="text-style-body-small font-medium">{title}</h2><p className="mt-[var(--vc-gap-4)] text-style-caption text-pretty text-[var(--vc-text-secondary)]">{detail}</p></div></section>;
 }
 
 function AutomationsView({
   disk,
+  isMac,
   onOpenSettings,
   onViewChange,
 }: {
   disk: DiskInfo | null;
+  isMac: boolean;
   onOpenSettings: () => void;
   onViewChange: (view: WorkspaceRoute) => void;
 }) {
@@ -1838,8 +2495,11 @@ function AutomationsView({
   const used = disk ? Math.max(0, disk.total - disk.free) : 0;
 
   return (
-    <main className="vc-corner-smooth relative h-full min-h-0 w-full overflow-hidden rounded-[var(--vc-radius-32)] bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]">
-      <div className="flex h-full min-h-0 flex-col items-start gap-[var(--vc-gap-32)] p-[var(--vc-gap-32)]">
+    <main className="relative min-h-0 w-full flex-1 overflow-hidden bg-[var(--vc-surface-background)] text-[var(--vc-text-primary)]">
+      <div className={cn(
+        "flex h-full min-h-0 flex-col items-start gap-[var(--vc-gap-32)] px-[var(--vc-gap-32)] pb-[var(--vc-gap-32)]",
+        isMac ? "pt-[44px]" : "pt-[var(--vc-gap-24)]",
+      )}>
         <Controls
           actionLabel={t("settings")}
           onActionClick={onOpenSettings}
@@ -1853,7 +2513,7 @@ function AutomationsView({
         />
         <DiskStats
           capacityLabel={disk?.total ? diskLabel(disk.total) : "—"}
-          className="max-w-none shrink-0"
+          className="shrink-0"
           state="compact"
           usedLabel={disk?.total ? diskLabel(used) : "—"}
         />
@@ -1920,7 +2580,7 @@ function EmptyState({ action, onScan }: { action: "Scan my Mac" | "Retry" | "Sca
   const isReady = action === "Scan my Mac";
   const isRetry = action === "Retry";
   return (
-    <div className="flex h-full min-h-[380px] flex-col items-center justify-center gap-[var(--vc-gap-24)] pb-[var(--vc-gap-16)] text-center">
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-[var(--vc-gap-24)] py-[var(--vc-gap-16)] text-center">
       <div className={cn(
         "vc-corner-smooth grid size-16 place-items-center rounded-[var(--vc-radius-24)]",
         isRetry ? "bg-[var(--vc-danger-foreground)]" : "bg-[var(--vc-success-foreground)]",
@@ -2039,6 +2699,22 @@ function usePersistentMap(preferences: AppPreferences, t: ReturnType<typeof useL
   const hasSnapshot = useRef(false);
   hasSnapshot.current = snapshot !== null;
 
+  useEffect(() => {
+    let cancelled = false;
+    const root = preferences.rememberLastMapFolder ? preferences.lastMapFolder : null;
+    void api
+      .cachedMapSnapshot(root)
+      .catch(() => null)
+      .then((cached) => {
+        if (cancelled || !cached || inFlight.current || hasSnapshot.current) return;
+        hasSnapshot.current = true;
+        setSnapshot({ ...cached, root: normalizeMapTree(cached.root) });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [preferences.rememberLastMapFolder, preferences.lastMapFolder]);
+
   const scanHome = useCallback(async () => {
     // Claim the operation before the first await (including `homeDir`).
     if (inFlight.current) return;
@@ -2102,10 +2778,44 @@ function usePersistentMap(preferences: AppPreferences, t: ReturnType<typeof useL
 }
 
 
+function PreflightStat({
+  label,
+  value,
+  sublabel,
+  valueClassName,
+  isTextValue = false,
+}: {
+  label: string;
+  value: string;
+  sublabel?: string;
+  valueClassName?: string;
+  isTextValue?: boolean;
+}) {
+  return (
+    <div className="vc-corner-smooth flex min-w-0 flex-col gap-[var(--vc-gap-4)] rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)] px-[var(--vc-gap-16)] py-3">
+      <dt className="truncate text-style-caption text-[var(--vc-text-secondary)]">{label}</dt>
+      <dd
+        className={cn(
+          "truncate tabular-nums whitespace-nowrap tracking-[-0.02em] text-[var(--vc-text-primary)]",
+          isTextValue ? "text-style-body-small font-medium" : "text-style-numeric-small",
+          valueClassName,
+        )}
+        style={isTextValue ? { lineHeight: "1.3" } : undefined}
+      >
+        {value}
+      </dd>
+      {sublabel ? (
+        <dd className="truncate text-style-caption text-[var(--vc-text-secondary)]">{sublabel}</dd>
+      ) : null}
+    </div>
+  );
+}
+
 function PreflightDialog({
   preflight,
   cleaning,
   rechecking,
+  excluding,
   isMac,
   onCancel,
   onConfirm,
@@ -2117,6 +2827,7 @@ function PreflightDialog({
   preflight: Preflight;
   cleaning: boolean;
   rechecking: boolean;
+  excluding: boolean;
   isMac: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -2128,18 +2839,65 @@ function PreflightDialog({
   const { t } = useLocale();
   const dialogRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(returnFocus);
-  const cleaningRef = useRef(cleaning);
+  const backdropMouseDown = useRef(false);
+  const isBusy = cleaning || rechecking || excluding;
+  const busyRef = useRef(isBusy);
+  busyRef.current = isBusy;
   const onCancelRef = useRef(onCancel);
-  const canConfirm = preflight.entries.length > 0;
-  const blockedEntries = preflight.blocked_entries ?? [];
-  const hasUnknownSize = preflight.entries.some((entry) => entry.size_known === false);
-  const formattedTotal = formatTotalSize(preflight.total, hasUnknownSize, t);
+  onCancelRef.current = onCancel;
+
+  const blockedEntries = useMemo(() => preflight.blocked_entries ?? [], [preflight.blocked_entries]);
+  const { blocked, alreadyRemoved } = useMemo(
+    () => splitAdmissions(blockedEntries),
+    [blockedEntries],
+  );
+  const readyCount = preflight.entries.length;
+  const readyTotal = preflight.total;
+  const readyHasUnknown = preflight.entries.some((entry) => entry.size_known === false);
+  const blockedCount = blocked.length;
+  const blockedTotal = preflight.blocked_total ?? blocked.reduce((sum, item) => sum + (item.size ?? 0), 0);
+  const blockedHasUnknown = blocked.some((item) => item.sizeKnown === false);
+  const alreadyRemovedTotal = alreadyRemoved.reduce((sum, item) => sum + (item.size ?? 0), 0);
+  const requestedCount = preflight.requested_count ?? (readyCount + blockedEntries.length);
+  const requestedTotal = preflight.requested_total ?? (readyTotal + blockedEntries.reduce((sum, item) => sum + (item.size ?? 0), 0));
+  const requestedHasUnknown = readyHasUnknown || blockedEntries.some((item) => item.sizeKnown === false);
+  const canConfirm = readyCount > 0;
+  const formattedReadyTotal = formatTotalSize(readyTotal, readyHasUnknown, t);
+
+  const readyLabels = useMemo(
+    () => disambiguateLabels(
+      preflight.entries.map((entry) => ({
+        id: entry.id,
+        path: entry.path,
+        label: formatEntryLabel(entry.path, t, { owner: entry.owner }),
+      })),
+    ),
+    [preflight.entries, t],
+  );
+  const blockedLabels = useMemo(
+    () => disambiguateLabels(
+      blocked.map((entry) => ({
+        id: entry.id,
+        path: entry.path,
+        label: formatEntryLabel(entry.path, t, { owner: entry.owner }),
+      })),
+    ),
+    [blocked, t],
+  );
+  const alreadyRemovedLabels = useMemo(
+    () => disambiguateLabels(
+      alreadyRemoved.map((entry) => ({
+        id: entry.id,
+        path: entry.path,
+        label: formatEntryLabel(entry.path, t, { owner: entry.owner }),
+      })),
+    ),
+    [alreadyRemoved, t],
+  );
 
   useEffect(() => {
-    cleaningRef.current = cleaning;
-    onCancelRef.current = onCancel;
-    if (cleaning) dialogRef.current?.focus();
-  }, [cleaning, onCancel]);
+    if (isBusy) dialogRef.current?.focus();
+  }, [isBusy]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -2151,8 +2909,9 @@ function PreflightDialog({
     initial?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (event.defaultPrevented) return;
         event.preventDefault();
-        if (!cleaningRef.current) onCancelRef.current();
+        if (!busyRef.current) onCancelRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -2189,71 +2948,212 @@ function PreflightDialog({
     };
   }, []);
 
+  const summaryLine = blockedCount > 0
+    ? t("preflightSummaryWithBlocked", { allowed: readyCount, blocked: blockedCount, bytes: formattedReadyTotal })
+    : alreadyRemoved.length > 0
+      ? t("preflightRevalidateNote")
+      : t("preflightSummary", { count: readyCount, bytes: formattedReadyTotal });
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--vc-overlay)] p-[var(--vc-gap-24)]" role="dialog" aria-modal="true" aria-labelledby="preflight-title">
-      <div ref={dialogRef} tabIndex={-1} className="vc-corner-smooth max-h-[calc(100vh-2.5rem)] w-full max-w-xl overflow-y-auto rounded-[var(--vc-radius-24)] border border-[var(--vc-border-subtle)] bg-[var(--vc-surface-foreground)] p-[var(--vc-gap-24)]">
-        <div className="flex items-start gap-[var(--vc-gap-16)]">
-          <SafeShield2Line aria-hidden="true" className={cn("mt-[var(--vc-gap-2)] size-5 shrink-0", preflight.requires_yellow_confirmation ? "text-[var(--vc-warning)]" : "text-[var(--vc-success)]")} />
-          <div>
-            <h2 id="preflight-title" className="text-style-body font-medium tracking-[-0.02em]">{t("reviewScope")}</h2>
-            <p className="mt-[var(--vc-gap-4)] text-style-body-small text-[var(--vc-text-secondary)]">
-              {blockedEntries.length > 0
-                ? t("preflightSummaryWithBlocked", { allowed: preflight.entries.length, blocked: blockedEntries.length, bytes: formattedTotal })
-                : t("preflightSummary", { count: preflight.entries.length, bytes: formattedTotal })}
-            </p>
+    <div
+      aria-labelledby="preflight-title"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--vc-overlay)] p-[var(--vc-gap-24)]"
+      onClick={(event) => {
+        if (backdropMouseDown.current && event.target === event.currentTarget && !isBusy) {
+          onCancel();
+        }
+        backdropMouseDown.current = false;
+      }}
+      onMouseDown={(event) => {
+        backdropMouseDown.current = event.target === event.currentTarget;
+      }}
+      role="dialog"
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="vc-corner-smooth flex max-h-[calc(100vh-3rem)] w-full max-w-2xl flex-col overflow-hidden rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)] shadow-[0_24px_64px_rgba(0,0,0,0.6)] outline-none"
+      >
+        <header className="flex shrink-0 flex-col gap-[var(--vc-gap-16)] p-[var(--vc-gap-24)] pb-[var(--vc-gap-16)]">
+          <div className="flex items-start justify-between gap-[var(--vc-gap-16)]">
+            <div className="flex min-w-0 items-start gap-[var(--vc-gap-16)]">
+              <span className="vc-corner-smooth grid size-12 shrink-0 place-items-center rounded-[var(--vc-radius-16)] bg-[var(--vc-color-dark-aqua)] text-[var(--vc-color-aqua)]">
+                <Icon className="size-6" name="clean" />
+              </span>
+              <div className="min-w-0">
+                <h2 id="preflight-title" className="text-style-heading font-medium tracking-[-0.02em]" style={{ lineHeight: "1.2" }}>
+                  {t("reviewScope")}
+                </h2>
+                <p className="mt-[var(--vc-gap-4)] text-style-caption text-[var(--vc-text-secondary)]">
+                  {summaryLine}
+                </p>
+              </div>
+            </div>
+            <ButtonIcon
+              disabled={isBusy}
+              icon="x"
+              label={t("close")}
+              onClick={() => { if (!isBusy) onCancel(); }}
+              size="small"
+            />
           </div>
+
+          <dl className="grid grid-cols-2 gap-[var(--vc-gap-8)] sm:grid-cols-[repeat(auto-fit,minmax(120px,1fr))]">
+            <PreflightStat
+              isTextValue={requestedHasUnknown && requestedTotal === 0}
+              label={t("preflightStatSelected")}
+              sublabel={t("preflightStatCount", { count: requestedCount })}
+              value={formatTotalSize(requestedTotal, requestedHasUnknown, t)}
+            />
+            <PreflightStat
+              isTextValue={readyHasUnknown && readyTotal === 0}
+              label={t("preflightStatReady")}
+              sublabel={t("preflightStatCount", { count: readyCount })}
+              value={formattedReadyTotal}
+              valueClassName="text-[var(--vc-color-aqua)]"
+            />
+            {blockedCount > 0 ? (
+              <PreflightStat
+                isTextValue={blockedHasUnknown && blockedTotal === 0}
+                label={t("preflightStatBlocked")}
+                sublabel={t("preflightStatCount", { count: blockedCount })}
+                value={formatTotalSize(blockedTotal, blockedHasUnknown, t)}
+                valueClassName="text-[var(--vc-warning)]"
+              />
+            ) : null}
+            {alreadyRemoved.length > 0 ? (
+              <PreflightStat
+                isTextValue={alreadyRemovedTotal === 0}
+                label={t("preflightStatAlreadyRemoved")}
+                sublabel={alreadyRemovedTotal > 0 ? t("preflightStatCount", { count: alreadyRemoved.length }) : undefined}
+                value={alreadyRemovedTotal > 0 ? human(alreadyRemovedTotal) : t("preflightStatCount", { count: alreadyRemoved.length })}
+                valueClassName="text-[var(--vc-text-secondary)]"
+              />
+            ) : null}
+          </dl>
+        </header>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-[var(--vc-gap-16)] overflow-y-auto px-[var(--vc-gap-24)] pb-[var(--vc-gap-24)]">
+          {preflight.requires_yellow_confirmation ? (
+            <Notice tone="warning">
+              <span>{t("preflightYellowBanner", { count: preflight.yellow_count })}</span>
+            </Notice>
+          ) : null}
+          {preflight.running_apps.length > 0 && blockedCount === 0 ? (
+            <Notice tone="warning">
+              {t("runningAppsDetail", { apps: preflight.running_apps.join(", ") })}
+            </Notice>
+          ) : null}
+          {blockedCount > 0 ? (
+            <section
+              aria-labelledby="preflight-blocked-title"
+              className="vc-corner-smooth rounded-[var(--vc-radius-16)] bg-[var(--vc-warning-foreground)] p-[var(--vc-gap-16)]"
+            >
+              <h3 id="preflight-blocked-title" className="text-style-body-small font-medium tracking-[-0.02em]">
+                {t("preflightBlockedTitle", { count: blockedCount })}
+              </h3>
+              <ul className="mt-[var(--vc-gap-16)] flex flex-col gap-[var(--vc-gap-16)]">
+                {blocked.map((entry) => (
+                  <AdmissionRow
+                    admission={entry}
+                    isMac={isMac}
+                    key={entry.id}
+                    label={blockedLabels.get(entry.id) ?? formatEntryLabel(entry.path, t, { owner: entry.owner })}
+                    onReveal={() => onRevealCandidate(entry.id)}
+                  />
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {alreadyRemoved.length > 0 ? (
+            <section
+              aria-labelledby="preflight-already-removed-title"
+              className="vc-corner-smooth rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)] p-[var(--vc-gap-16)]"
+            >
+              <h3 id="preflight-already-removed-title" className="text-style-body-small font-medium tracking-[-0.02em] text-[var(--vc-text-primary)]">
+                {t("preflightAlreadyRemovedTitle", { count: alreadyRemoved.length })}
+              </h3>
+              <p className="mt-[var(--vc-gap-4)] text-style-caption text-[var(--vc-text-secondary)]">
+                {t("preflightAlreadyRemovedHint")}
+              </p>
+              <ul className="mt-[var(--vc-gap-8)] flex flex-col gap-[var(--vc-gap-8)]">
+                {alreadyRemoved.map((entry) => (
+                  <li className="flex min-w-0 items-center justify-between gap-[var(--vc-gap-8)]" data-reason-code={admissionReasonCode(entry)} key={entry.id}>
+                    <PathLabel
+                      className="text-style-body-small text-[var(--vc-text-secondary)]"
+                      label={alreadyRemovedLabels.get(entry.id) ?? formatEntryLabel(entry.path, t, { owner: entry.owner })}
+                      path={entry.path}
+                      wrapperClassName="flex-1"
+                    />
+                    {entry.size != null && entry.size > 0 ? (
+                      <span className="w-[104px] shrink-0 text-right text-style-caption tabular-nums whitespace-nowrap text-[var(--vc-text-secondary)]">
+                        {formatTotalSize(entry.size, entry.sizeKnown === false, t)}
+                      </span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {!canConfirm ? (
+            <p className="text-style-caption text-[var(--vc-text-secondary)]">{t("noSafeEntries")}</p>
+          ) : null}
+          {readyCount > 0 ? (
+            <section aria-labelledby="preflight-ready-title" className="flex flex-col gap-[var(--vc-gap-8)]">
+              <h3 id="preflight-ready-title" className="text-style-caption font-medium text-[var(--vc-text-secondary)]">
+                {t("preflightReadyListTitle", { count: readyCount })}
+              </h3>
+              <ul className="flex flex-col gap-[var(--vc-gap-8)] text-style-caption">
+                {preflight.entries.map((entry) => (
+                  <li key={entry.id} className="vc-corner-smooth rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)] p-[var(--vc-gap-16)]">
+                    <div className="flex min-w-0 items-center justify-between gap-[var(--vc-gap-16)]">
+                      <PathLabel
+                        className="text-style-body-small font-medium text-[var(--vc-text-primary)]"
+                        label={readyLabels.get(entry.id) ?? formatEntryLabel(entry.path, t, { owner: entry.owner })}
+                        path={entry.path}
+                        wrapperClassName="flex-1"
+                      />
+                      <span className="w-[104px] shrink-0 text-right text-style-caption tabular-nums whitespace-nowrap text-[var(--vc-text-primary)]">
+                        {formatEntrySize(entry, t)}
+                      </span>
+                    </div>
+                    {entry.scope ? (
+                      <p className="mt-[var(--vc-gap-4)] text-[var(--vc-text-secondary)]">{entry.scope}</p>
+                    ) : null}
+                    {entry.restore ? (
+                      <p className="mt-[var(--vc-gap-4)] text-[var(--vc-text-secondary)]">{t("restore", { value: entry.restore })}</p>
+                    ) : null}
+                    <button
+                      className="vc-corner-smooth mt-[var(--vc-gap-8)] cursor-pointer rounded-[var(--vc-radius-4)] text-style-caption text-[var(--vc-text-secondary)] underline underline-offset-2 outline-none hover:text-[var(--vc-text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)] disabled:cursor-not-allowed disabled:opacity-45"
+                      disabled={isBusy}
+                      onClick={() => { if (!isBusy) onExclude(entry); }}
+                      type="button"
+                    >
+                      {t("excludeFromCleanup")}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
         </div>
-        {preflight.requires_yellow_confirmation && (
-          <Notice className="mt-[var(--vc-gap-16)]" tone="warning">
-            <span><span className="font-medium">{t("redownloadRequired")}</span> {t("redownloadDetail", { count: preflight.yellow_count })}</span>
-          </Notice>
-        )}
-        {preflight.running_apps.length > 0 && blockedEntries.length === 0 && (
-          <Notice className="mt-[var(--vc-gap-8)]" tone="warning">
-            {t("runningAppsDetail", { apps: preflight.running_apps.join(", ") })}
-          </Notice>
-        )}
-        {blockedEntries.length > 0 && (
-          <section aria-labelledby="preflight-blocked-title" className="vc-corner-smooth mt-[var(--vc-gap-16)] rounded-[var(--vc-radius-16)] bg-[var(--vc-warning-foreground)] p-[var(--vc-gap-16)]">
-            <h3 id="preflight-blocked-title" className="text-style-body-small font-medium tracking-[-0.02em]">{t("excludedEntries")}</h3>
-            <ul className="mt-[var(--vc-gap-8)] flex flex-col gap-[var(--vc-gap-8)]">
-              {blockedEntries.map((entry) => (
-                <AdmissionRow
-                  admission={entry}
-                  isMac={isMac}
-                  key={entry.id}
-                  onReveal={() => onRevealCandidate(entry.id)}
-                />
-              ))}
-            </ul>
-          </section>
-        )}
-        {!canConfirm ? <p className="mt-[var(--vc-gap-16)] text-style-caption text-[var(--vc-text-secondary)]">{t("noSafeEntries")}</p> : null}
-        {preflight.entries.length > 0 ? (
-          <ul className="mt-[var(--vc-gap-16)] flex max-h-48 flex-col gap-[var(--vc-gap-8)] overflow-y-auto text-style-caption">
-            {preflight.entries.map((entry) => (
-              <li key={entry.id} className="vc-corner-smooth rounded-[var(--vc-radius-8)] bg-[var(--vc-surface-active)] p-[var(--vc-gap-8)]">
-                <div className="flex justify-between gap-[var(--vc-gap-16)]"><span className="min-w-0 truncate select-text text-[var(--vc-text-primary)]" title={entry.path}>{entry.path}</span><span className="shrink-0 tabular-nums">{formatEntrySize(entry, t)}</span></div>
-                <p className="mt-[var(--vc-gap-4)] text-[var(--vc-text-secondary)]">{entry.scope}</p>
-                {entry.restore && <p className="mt-[var(--vc-gap-4)] text-[var(--vc-text-secondary)]">{t("restore", { value: entry.restore })}</p>}
-                <button className="vc-corner-smooth mt-[var(--vc-gap-8)] rounded-[var(--vc-radius-4)] text-style-caption text-[var(--vc-text-secondary)] underline outline-none focus-visible:ring-2 focus-visible:ring-[var(--vc-focus-ring)]" disabled={cleaning} onClick={() => onExclude(entry)} tabIndex={-1} type="button">{t("excludeFromCleanup")}</button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        <div className="mt-[var(--vc-gap-24)] flex justify-end gap-[var(--vc-gap-8)]">
-          {blockedEntries.length > 0 ? (
-            <Button disabled={cleaning || rechecking} icon={rechecking ? undefined : "refresh"} onClick={onRecheck} variant="gray">
+
+        <footer className="flex shrink-0 flex-wrap items-center justify-end gap-[var(--vc-gap-8)] border-t border-[var(--vc-surface-active)] px-[var(--vc-gap-24)] py-[var(--vc-gap-16)]">
+          {blockedCount > 0 ? (
+            <Button disabled={isBusy} icon={rechecking ? undefined : "refresh"} onClick={onRecheck} variant="gray">
               {rechecking ? <OrbitingCircles size={16} /> : null}
               {rechecking ? t("rechecking") : t("recheck")}
             </Button>
           ) : null}
-          <Button data-preflight-cancel variant="gray" onClick={onCancel} disabled={cleaning || rechecking}>{canConfirm ? t("cancel") : t("doNotClean")}</Button>
-          <Button disabled={cleaning || rechecking || !canConfirm} icon={cleaning ? undefined : "delete"} onClick={onConfirm} variant="destructive">
-            {cleaning ? <OrbitingCircles size={16} /> : null}
-            {cleaning ? t("cleaning") : preflight.requires_yellow_confirmation ? t("confirmClean") : t("cleanEntries")}
+          <Button data-preflight-cancel disabled={isBusy} onClick={() => { if (!isBusy) onCancel(); }} variant="gray">
+            {canConfirm ? t("cancel") : t("doNotClean")}
           </Button>
-        </div>
+          <Button disabled={isBusy || !canConfirm} icon={cleaning ? undefined : "delete"} onClick={onConfirm} variant="destructive">
+            {cleaning ? <OrbitingCircles size={16} /> : null}
+            {cleaning ? t("cleaning") : canConfirm ? t("confirmCleanWithSize", { bytes: formattedReadyTotal }) : t("confirmClean")}
+          </Button>
+        </footer>
       </div>
     </div>
   );
