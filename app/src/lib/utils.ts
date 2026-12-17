@@ -27,6 +27,7 @@ export function configureHumanFormatting(locale: string, sizeUnits: "binary" | "
 
 /** Human-readable byte size using the active persisted display preference. */
 export function human(n: number): string {
+  if (!Number.isFinite(n)) return "—";
   const base = formatting.sizeUnits === "binary" ? 1024 : 1000;
   const units = formatting.sizeUnits === "binary"
     ? ["B", "KiB", "MiB", "GiB", "TiB"]

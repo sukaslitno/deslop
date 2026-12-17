@@ -73,3 +73,57 @@ test("skipped, error and unknown outcomes are issues", () => {
   assert.equal(summary.title, "finishedWithIssues");
   assert.equal(summarizeCleanResult(base).title, "nothingRemoved");
 });
+
+test("already-removed (not_found) skipped outcomes do not trigger issues or count toward blockedBytes", () => {
+  const summary = summarizeCleanResult({
+    ...base,
+    freed: GB,
+    outcomes: [
+      { status: "deleted", freed: GB },
+      { status: "skipped", freed: 0, reason_code: "not_found", remaining: 500 },
+    ],
+  });
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.alreadyRemoved, 1);
+  assert.equal(summary.blockedSkipped, 0);
+  assert.equal(summary.blockedBytes, 0);
+  assert.equal(summary.hasIssues, false);
+  assert.equal(summary.title, "finished");
+
+  const onlyGone = summarizeCleanResult({
+    ...base,
+    outcomes: [{ status: "skipped", freed: 0, reason_code: "not_found" }],
+  });
+  assert.equal(onlyGone.alreadyRemoved, 1);
+  assert.equal(onlyGone.blockedSkipped, 0);
+  assert.equal(onlyGone.hasIssues, false);
+  assert.equal(onlyGone.title, "nothingRemoved");
+});
+
+test("blocked skipped outcomes sum positive remaining bytes separately from alreadyRemoved", () => {
+  const summary = summarizeCleanResult({
+    ...base,
+    freed: 100,
+    outcomes: [
+      { status: "deleted", freed: 100 },
+      { status: "skipped", freed: 0, reason_code: "owner_running", remaining: 1024 },
+      { status: "skipped", freed: 0, reason_code: "sqlite_in_use", remaining: 2048 },
+      { status: "skipped", freed: 0, reason_code: "excluded", remaining: -50 },
+      { status: "skipped", freed: 0, reason_code: "not_found", remaining: 9999 },
+      { status: "partial", freed: 10, remaining: 4096 },
+    ],
+  });
+  assert.equal(summary.skipped, 4);
+  assert.equal(summary.alreadyRemoved, 1);
+  assert.equal(summary.blockedSkipped, 3);
+  assert.equal(summary.blockedBytes, 3072);
+  assert.equal(summary.hasIssues, true);
+  assert.equal(summary.title, "finishedWithIssues");
+
+  const legacy = summarizeCleanResult({ ...base, skipped: ["/a", "/b"] });
+  assert.equal(legacy.skipped, 2);
+  assert.equal(legacy.alreadyRemoved, 0);
+  assert.equal(legacy.blockedSkipped, 2);
+  assert.equal(legacy.blockedBytes, 0);
+  assert.equal(legacy.hasIssues, true);
+});

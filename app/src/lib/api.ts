@@ -10,6 +10,7 @@ export interface Entry {
   reason: string;
   scope: string;
   restore: string | null;
+  owner?: string;
   /**
    * Optional per-entry tier. An entry may be stricter than its category
    * (e.g. Service Worker/CacheStorage is YELLOW inside a GREEN category).
@@ -78,6 +79,10 @@ export interface ScanJobStatus {
   completed_rules: number;
   total_rules: number;
   message: string;
+  stage?: "discovering" | "tools" | "projects" | "measuring" | "finalizing";
+  completed_items?: number;
+  total_items?: number;
+  current_label?: string | null;
   snapshot: ScanSnapshot | null;
   error: string | null;
 }
@@ -87,6 +92,8 @@ export interface TreeJobStatus {
   phase: "running" | "cancelling" | "completed" | "cancelled" | "failed";
   visited_nodes: number;
   message: string;
+  scanned_bytes?: number;
+  current_folder?: string | null;
   snapshot: MapSnapshot | null;
   error: string | null;
 }
@@ -97,6 +104,9 @@ export interface Preflight {
   entries: Entry[];
   total: number;
   yellow_count: number;
+  requested_count?: number;
+  requested_total?: number;
+  blocked_total?: number;
   warnings: string[];
   running_apps: string[];
   blocked_entries: Admission[];
@@ -120,6 +130,8 @@ export type AdmissionReasonCode =
   | "process_probe_unsupported"
   | "sqlite_probe_unavailable"
   | "sqlite_probe_timeout"
+  | "probe_timeout"
+  | "sqlite_family_incomplete"
   | "lock_unreadable";
 
 /**
@@ -135,6 +147,8 @@ export interface Admission {
   /** Known codes are listed; unknown future codes still arrive as strings. */
   reasonCode: AdmissionReasonCode | (string & {});
   detail: string;
+  size?: number;
+  sizeKnown?: boolean;
 }
 
 export type CandidateOutcomeStatus =
@@ -313,6 +327,9 @@ export const api = {
     }),
   treeJobStatus: (id: string) => invoke<TreeJobStatus>("tree_job_status", { id }),
   cancelTreeScan: (id: string) => invoke<TreeJobStatus>("cancel_tree_scan", { id }),
+  cachedMapSnapshot: (root?: string | null) =>
+    invoke<MapSnapshot | null>("cached_map_snapshot", { root: root ?? null }),
+  openActivityMonitor: () => invoke<void>("open_activity_monitor"),
   revealCandidate: (snapshotId: string, candidateId: string) =>
     invoke<void>("reveal_candidate", { snapshotId, candidateId }),
   revealMapNode: (snapshotId: string, nodeId: string) =>

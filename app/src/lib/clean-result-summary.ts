@@ -12,6 +12,7 @@ export interface SummaryOutcome {
   freed: number;
   remaining?: number;
   measurement?: string;
+  reason_code?: string;
 }
 
 export interface SummaryResult {
@@ -44,6 +45,9 @@ export interface CleanResultSummary {
   partial: number;
   recreated: number;
   skipped: number;
+  alreadyRemoved: number;
+  blockedSkipped: number;
+  blockedBytes: number;
   failed: number;
   hasIssues: boolean;
   title: CleanResultTitle;
@@ -65,7 +69,19 @@ export function summarizeCleanResult(result: SummaryResult): CleanResultSummary 
   const deleted = counted ? outcomes.filter((outcome) => outcome.status === "deleted").length : result.deleted.length;
   const completed = counted ? outcomes.filter((outcome) => outcome.status === "completed").length : 0;
   const succeeded = deleted + completed;
-  const skipped = counted ? outcomes.filter((outcome) => outcome.status === "skipped").length : result.skipped.length;
+  const skippedOutcomes = counted ? outcomes.filter((outcome) => outcome.status === "skipped") : [];
+  const skipped = counted ? skippedOutcomes.length : result.skipped.length;
+  const alreadyRemoved = counted
+    ? skippedOutcomes.filter((outcome) => (outcome.reason_code ?? "").trim() === "not_found").length
+    : 0;
+  const blockedSkipped = skipped - alreadyRemoved;
+  const blockedBytes = counted
+    ? skippedOutcomes.reduce((sum, outcome) => {
+        if ((outcome.reason_code ?? "").trim() === "not_found") return sum;
+        const remaining = outcome.remaining ?? 0;
+        return sum + (Number.isFinite(remaining) ? Math.max(0, remaining) : 0);
+      }, 0)
+    : 0;
   const failed = counted
     ? outcomes.filter((outcome) => outcome.status === "error" || outcome.status === "unknown").length
     : result.errors.length;
@@ -76,7 +92,7 @@ export function summarizeCleanResult(result: SummaryResult): CleanResultSummary 
   const rawDelta = result.free_space_delta;
   const freeSpaceDelta = typeof rawDelta === "number" && Number.isFinite(rawDelta) ? rawDelta : null;
   const spaceHeld = freeSpaceDelta !== null && removedBytes > 0 && freeSpaceDelta < removedBytes * SPACE_HELD_RATIO;
-  const hasIssues = skipped > 0 || failed > 0 || partial > 0 || recreated > 0 || Boolean(result.record_error);
+  const hasIssues = blockedSkipped > 0 || failed > 0 || partial > 0 || recreated > 0 || Boolean(result.record_error);
   return {
     removedBytes,
     removedUnknown: result.freed_size_unknown || completed > 0,
@@ -89,6 +105,9 @@ export function summarizeCleanResult(result: SummaryResult): CleanResultSummary 
     partial,
     recreated,
     skipped,
+    alreadyRemoved,
+    blockedSkipped,
+    blockedBytes,
     failed,
     hasIssues,
     title: hasIssues ? "finishedWithIssues" : succeeded > 0 ? "finished" : "nothingRemoved",
