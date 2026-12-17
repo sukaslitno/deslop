@@ -7,7 +7,7 @@
 mod rules;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -91,6 +91,8 @@ const SQLITE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const NATIVE_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SAFE_SIZE_ENTRIES: usize = 1_000_000;
 const EXCLUSIONS_SCHEMA_VERSION: u32 = 1;
+const MAP_CACHE_SCHEMA_VERSION: u32 = 1;
+const MAX_MAP_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const RUN_SCHEMA_VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -237,7 +239,7 @@ const RULES: &[Rule] = &[
     Rule { id: "devcaches", title: "Developer tool caches", tier: Tier::Green, cleanup_category: CleanupCategoryId::PackageCaches, owner: "Developer tools", action: ActionMethod::Delete, required_probe: ProbeRequirement::Owner, supported_on: &["macos"], note: "Exact tool cache roots (TypeScript, Vite, webpack, ESLint, ruff, mypy, Yarn v1, Go, Cargo, Rustup, CocoaPods, Poetry, SwiftPM, Android build caches); projects are not selected.", restore: Some("The tool rebuilds its cache on the next run.") },
     Rule { id: "maclogs", title: "macOS logs and thumbnails", tier: Tier::Green, cleanup_category: CleanupCategoryId::ApplicationCaches, owner: "macOS", action: ActionMethod::Delete, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "User log files older than 24 hours and the QuickLook thumbnail cache. DiagnosticReports and shared-pasteboard require explicit review.", restore: None },
     Rule { id: "review_models", title: "Large local models (review only)", tier: Tier::Red, cleanup_category: CleanupCategoryId::ModelCaches, owner: "Local models", action: ActionMethod::Manual, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "Downloaded local models can be very large and are expensive to fetch again. Deslop shows them but never deletes them.", restore: Some("Remove models yourself with the owning app (for example `ollama rm`).") },
-    Rule { id: "review_dev", title: "Large developer data (review only)", tier: Tier::Red, cleanup_category: CleanupCategoryId::DeveloperCaches, owner: "Developer data", action: ActionMethod::Manual, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "iOS backups, Android emulators, Docker disk images and VM bundles may hold irreplaceable data. Deslop shows them but never deletes them.", restore: Some("Review and remove them yourself in Finder or the owning application.") },
+    Rule { id: "review_dev", title: "Data to review manually", tier: Tier::Red, cleanup_category: CleanupCategoryId::DeveloperCaches, owner: "Developer data", action: ActionMethod::Manual, required_probe: ProbeRequirement::None, supported_on: &["macos"], note: "iOS backups, Android emulators, Docker disk images and VM bundles may hold irreplaceable data. Deslop shows them but never deletes them.", restore: Some("Review and remove them yourself in Finder or the owning application.") },
     Rule { id: "project", title: "Selected project artifacts", tier: Tier::Green, cleanup_category: CleanupCategoryId::ProjectArtifacts, owner: "Project build", action: ActionMethod::Delete, required_probe: ProbeRequirement::Owner, supported_on: &["macos"], note: "Only selected project roots with confirmed build artifacts are checked; arbitrary build and dist folders are never candidates.", restore: Some("Use the project's normal build or install command to recreate artifacts.") },
 ];
 
@@ -245,6 +247,7 @@ const RULES: &[Rule] = &[
 struct Entry {
     id: String,
     path: String,
+    owner: String,
     /// Per-entry tier; may be stricter than its category (e.g. Service Worker
     /// CacheStorage inside the GREEN application-cache category).
     tier: Tier,
@@ -438,6 +441,7 @@ struct PreflightInternal {
     snapshot_id: String,
     requested_candidate_ids: BTreeSet<String>,
     candidate_ids: BTreeSet<String>,
+    blocked_entries: Vec<Admission>,
     exclusion_revision: u64,
 }
 
@@ -510,12 +514,27 @@ impl EngineState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScanProgress {
+    completed_rules: usize,
+    total_rules: usize,
+    stage: &'static str,
+    completed_items: usize,
+    total_items: usize,
+    current_label: Option<String>,
+    message: String,
+}
+
 #[derive(Clone, Serialize)]
 struct ScanJobStatus {
     id: String,
     phase: String,
+    stage: String,
     completed_rules: usize,
     total_rules: usize,
+    completed_items: usize,
+    total_items: usize,
+    current_label: Option<String>,
     message: String,
     snapshot: Option<ScanSnapshot>,
     error: Option<String>,
@@ -531,6 +550,8 @@ struct TreeJobStatus {
     id: String,
     phase: String,
     visited_nodes: usize,
+    scanned_bytes: u64,
+    current_folder: Option<String>,
     message: String,
     snapshot: Option<MapSnapshot>,
     error: Option<String>,
@@ -552,7 +573,7 @@ struct AppState {
     tree_jobs: Arc<Mutex<BTreeMap<String, TreeJobInternal>>>,
     map_snapshots: Arc<Mutex<BTreeMap<String, MapSnapshotInternal>>>,
     active_run_id: Arc<Mutex<Option<String>>>,
-    next_job: AtomicU64,
+    next_job: Arc<AtomicU64>,
 }
 
 fn canonical_home_from(value: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -924,28 +945,30 @@ fn io_error_reason_code(error: &io::Error) -> &'static str {
     }
 }
 
+fn io_validation_error(stage: &str, error: &io::Error) -> ValidationError {
+    let code = io_error_reason_code(error);
+    let detail = if code == "not_found" {
+        "Path no longer exists".to_string()
+    } else {
+        format!("{stage}: {error}")
+    };
+    ValidationError::new(code, detail)
+}
+
 fn safe_metadata_typed(path: &Path) -> Result<(PathBuf, fs::Metadata), ValidationError> {
     #[cfg(windows)]
     windows_path_safety(path)
         .map_err(|detail| ValidationError::new("identity_or_scope_changed", detail))?;
-    let link = fs::symlink_metadata(path).map_err(|e| {
-        ValidationError::new(io_error_reason_code(&e), format!("metadata failed: {e}"))
-    })?;
+    let link =
+        fs::symlink_metadata(path).map_err(|e| io_validation_error("metadata failed", &e))?;
     if link.file_type().is_symlink() {
         return Err(ValidationError::new("project_limit_or_symlink", "symlink"));
     }
-    let canonical = path.canonicalize().map_err(|e| {
-        ValidationError::new(
-            io_error_reason_code(&e),
-            format!("canonicalize failed: {e}"),
-        )
-    })?;
-    let meta = fs::symlink_metadata(&canonical).map_err(|e| {
-        ValidationError::new(
-            io_error_reason_code(&e),
-            format!("canonical metadata failed: {e}"),
-        )
-    })?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| io_validation_error("canonicalize failed", &e))?;
+    let meta = fs::symlink_metadata(&canonical)
+        .map_err(|e| io_validation_error("canonical metadata failed", &e))?;
     if meta.file_type().is_symlink() {
         return Err(ValidationError::new("project_limit_or_symlink", "symlink"));
     }
@@ -1509,6 +1532,14 @@ fn candidate_owner_with_env(rule: Rule, path: &Path, home: &Path, env: &rules::R
             "Xcode DeviceSupport".into()
         }
         "xcode" if exact("CoreDevice") => "Xcode".into(),
+        "review_dev" if path.ends_with("content_cache") => "Google Drive".into(),
+        "review_dev" if path.ends_with("MobileSync/Backup") => "iPhone / iPad".into(),
+        "review_dev" if path.ends_with("Xcode/Archives") => "Xcode".into(),
+        "review_dev" if exact("Docker.raw") => "Docker".into(),
+        "review_dev" if path.ends_with(".orbstack/data/data.img") => "OrbStack".into(),
+        "review_dev" if path.ends_with(".colima/_lima") => "Colima".into(),
+        "review_dev" if path.ends_with(".android/avd") => "Android Studio".into(),
+        "review_dev" if path.ends_with("Claude/vm_bundles") => "Claude Desktop".into(),
         _ => rule.owner.into(),
     }
 }
@@ -2012,12 +2043,21 @@ fn add_native_tool_candidates(
     state: &EngineState,
     snapshot_id: &str,
     candidates: &mut BTreeMap<String, CandidateInternal>,
-) {
+    cancelled: &AtomicBool,
+    on_tool: &mut dyn FnMut(usize, usize, &'static str),
+) -> Result<(), String> {
     let Some(rule) = rule_for_id("pkg") else {
-        return;
+        return Ok(());
     };
-    for kind in [NativeToolKind::PnpmStorePrune, NativeToolKind::UvCachePrune] {
+    let kinds = [NativeToolKind::PnpmStorePrune, NativeToolKind::UvCachePrune];
+    let total = kinds.len();
+    for (index, kind) in kinds.into_iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        on_tool(index, total, kind.program());
         let Ok(native_tool) = native_tool_snapshot_with_options(kind, &state.home, true) else {
+            on_tool(index + 1, total, kind.program());
             continue;
         };
         // Skip if ANY candidate (including an exact `Delete` cache rule such as
@@ -2027,6 +2067,7 @@ fn add_native_tool_candidates(
             .values()
             .any(|candidate| candidate.canonical_path == native_tool.scope)
         {
+            on_tool(index + 1, total, kind.program());
             continue;
         }
         let id = state.next_id("candidate");
@@ -2053,7 +2094,9 @@ fn add_native_tool_candidates(
             restore: Some("Run the package tool again to download any pruned data.".into()),
             policy_fingerprint: POLICY_FINGERPRINT.into(),
         });
+        on_tool(index + 1, total, kind.program());
     }
+    Ok(())
 }
 
 fn validate_native_tool(candidate: &CandidateInternal, home: &Path) -> Result<(), String> {
@@ -2347,12 +2390,18 @@ fn add_project_artifact_candidates(
     candidates: &mut BTreeMap<String, CandidateInternal>,
     skipped_roots: &mut Vec<String>,
     cancelled: &AtomicBool,
+    on_root: &mut dyn FnMut(usize, usize, &Path),
 ) -> Result<(), String> {
     let Some(rule) = rule_for_id("project") else {
         return Ok(());
     };
     let mut git_cache = BTreeMap::<PathBuf, Option<PathBuf>>::new();
-    for requested_root in roots {
+    let total_roots = roots.len();
+    for (root_index, requested_root) in roots.iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        on_root(root_index, total_roots, requested_root);
         let (base_root, root_meta) = match safe_metadata(requested_root) {
             Ok(pair) => pair,
             Err(err) => {
@@ -2551,23 +2600,59 @@ fn validate_project_artifact(candidate: &CandidateInternal, home: &Path) -> Resu
 }
 
 #[cfg(unix)]
+fn allocated_file_bytes(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as MacMetadataExt;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        if (meta.st_flags() & SF_DATALESS) != 0 {
+            return 0;
+        }
+    }
+    meta.blocks().saturating_mul(512)
+}
+
+fn entry_disk_bytes(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        allocated_file_bytes(meta)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+#[cfg(unix)]
 fn logical_bytes_with_dedupe(
     path: &Path,
     seen: &mut BTreeSet<(u64, u64)>,
     cancelled: &AtomicBool,
+    on_tick: &mut dyn FnMut(),
 ) -> Result<(u64, bool), String> {
     use std::os::unix::fs::MetadataExt;
+    const TICK_ENTRIES: usize = 2_048;
+    const TICK_INTERVAL: Duration = Duration::from_millis(150);
+    let root_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return Ok((0, true)),
+    };
+    let root_dev = root_meta.dev();
     let mut pending = vec![path.to_path_buf()];
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     let mut partial = false;
+    let mut since_tick = 0usize;
+    let mut last_tick = Instant::now();
     while let Some(current) = pending.pop() {
         if cancelled.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
-        #[cfg(windows)]
-        if windows_path_safety(&current).is_err() {
-            partial = true;
-            continue;
+        since_tick += 1;
+        if since_tick >= TICK_ENTRIES || last_tick.elapsed() >= TICK_INTERVAL {
+            since_tick = 0;
+            last_tick = Instant::now();
+            on_tick();
         }
         let meta = match fs::symlink_metadata(&current) {
             Ok(meta) => meta,
@@ -2576,13 +2661,24 @@ fn logical_bytes_with_dedupe(
                 continue;
             }
         };
+        if meta.dev() != root_dev {
+            continue;
+        }
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_file() {
-            if seen.insert((meta.dev(), meta.ino())) {
-                bytes += meta.len();
+            let should_count = if meta.nlink() > 1 {
+                seen.insert((meta.dev(), meta.ino()))
+            } else {
+                true
+            };
+            if should_count {
+                bytes = bytes.saturating_add(allocated_file_bytes(&meta));
             }
+            continue;
+        }
+        if !meta.is_dir() {
             continue;
         }
         let entries = match fs::read_dir(&current) {
@@ -2607,13 +2703,24 @@ fn logical_bytes_with_dedupe(
     path: &Path,
     seen: &mut SeenFiles,
     cancelled: &AtomicBool,
+    on_tick: &mut dyn FnMut(),
 ) -> Result<(u64, bool), String> {
+    const TICK_ENTRIES: usize = 2_048;
+    const TICK_INTERVAL: Duration = Duration::from_millis(150);
     let mut pending = vec![path.to_path_buf()];
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     let mut partial = false;
+    let mut since_tick = 0usize;
+    let mut last_tick = Instant::now();
     while let Some(current) = pending.pop() {
         if cancelled.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
+        }
+        since_tick += 1;
+        if since_tick >= TICK_ENTRIES || last_tick.elapsed() >= TICK_INTERVAL {
+            since_tick = 0;
+            last_tick = Instant::now();
+            on_tick();
         }
         #[cfg(windows)]
         if windows_path_safety(&current).is_err() {
@@ -2642,8 +2749,11 @@ fn logical_bytes_with_dedupe(
             #[cfg(not(windows))]
             let key = current;
             if seen.insert(key) {
-                bytes += meta.len();
+                bytes = bytes.saturating_add(meta.len());
             }
+            continue;
+        }
+        if !meta.is_dir() {
             continue;
         }
         let entries = match fs::read_dir(&current) {
@@ -2663,35 +2773,79 @@ fn logical_bytes_with_dedupe(
     Ok((bytes, partial))
 }
 
+#[cfg(test)]
 fn assign_candidate_measurements(
     candidates: &mut BTreeMap<String, CandidateInternal>,
     cancelled: &AtomicBool,
 ) -> Result<bool, String> {
+    assign_candidate_measurements_with_progress(candidates, cancelled, |_, _, _| {})
+}
+
+fn assign_candidate_measurements_with_progress<F>(
+    candidates: &mut BTreeMap<String, CandidateInternal>,
+    cancelled: &AtomicBool,
+    mut on_progress: F,
+) -> Result<bool, String>
+where
+    F: FnMut(usize, usize, Option<&str>),
+{
     let mut ids: Vec<String> = candidates.keys().cloned().collect();
     ids.sort_by(|left, right| {
         candidates[left]
             .canonical_path
             .cmp(&candidates[right].canonical_path)
     });
+    let total_items = ids.len();
     let mut partial = false;
     #[cfg(unix)]
     let mut seen = BTreeSet::<(u64, u64)>::new();
     #[cfg(not(unix))]
     let mut seen = SeenFiles::new();
-    for id in ids {
-        let candidate = candidates.get_mut(&id).ok_or("candidate disappeared")?;
-        if candidate.action == ActionMethod::NativeTool {
+    let mut measured_dirs = Vec::<PathBuf>::new();
+    for (index, id) in ids.into_iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        let (owner, path, is_native, is_dir) = {
+            let candidate = candidates.get(&id).ok_or("candidate disappeared")?;
+            (
+                candidate.owner.clone(),
+                candidate.canonical_path.clone(),
+                candidate.action == ActionMethod::NativeTool,
+                candidate.identity.is_dir,
+            )
+        };
+        on_progress(index, total_items, Some(&owner));
+        if is_native {
+            let candidate = candidates.get_mut(&id).ok_or("candidate disappeared")?;
             // A tool-owned prune has an intentionally unknown reclaim size;
             // never turn the whole current store size into a promise.
             candidate.size = 0;
             candidate.size_known = false;
+            on_progress(index + 1, total_items, Some(&owner));
             continue;
         }
+        if measured_dirs
+            .iter()
+            .any(|root| path.starts_with(root) && path != *root)
+        {
+            let candidate = candidates.get_mut(&id).ok_or("candidate disappeared")?;
+            candidate.size = 0;
+            candidate.size_known = true;
+            on_progress(index + 1, total_items, Some(&owner));
+            continue;
+        }
+        let mut tick = || on_progress(index, total_items, Some(&owner));
         let (bytes, was_partial) =
-            logical_bytes_with_dedupe(&candidate.canonical_path, &mut seen, cancelled)?;
+            logical_bytes_with_dedupe(&path, &mut seen, cancelled, &mut tick)?;
+        if is_dir {
+            measured_dirs.push(path);
+        }
+        let candidate = candidates.get_mut(&id).ok_or("candidate disappeared")?;
         candidate.size = bytes;
         candidate.size_known = !was_partial;
         partial |= was_partial;
+        on_progress(index + 1, total_items, Some(&owner));
     }
     Ok(partial)
 }
@@ -2768,7 +2922,12 @@ fn cleanup_breakdown_snapshot(
         volume_id: volume.id,
         volume_capacity_bytes: volume.total,
         volume_available_bytes: volume.free,
-        measurement_kind: "logicalFallback".into(),
+        measurement_kind: if cfg!(unix) {
+            "allocated"
+        } else {
+            "logicalFallback"
+        }
+        .into(),
         completed_at: current_unix_seconds(),
         scope: "exactRuleEngineHome".into(),
         is_partial: !skipped_roots.is_empty() || invalid_candidates > 0 || measurement_partial,
@@ -2792,7 +2951,7 @@ fn scan_snapshot(
     only: Option<Vec<String>>,
 ) -> ScanSnapshot {
     let cancelled = AtomicBool::new(false);
-    scan_snapshot_with_progress(state, roots, only, &cancelled, |_, _, _| {})
+    scan_snapshot_with_progress(state, roots, only, &cancelled, |_| {})
         .expect("in-memory scan cannot be cancelled")
 }
 
@@ -2804,7 +2963,7 @@ fn scan_snapshot_with_progress<F>(
     mut progress: F,
 ) -> Result<ScanSnapshot, String>
 where
-    F: FnMut(usize, usize, String),
+    F: FnMut(ScanProgress),
 {
     let snapshot_id = state.next_id("snapshot");
     let wanted: Option<BTreeSet<String>> = only.map(|items| items.into_iter().collect());
@@ -2835,7 +2994,15 @@ where
         if cancelled.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
-        progress(index, total_rules, format!("Scanning {}", rule.title));
+        progress(ScanProgress {
+            completed_rules: index,
+            total_rules,
+            stage: "discovering",
+            completed_items: index,
+            total_items: total_rules,
+            current_label: Some(rule.id.into()),
+            message: format!("Scanning {}", rule.title),
+        });
         let discovered = rules::paths_for_with_env(rule.id, &state.home, &state.env);
         for denied_path in discovered.denied {
             let display = denied_path.display().to_string();
@@ -2859,12 +3026,59 @@ where
                 &mut denied_set,
             );
         }
-        progress(index + 1, total_rules, format!("Scanned {}", rule.title));
+        progress(ScanProgress {
+            completed_rules: index + 1,
+            total_rules,
+            stage: "discovering",
+            completed_items: index + 1,
+            total_items: total_rules,
+            current_label: Some(rule.id.into()),
+            message: format!("Scanned {}", rule.title),
+        });
     }
     if run_pkg_native {
-        add_native_tool_candidates(state, &snapshot_id, &mut candidates);
+        let mut on_tool = |completed_items, total_items, tool: &'static str| {
+            progress(ScanProgress {
+                completed_rules: total_rules,
+                total_rules,
+                stage: "tools",
+                completed_items,
+                total_items,
+                current_label: Some(tool.into()),
+                message: format!("Checking {tool}"),
+            });
+        };
+        add_native_tool_candidates(
+            state,
+            &snapshot_id,
+            &mut candidates,
+            cancelled,
+            &mut on_tool,
+        )?;
     }
     if run_project_scan {
+        let total_roots = validated_roots.len();
+        progress(ScanProgress {
+            completed_rules: total_rules,
+            total_rules,
+            stage: "projects",
+            completed_items: 0,
+            total_items: total_roots,
+            current_label: None,
+            message: "Scanning selected project folders".into(),
+        });
+        let mut on_root = |completed_items, total_items, root: &Path| {
+            let label = format_project_label(root);
+            progress(ScanProgress {
+                completed_rules: total_rules,
+                total_rules,
+                stage: "projects",
+                completed_items,
+                total_items,
+                current_label: Some(label.clone()),
+                message: format!("Scanning project {label}"),
+            });
+        };
         add_project_artifact_candidates(
             state,
             &snapshot_id,
@@ -2872,9 +3086,37 @@ where
             &mut candidates,
             &mut skipped_roots,
             cancelled,
+            &mut on_root,
         )?;
+        progress(ScanProgress {
+            completed_rules: total_rules,
+            total_rules,
+            stage: "projects",
+            completed_items: total_roots,
+            total_items: total_roots,
+            current_label: None,
+            message: "Scanned selected project folders".into(),
+        });
     }
-    let measurement_partial = assign_candidate_measurements(&mut candidates, cancelled)?;
+    let measurement_partial = assign_candidate_measurements_with_progress(
+        &mut candidates,
+        cancelled,
+        |completed_items, total_items, label| {
+            let message = match label {
+                Some(owner) => format!("Measuring {owner} ({completed_items}/{total_items})"),
+                None => format!("Measuring candidates ({completed_items}/{total_items})"),
+            };
+            progress(ScanProgress {
+                completed_rules: total_rules,
+                total_rules,
+                stage: "measuring",
+                completed_items,
+                total_items,
+                current_label: label.map(str::to_string),
+                message,
+            });
+        },
+    )?;
     let mut categories = Vec::new();
     for rule in RULES {
         if rule.id == "project" {
@@ -2893,6 +3135,7 @@ where
                     .map(|candidate| Entry {
                         id: candidate.id.clone(),
                         path: candidate.canonical_path.to_string_lossy().to_string(),
+                        owner: candidate.owner.clone(),
                         size: candidate.size,
                         size_known: candidate.size_known,
                         reason: candidate.reason.clone(),
@@ -2928,6 +3171,7 @@ where
             .map(|candidate| Entry {
                 id: candidate.id.clone(),
                 path: candidate.canonical_path.to_string_lossy().to_string(),
+                owner: candidate.owner.clone(),
                 size: candidate.size,
                 size_known: candidate.size_known,
                 reason: candidate.reason.clone(),
@@ -2950,6 +3194,19 @@ where
             });
         }
     }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("scan cancelled".into());
+    }
+    let total_candidates = candidates.len();
+    progress(ScanProgress {
+        completed_rules: total_rules,
+        total_rules,
+        stage: "finalizing",
+        completed_items: total_candidates,
+        total_items: total_candidates,
+        current_label: None,
+        message: "Finalizing scan results".into(),
+    });
     let fda = probe_full_disk_access(&state.home);
     if !run_project_scan {
         for denied_path in &fda.denied_paths {
@@ -2969,6 +3226,9 @@ where
         &skipped_roots,
         measurement_partial,
     );
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("scan cancelled".into());
+    }
     state
         .snapshots
         .insert(snapshot_id.clone(), SnapshotInternal { candidates });
@@ -3060,11 +3320,19 @@ fn validate_candidate_classified(
                     "project_limit_or_symlink"
                 } else if lower.contains("permission") || lower.contains("denied") {
                     "permission_denied"
-                } else if lower.contains("not found") || lower.contains("no such file") {
+                } else if lower.contains("not found")
+                    || lower.contains("no such file")
+                    || lower.contains("no longer exists")
+                {
                     "not_found"
                 } else {
                     "identity_or_scope_changed"
                 };
+            let detail = if code == "not_found" {
+                "Path no longer exists".to_string()
+            } else {
+                detail
+            };
             ValidationError::new(code, detail)
         })?;
     }
@@ -3479,12 +3747,7 @@ fn process_matchers_for_owner(owner: &str) -> Vec<OwnerMatcher> {
             Name("fleet"),
             Name("jetbrains-toolbox"),
         ],
-        "Playwright" => vec![
-            Name("playwright"),
-            Name("Google Chrome for Testing"),
-            Name("chrome-headless-shell"),
-            Path("/ms-playwright/"),
-        ],
+        "Playwright" => vec![Name("playwright"), Path("/ms-playwright/")],
         "TypeScript" => vec![Name("tsc"), Name("tsserver")],
         "node-gyp" => vec![Name("node-gyp")],
         "Vite" => vec![Name("vite")],
@@ -3537,12 +3800,44 @@ fn process_names_for_owner(owner: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// Returns true when a bundle-relative path (the suffix after `.app/Contents/`)
+/// points to a macOS background app extension, XPC service, login item, crash
+/// handler, or updater helper that can run while the owning app is closed.
+#[cfg(unix)]
+fn is_background_bundle_service(relative: &str) -> bool {
+    let trimmed = relative.trim_start_matches('/');
+    let has_segment = |segment: &str| {
+        trimmed.starts_with(segment)
+            || trimmed
+                .as_bytes()
+                .windows(segment.len() + 1)
+                .any(|window| window[0] == b'/' && &window[1..] == segment.as_bytes())
+    };
+    trimmed.contains(".appex/")
+        || trimmed.ends_with(".appex")
+        || has_segment("PlugIns/")
+        || has_segment("Extensions/")
+        || has_segment("XPCServices/")
+        || has_segment("Library/LoginItems/")
+        || has_segment("Library/Spotlight/")
+        || has_segment("Library/QuickLook/")
+        || trimmed.contains("crashpad_handler")
+        || trimmed.contains("ShipIt")
+}
+
 #[cfg(unix)]
 fn process_matches_owner(entry: &ProcessEntry, owner: &str) -> bool {
     let matchers = process_matchers_for_owner(owner);
     matchers.iter().any(|matcher| match matcher {
         OwnerMatcher::ExactName(name) => entry.comm_name == *name,
-        OwnerMatcher::PathContains(fragment) => entry.comm_path.contains(fragment),
+        OwnerMatcher::PathContains(fragment) => {
+            entry
+                .comm_path
+                .split_once(fragment)
+                .is_some_and(|(_, suffix)| {
+                    !(fragment.contains(".app/Contents/") && is_background_bundle_service(suffix))
+                })
+        }
         OwnerMatcher::NamePrefix(prefix) => entry.comm_name.starts_with(prefix),
     })
 }
@@ -4089,6 +4384,13 @@ struct LsofHolders {
     saw_any_entry: bool,
 }
 
+#[cfg(not(windows))]
+fn lsof_sqlite_args(uid_arg: &str) -> [&str; 10] {
+    [
+        "-n", "-P", "-a", "+c", "0", "-u", uid_arg, "-w", "-Fpc", "--",
+    ]
+}
+
 /// Chunked `lsof` calls for every SQLite family near the candidate root.
 #[cfg(not(windows))]
 fn system_sqlite_state(candidate: &Path) -> ProbeState {
@@ -4106,11 +4408,11 @@ fn system_sqlite_state(candidate: &Path) -> ProbeState {
     let mut saw_unparsed_busy = false;
     for chunk in files.chunks(LSOF_CHUNK_SIZE) {
         let mut command = Command::new(lsof_bin);
-        // `-n -P` skips slow DNS/service resolution; `-u <euid>` scopes to the
-        // current user; `-w` suppresses unrelated mount warnings.
-        command
-            .args(["-n", "-P", "-u", &uid_arg, "-w", "-Fpc", "--"])
-            .args(chunk);
+        // `-n -P` skips slow DNS/service resolution; `-a` ANDs `-u <euid>` with
+        // the file list instead of ORing; `+c 0` prevents 9-char command-name
+        // truncation so `IGNORED_SQLITE_INDEXERS` matches; `-w` suppresses
+        // unrelated mount warnings.
+        command.args(lsof_sqlite_args(&uid_arg)).args(chunk);
         match output_with_timeout(&mut command, SQLITE_PROBE_TIMEOUT) {
             Ok(output) => {
                 let parsed = parse_lsof_holders(&String::from_utf8_lossy(&output.stdout));
@@ -4251,7 +4553,11 @@ fn sqlite_families(candidate: &Path) -> Vec<Vec<PathBuf>> {
         .collect()
 }
 
-#[derive(Clone, Serialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Admission {
     id: String,
@@ -4260,6 +4566,10 @@ struct Admission {
     state: String,
     reason_code: String,
     detail: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default = "default_true")]
+    size_known: bool,
 }
 
 impl Admission {
@@ -4271,6 +4581,8 @@ impl Admission {
             state: "allowed".into(),
             reason_code: "allowed".into(),
             detail: "Ready to clean after current safety checks.".into(),
+            size: candidate.size,
+            size_known: candidate.size_known,
         }
     }
     fn blocked(
@@ -4286,6 +4598,8 @@ impl Admission {
             state: state.into(),
             reason_code: reason_code.into(),
             detail: detail.into(),
+            size: candidate.size,
+            size_known: candidate.size_known,
         }
     }
 }
@@ -4380,6 +4694,9 @@ struct Preflight {
     snapshot_id: String,
     entries: Vec<Entry>,
     total: u64,
+    requested_count: usize,
+    requested_total: u64,
+    blocked_total: u64,
     yellow_count: usize,
     warnings: Vec<String>,
     running_apps: Vec<String>,
@@ -4439,7 +4756,19 @@ impl CandidateOutcome {
     }
 
     fn skipped(candidate: &CandidateInternal, admission: Admission) -> Self {
+        let remaining = if admission.reason_code == "not_found" {
+            0
+        } else {
+            candidate.size
+        };
+        let measurement = if candidate.size_known {
+            "scanEstimate"
+        } else {
+            "unknown"
+        };
         Self {
+            remaining,
+            measurement: measurement.into(),
             reason_code: admission.reason_code,
             ..Self::without_effect(
                 &candidate.id,
@@ -5173,8 +5502,12 @@ fn start_scan(
     let initial = ScanJobStatus {
         id: id.clone(),
         phase: "running".into(),
+        stage: "discovering".into(),
         completed_rules: 0,
         total_rules: 0,
+        completed_items: 0,
+        total_items: 0,
+        current_label: None,
         message: "Preparing safe scan".into(),
         snapshot: None,
         error: None,
@@ -5201,21 +5534,21 @@ fn start_scan(
         let progress_jobs = jobs.clone();
         let progress_id = id.clone();
         let mut worker = EngineState::new(home);
-        let result = scan_snapshot_with_progress(
-            &mut worker,
-            &roots,
-            only,
-            &cancel,
-            |completed, total, message| {
-                if let Ok(mut jobs) = progress_jobs.lock() {
-                    if let Some(job) = jobs.get_mut(&progress_id) {
-                        job.status.completed_rules = completed;
-                        job.status.total_rules = total;
-                        job.status.message = message;
+        let result = scan_snapshot_with_progress(&mut worker, &roots, only, &cancel, |update| {
+            if let Ok(mut jobs) = progress_jobs.lock() {
+                if let Some(job) = jobs.get_mut(&progress_id) {
+                    if job.status.phase == "running" {
+                        job.status.completed_rules = update.completed_rules;
+                        job.status.total_rules = update.total_rules;
+                        job.status.stage = update.stage.into();
+                        job.status.completed_items = update.completed_items;
+                        job.status.total_items = update.total_items;
+                        job.status.current_label = update.current_label;
+                        job.status.message = update.message;
                     }
                 }
-            },
-        );
+            }
+        });
         let result = if cancel.load(Ordering::Relaxed) {
             Err("scan cancelled".into())
         } else {
@@ -5224,6 +5557,7 @@ fn start_scan(
         // Attaching the immutable snapshot can wait behind clean's engine
         // mutex. Do that before acquiring the jobs mutex, so cancel/status
         // remain responsive while cleanup is active.
+        let mut inserted_snapshot_id = None;
         let result = match result {
             Ok(mut snapshot) => {
                 let old_snapshot_id = snapshot.id.clone();
@@ -5235,8 +5569,13 @@ fn start_scan(
                     snapshot.breakdown.snapshot_id = snapshot_id.clone();
                     match engine.lock() {
                         Ok(mut engine) => {
-                            engine.snapshots.insert(snapshot_id, internal);
-                            Ok(snapshot)
+                            if cancel.load(Ordering::Relaxed) {
+                                Err("scan cancelled".into())
+                            } else {
+                                engine.snapshots.insert(snapshot_id.clone(), internal);
+                                inserted_snapshot_id = Some(snapshot_id);
+                                Ok(snapshot)
+                            }
                         }
                         Err(_) => Err("engine state unavailable".into()),
                     }
@@ -5246,6 +5585,7 @@ fn start_scan(
             }
             Err(error) => Err(error),
         };
+        let mut orphan_snapshot_id = None;
         if let Ok(mut jobs) = jobs.lock() {
             if let Some(job) = jobs.get_mut(&id) {
                 // Serialize the terminal decision with cancellation. A cancel
@@ -5253,6 +5593,7 @@ fn start_scan(
                 // wins over a completed result.
                 let result =
                     if job.cancel.load(Ordering::Relaxed) || job.status.phase == "cancelling" {
+                        orphan_snapshot_id = inserted_snapshot_id.take();
                         Err("scan cancelled".into())
                     } else {
                         result
@@ -5260,20 +5601,30 @@ fn start_scan(
                 match result {
                     Ok(snapshot) => {
                         job.status.phase = "completed".into();
+                        job.status.stage = "finalizing".into();
                         job.status.completed_rules = job.status.total_rules;
+                        job.status.completed_items = job.status.total_items;
+                        job.status.current_label = None;
                         job.status.message = "Scan complete".into();
                         job.status.snapshot = Some(snapshot);
                     }
                     Err(error) if error == "scan cancelled" => {
                         job.status.phase = "cancelled".into();
+                        job.status.current_label = None;
                         job.status.message = "Scan cancelled; no snapshot was created".into();
                     }
                     Err(error) => {
                         job.status.phase = "failed".into();
+                        job.status.current_label = None;
                         job.status.error = Some(error);
                         job.status.message = "Scan failed".into();
                     }
                 }
+            }
+        }
+        if let Some(orphan_id) = orphan_snapshot_id {
+            if let Ok(mut engine) = engine.lock() {
+                engine.snapshots.remove(&orphan_id);
             }
         }
     });
@@ -5348,6 +5699,7 @@ fn evaluate_preflight_candidates(
         entries.push(Entry {
             id: candidate.id.clone(),
             path: candidate.canonical_path.to_string_lossy().to_string(),
+            owner: candidate.owner.clone(),
             size: candidate.size,
             size_known: candidate.size_known,
             reason: candidate.reason.clone(),
@@ -5380,22 +5732,40 @@ fn finalize_preflight(
         return Err("cleanup exclusions changed during review; review the selection again".into());
     }
     let id = state.next_id("preflight");
+    let total: u64 = evaluated
+        .entries
+        .iter()
+        .fold(0u64, |acc, entry| acc.saturating_add(entry.size));
+    let all_blocked_total: u64 = evaluated
+        .blocked_entries
+        .iter()
+        .fold(0u64, |acc, admission| acc.saturating_add(admission.size));
+    let blocked_total: u64 = evaluated
+        .blocked_entries
+        .iter()
+        .filter(|admission| admission.reason_code != "not_found")
+        .fold(0u64, |acc, admission| acc.saturating_add(admission.size));
+    let requested_count = evaluated.entries.len() + evaluated.blocked_entries.len();
+    let requested_total = total.saturating_add(all_blocked_total);
     state.preflights.insert(
         id.clone(),
         PreflightInternal {
             snapshot_id: snapshot_id.clone(),
             requested_candidate_ids: requested,
             candidate_ids: evaluated.allowed_ids,
+            blocked_entries: evaluated.blocked_entries.clone(),
             exclusion_revision,
         },
     );
-    let total = evaluated.entries.iter().map(|entry| entry.size).sum();
     let has_entries = !evaluated.entries.is_empty();
     Ok(Preflight {
         id,
         snapshot_id,
         entries: evaluated.entries,
         total,
+        requested_count,
+        requested_total,
+        blocked_total,
         yellow_count: evaluated.yellow_count,
         warnings: evaluated.warnings,
         running_apps: evaluated.running_apps,
@@ -5456,6 +5826,22 @@ async fn preflight(
     .map_err(|error| format!("preflight task failed: {error}"))?
 }
 
+fn commit_recheck_preflight(
+    state: &mut EngineState,
+    preflight_id: &str,
+    snapshot_id: String,
+    requested: BTreeSet<String>,
+    exclusion_revision: u64,
+    evaluated: EvaluatedPreflight,
+) -> Result<Preflight, String> {
+    if !state.preflights.contains_key(preflight_id) {
+        return Err("preflight is unavailable or already used".into());
+    }
+    let next = finalize_preflight(state, snapshot_id, requested, exclusion_revision, evaluated)?;
+    state.preflights.remove(preflight_id);
+    Ok(next)
+}
+
 /// Re-evaluates the full originally requested candidate set of an open
 /// preflight so the user can quit a blocking app and click Recheck without
 /// closing the dialog or losing their selection.
@@ -5501,15 +5887,14 @@ async fn recheck_preflight(
         let probe = SystemSafetyProbe::new();
         let evaluated = evaluate_preflight_candidates(&candidates, &home, &exclusions, &probe);
         let mut guard = engine.lock().map_err(|_| "engine state unavailable")?;
-        let next = finalize_preflight(
+        commit_recheck_preflight(
             &mut guard,
+            &preflight_id,
             snapshot_id,
             requested,
             exclusions.revision,
             evaluated,
-        )?;
-        guard.preflights.remove(&preflight_id);
-        Ok(next)
+        )
     })
     .await
     .map_err(|error| format!("preflight recheck failed: {error}"))?
@@ -5566,6 +5951,7 @@ struct CleanPlan {
     home: PathBuf,
     exclusions: ExclusionsDocument,
     candidates: Vec<CandidateInternal>,
+    preflight_blocked: Vec<Admission>,
     run_nonce: u64,
 }
 
@@ -5619,11 +6005,16 @@ fn take_clean_plan(
     if has_yellow && !confirm_yellow {
         return Err("YELLOW entries require explicit preflight confirmation".into());
     }
-    state.preflights.remove(preflight_id);
+    let preflight_blocked = state
+        .preflights
+        .remove(preflight_id)
+        .map(|preflight| preflight.blocked_entries)
+        .unwrap_or_default();
     Ok(CleanPlan {
         home: state.home.clone(),
         exclusions: state.exclusions.clone(),
         candidates,
+        preflight_blocked,
         run_nonce: state.counter.fetch_add(1, Ordering::Relaxed),
     })
 }
@@ -5722,7 +6113,9 @@ fn execute_clean_plan(
         let path = candidate.canonical_path.clone();
         let admission = candidate_admission(candidate, home, exclusions, probe);
         if admission.state != "allowed" {
-            skipped.push(format!("{} — {}", path.display(), admission.detail));
+            if admission.reason_code != "not_found" {
+                skipped.push(format!("{} — {}", path.display(), admission.detail));
+            }
             let outcome = CandidateOutcome::skipped(candidate, admission);
             if let Err(error) =
                 journal.record_outcome_checked(home, outcome.clone(), &mut record_error)
@@ -5757,7 +6150,9 @@ fn execute_clean_plan(
         probe.invalidate_process_cache();
         let final_admission = candidate_admission(candidate, home, exclusions, probe);
         if final_admission.state != "allowed" {
-            skipped.push(format!("{} — {}", path.display(), final_admission.detail));
+            if final_admission.reason_code != "not_found" {
+                skipped.push(format!("{} — {}", path.display(), final_admission.detail));
+            }
             let outcome = CandidateOutcome::skipped(candidate, final_admission);
             if let Err(error) =
                 journal.record_outcome_checked(home, outcome.clone(), &mut record_error)
@@ -5879,6 +6274,50 @@ fn execute_clean_plan(
             }
         }
         outcomes.push(outcome);
+    }
+    if !journal_fatal {
+        for admission in plan.preflight_blocked {
+            let skipped_path = admission.path.clone();
+            let remaining = if admission.reason_code == "not_found" {
+                0
+            } else {
+                admission.size
+            };
+            let measurement = if admission.size_known {
+                "scanEstimate"
+            } else {
+                "unknown"
+            };
+            let outcome = CandidateOutcome {
+                id: admission.id,
+                path: admission.path,
+                status: "skipped".into(),
+                detail: admission.detail,
+                freed: 0,
+                remaining,
+                measurement: measurement.into(),
+                reason_code: admission.reason_code,
+                owner: admission.owner,
+            };
+            // Mirror runtime-skipped candidates: no deletion intent is written
+            // because no filesystem effect is attempted.
+            if let Err(error) =
+                journal.record_outcome_checked(home, outcome.clone(), &mut record_error)
+            {
+                record_error = Some(error);
+                journal_fatal = true;
+                outcomes.push(CandidateOutcome {
+                    status: "unknown".into(),
+                    detail: "cleanup journal could not record this skipped action".into(),
+                    ..outcome
+                });
+                break;
+            }
+            if outcome.reason_code != "not_found" {
+                skipped.push(skipped_path);
+            }
+            outcomes.push(outcome);
+        }
     }
     let freed = outcomes
         .iter()
@@ -6188,25 +6627,102 @@ fn reset_preferences(state: tauri::State<'_, AppState>) -> Result<AppPreferences
 }
 
 // ------------------------------------------------------------------ treemap
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct TreeNode {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     path: String,
+    #[serde(default)]
     size: u64,
+    #[serde(default)]
     is_dir: bool,
+    #[serde(default)]
     can_reveal: bool,
+    #[serde(default)]
     cleanup_rule_id: Option<String>,
+    #[serde(default)]
     children: Vec<TreeNode>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct MapSnapshot {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     created_at: u64,
+    #[serde(default)]
     is_partial: bool,
+    #[serde(default)]
     skipped_nodes: usize,
     root: TreeNode,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedMapSnapshot {
+    schema_version: u32,
+    root_path: String,
+    snapshot: MapSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeProgress {
+    visited_nodes: usize,
+    scanned_bytes: u64,
+    current_folder: Option<String>,
+}
+
+struct TreeProgressState<'a, F> {
+    visited_nodes: usize,
+    scanned_bytes: u64,
+    current_folder: Option<String>,
+    since_emit: usize,
+    last_emit: Instant,
+    emit: &'a mut F,
+}
+
+impl<'a, F: FnMut(TreeProgress)> TreeProgressState<'a, F> {
+    fn new(emit: &'a mut F) -> Self {
+        Self {
+            visited_nodes: 0,
+            scanned_bytes: 0,
+            current_folder: None,
+            since_emit: 0,
+            last_emit: Instant::now(),
+            emit,
+        }
+    }
+
+    fn record(&mut self, nodes: usize, bytes: u64) {
+        const EMIT_NODES: usize = 1_024;
+        const EMIT_INTERVAL: Duration = Duration::from_millis(120);
+        self.visited_nodes = self.visited_nodes.saturating_add(nodes);
+        self.scanned_bytes = self.scanned_bytes.saturating_add(bytes);
+        self.since_emit = self.since_emit.saturating_add(nodes);
+        if self.since_emit >= EMIT_NODES || self.last_emit.elapsed() >= EMIT_INTERVAL {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        self.since_emit = 0;
+        self.last_emit = Instant::now();
+        (self.emit)(TreeProgress {
+            visited_nodes: self.visited_nodes,
+            scanned_bytes: self.scanned_bytes,
+            current_folder: self.current_folder.clone(),
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TreeWalkOptions {
+    max_depth: usize,
+    min_size: u64,
+    #[cfg(unix)]
+    root_dev: u64,
 }
 
 #[derive(Default)]
@@ -6225,16 +6741,24 @@ struct MapSnapshotInternal {
     nodes: BTreeMap<String, MapNodeInternal>,
 }
 
-fn walk_size_with_cancel(
+fn walk_size_with_cancel<F>(
     path: &Path,
+    opts: TreeWalkOptions,
     cancel: &AtomicBool,
-    visited: &mut usize,
     stats: &mut TreeTraversalStats,
-) -> Result<u64, String> {
+    tracker: &mut TreeProgressState<'_, F>,
+) -> Result<u64, String>
+where
+    F: FnMut(TreeProgress),
+{
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(not(unix))]
+    let _ = opts;
     // The depth limit hands the rest of a subtree to this iterative walker so
     // a deep fixture cannot overflow the thread stack.
     let mut pending = vec![path.to_path_buf()];
-    let mut total = 0;
+    let mut total = 0u64;
     while let Some(current) = pending.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err("tree scan cancelled".into());
@@ -6242,23 +6766,36 @@ fn walk_size_with_cancel(
         #[cfg(windows)]
         if windows_path_safety(&current).is_err() {
             stats.skipped_nodes += 1;
+            tracker.record(1, 0);
             continue;
         }
-        *visited += 1;
         let meta = match fs::symlink_metadata(&current) {
             Ok(meta) => meta,
             Err(_) => {
                 stats.skipped_nodes += 1;
+                tracker.record(1, 0);
                 continue;
             }
         };
+        #[cfg(unix)]
+        if meta.dev() != opts.root_dev {
+            continue;
+        }
         if meta.file_type().is_symlink() {
+            tracker.record(1, 0);
             continue;
         }
         if meta.is_file() {
-            total += meta.len();
+            let size = entry_disk_bytes(&meta);
+            total = total.saturating_add(size);
+            tracker.record(1, size);
             continue;
         }
+        if !meta.is_dir() {
+            tracker.record(1, 0);
+            continue;
+        }
+        tracker.record(1, 0);
         let entries = match fs::read_dir(&current) {
             Ok(entries) => entries,
             Err(_) => {
@@ -6286,8 +6823,45 @@ fn build_node_with_progress<F>(
     progress: &mut F,
 ) -> Result<TreeNode, String>
 where
-    F: FnMut(usize),
+    F: FnMut(TreeProgress),
 {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("tree scan cancelled".into());
+    }
+    #[cfg(windows)]
+    windows_path_safety(path)?;
+    let root_meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let opts = TreeWalkOptions {
+        max_depth,
+        min_size,
+        #[cfg(unix)]
+        root_dev: root_meta.dev(),
+    };
+    #[cfg(not(unix))]
+    let _ = root_meta;
+    let mut tracker = TreeProgressState::new(progress);
+    let node = build_node_inner(path, depth, opts, cancel, stats, &mut tracker)?
+        .ok_or_else(|| "selected map root is unavailable".to_string())?;
+    tracker.current_folder = None;
+    tracker.flush();
+    Ok(node)
+}
+
+fn build_node_inner<F>(
+    path: &Path,
+    depth: usize,
+    opts: TreeWalkOptions,
+    cancel: &AtomicBool,
+    stats: &mut TreeTraversalStats,
+    tracker: &mut TreeProgressState<'_, F>,
+) -> Result<Option<TreeNode>, String>
+where
+    F: FnMut(TreeProgress),
+{
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     if cancel.load(Ordering::Relaxed) {
         return Err("tree scan cancelled".into());
     }
@@ -6300,8 +6874,13 @@ where
     #[cfg(windows)]
     windows_path_safety(path)?;
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if depth > 0 && meta.dev() != opts.root_dev {
+        return Ok(None);
+    }
     if meta.file_type().is_symlink() {
-        return Ok(TreeNode {
+        tracker.record(1, 0);
+        return Ok(Some(TreeNode {
             id: String::new(),
             name,
             path: path_string,
@@ -6310,25 +6889,29 @@ where
             can_reveal: false,
             cleanup_rule_id: None,
             children: vec![],
-        });
+        }));
     }
     if !meta.is_dir() {
-        return Ok(TreeNode {
+        let size = if meta.is_file() {
+            entry_disk_bytes(&meta)
+        } else {
+            0
+        };
+        tracker.record(1, size);
+        return Ok(Some(TreeNode {
             id: String::new(),
             name,
             path: path_string,
-            size: meta.len(),
+            size,
             is_dir: false,
             can_reveal: false,
             cleanup_rule_id: None,
             children: vec![],
-        });
+        }));
     }
-    if depth >= max_depth {
-        let mut visited = 0;
-        let size = walk_size_with_cancel(path, cancel, &mut visited, stats)?;
-        progress(visited);
-        return Ok(TreeNode {
+    if depth >= opts.max_depth {
+        let size = walk_size_with_cancel(path, opts, cancel, stats, tracker)?;
+        return Ok(Some(TreeNode {
             id: String::new(),
             name,
             path: path_string,
@@ -6337,8 +6920,9 @@ where
             can_reveal: false,
             cleanup_rule_id: None,
             children: vec![],
-        });
+        }));
     }
+    tracker.record(1, 0);
     let mut children = Vec::new();
     for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
         let entry = match entry {
@@ -6348,21 +6932,25 @@ where
                 continue;
             }
         };
-        match build_node_with_progress(
-            &entry.path(),
-            depth + 1,
-            max_depth,
-            min_size,
-            cancel,
-            stats,
-            progress,
-        ) {
-            Ok(child) => children.push(child),
+        let is_top_level_dir = depth == 0 && entry.file_type().is_ok_and(|ft| ft.is_dir());
+        if depth == 0 {
+            tracker.current_folder = if is_top_level_dir {
+                Some(entry.file_name().to_string_lossy().to_string())
+            } else {
+                None
+            };
+        }
+        match build_node_inner(&entry.path(), depth + 1, opts, cancel, stats, tracker) {
+            Ok(Some(child)) => children.push(child),
+            Ok(None) => {}
             Err(error) if error == "tree scan cancelled" => return Err(error),
             Err(_) => stats.skipped_nodes += 1,
         }
+        if is_top_level_dir {
+            tracker.flush();
+        }
     }
-    Ok(aggregate_small(
+    Ok(Some(aggregate_small(
         TreeNode {
             id: String::new(),
             name,
@@ -6373,18 +6961,23 @@ where
             cleanup_rule_id: None,
             children,
         },
-        min_size,
-    ))
+        opts.min_size,
+    )))
 }
 
 fn aggregate_small(mut node: TreeNode, min_size: u64) -> TreeNode {
-    node.size = node.children.iter().map(|child| child.size).sum();
+    node.size = node
+        .children
+        .iter()
+        .fold(0u64, |acc, child| acc.saturating_add(child.size));
     let children = std::mem::take(&mut node.children);
     let (mut keep, small): (Vec<_>, Vec<_>) = children
         .into_iter()
         .partition(|child| child.size >= min_size);
     keep.sort_by(|a, b| b.size.cmp(&a.size));
-    let small_size: u64 = small.iter().map(|child| child.size).sum();
+    let small_size: u64 = small
+        .iter()
+        .fold(0u64, |acc, child| acc.saturating_add(child.size));
     if !small.is_empty() && small_size > 0 {
         keep.push(TreeNode {
             id: String::new(),
@@ -6413,17 +7006,29 @@ fn resolve_map_root(input: &str, home: &Path) -> Result<PathBuf, String> {
 
 fn materialize_map_node(
     mut node: TreeNode,
-    home: &Path,
+    rule_index: &HashMap<PathBuf, &'static str>,
     root: &Path,
     snapshot_id: &str,
     next_node: &mut u64,
     nodes: &mut BTreeMap<String, MapNodeInternal>,
-) -> TreeNode {
-    node.children = node
-        .children
-        .into_iter()
-        .map(|child| materialize_map_node(child, home, root, snapshot_id, next_node, nodes))
-        .collect();
+    cancel: &AtomicBool,
+) -> Result<TreeNode, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("tree scan cancelled".into());
+    }
+    let mut children = Vec::with_capacity(node.children.len());
+    for child in node.children {
+        children.push(materialize_map_node(
+            child,
+            rule_index,
+            root,
+            snapshot_id,
+            next_node,
+            nodes,
+            cancel,
+        )?);
+    }
+    node.children = children;
     // Every display node needs an identity for React selection. Synthetic and
     // unavailable nodes deliberately receive an ID that is never registered
     // as a Finder-reveal capability.
@@ -6432,19 +7037,19 @@ fn materialize_map_node(
     node.id = id.clone();
     node.can_reveal = false;
     if node.name.starts_with('…') {
-        return node;
+        return Ok(node);
     }
     let Ok((canonical_path, meta)) = safe_metadata(Path::new(&node.path)) else {
-        return node;
+        return Ok(node);
     };
     if !canonical_path.starts_with(root) {
-        return node;
+        return Ok(node);
     }
     let identity = match file_identity_from_path(&canonical_path, &meta) {
         Ok(identity) => identity,
-        Err(_) => return node,
+        Err(_) => return Ok(node),
     };
-    node.cleanup_rule_id = rules::exact_rule_for_path(&canonical_path, home).map(str::to_string);
+    node.cleanup_rule_id = rule_index.get(&canonical_path).copied().map(str::to_string);
     node.can_reveal = true;
     nodes.insert(
         id,
@@ -6453,9 +7058,10 @@ fn materialize_map_node(
             identity,
         },
     );
-    node
+    Ok(node)
 }
 
+#[cfg(test)]
 fn create_map_snapshot(
     tree: TreeNode,
     home: &Path,
@@ -6463,15 +7069,40 @@ fn create_map_snapshot(
     snapshot_id: String,
     stats: TreeTraversalStats,
 ) -> (MapSnapshot, MapSnapshotInternal) {
+    let cancel = AtomicBool::new(false);
+    create_map_snapshot_with_cancel(tree, home, root, snapshot_id, stats, &cancel)
+        .expect("in-memory map snapshot cannot be cancelled")
+}
+
+fn create_map_snapshot_with_cancel(
+    tree: TreeNode,
+    home: &Path,
+    root: &Path,
+    snapshot_id: String,
+    stats: TreeTraversalStats,
+    cancel: &AtomicBool,
+) -> Result<(MapSnapshot, MapSnapshotInternal), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("tree scan cancelled".into());
+    }
+    let env = rules::default_env();
+    let rule_index = rules::exact_rule_index_with_env(home, &env);
     let mut nodes = BTreeMap::new();
     let mut next_node = 1;
-    let root_node =
-        materialize_map_node(tree, home, root, &snapshot_id, &mut next_node, &mut nodes);
+    let root_node = materialize_map_node(
+        tree,
+        &rule_index,
+        root,
+        &snapshot_id,
+        &mut next_node,
+        &mut nodes,
+        cancel,
+    )?;
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    (
+    Ok((
         MapSnapshot {
             id: snapshot_id,
             created_at,
@@ -6483,7 +7114,143 @@ fn create_map_snapshot(
             root: root.to_path_buf(),
             nodes,
         },
-    )
+    ))
+}
+
+fn map_cache_path(home: &Path) -> PathBuf {
+    app_data_dir(home).join("map-snapshot.json")
+}
+
+fn save_cached_map_snapshot(home: &Path, root: &Path, snapshot: &MapSnapshot) {
+    let cached = CachedMapSnapshot {
+        schema_version: MAP_CACHE_SCHEMA_VERSION,
+        root_path: root.to_string_lossy().to_string(),
+        snapshot: snapshot.clone(),
+    };
+    let _ = write_json_atomically(&map_cache_path(home), &cached);
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let link_meta = fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() || link_meta.len() > max_bytes {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn revalidate_cached_map_node(
+    node: &mut TreeNode,
+    root: &Path,
+    nodes: &mut BTreeMap<String, MapNodeInternal>,
+) {
+    if node.can_reveal {
+        node.can_reveal = false;
+        if !node.id.is_empty() && !node.name.starts_with('…') && !nodes.contains_key(&node.id) {
+            if let Ok((canonical_path, meta)) = safe_metadata(Path::new(&node.path)) {
+                if canonical_path.starts_with(root)
+                    && canonical_path.to_string_lossy() == node.path
+                    && meta.is_dir() == node.is_dir
+                {
+                    if let Ok(identity) = file_identity_from_path(&canonical_path, &meta) {
+                        nodes.insert(
+                            node.id.clone(),
+                            MapNodeInternal {
+                                canonical_path,
+                                identity,
+                            },
+                        );
+                        node.can_reveal = true;
+                    }
+                }
+            }
+        }
+    }
+    for child in &mut node.children {
+        revalidate_cached_map_node(child, root, nodes);
+    }
+}
+
+fn load_cached_map_snapshot(
+    home: &Path,
+    root: Option<&str>,
+    map_snapshots: &Mutex<BTreeMap<String, MapSnapshotInternal>>,
+    next_job: &AtomicU64,
+) -> Option<MapSnapshot> {
+    let expected_root = match root {
+        Some(raw) => resolve_map_root(raw, home).ok()?,
+        None => {
+            let prefs = load_preferences(home).preferences;
+            if prefs.remember_last_map_folder {
+                match prefs.last_map_folder {
+                    Some(last) => resolve_map_root(&last, home).ok()?,
+                    None => home.to_path_buf(),
+                }
+            } else {
+                home.to_path_buf()
+            }
+        }
+    };
+    let bytes = read_bounded_regular_file(&map_cache_path(home), MAX_MAP_CACHE_BYTES)?;
+    let mut cached = serde_json::from_slice::<CachedMapSnapshot>(&bytes).ok()?;
+    if cached.schema_version != MAP_CACHE_SCHEMA_VERSION || cached.snapshot.id.is_empty() {
+        return None;
+    }
+    if cached.root_path != expected_root.to_string_lossy()
+        || cached.snapshot.root.path != expected_root.to_string_lossy()
+    {
+        return None;
+    }
+    let mut nodes = BTreeMap::new();
+    revalidate_cached_map_node(&mut cached.snapshot.root, &expected_root, &mut nodes);
+    // Mint a fresh session-unique snapshot ID so a persisted ID such as
+    // `map-snapshot-tree-job-1` can never collide with a new live tree scan
+    // after `AppState.next_job` resets on restart.
+    let snapshot_id = format!(
+        "map-snapshot-cached-{}",
+        next_job.fetch_add(1, Ordering::Relaxed)
+    );
+    cached.snapshot.id = snapshot_id.clone();
+    let mut snapshots = map_snapshots.lock().ok()?;
+    snapshots.insert(
+        snapshot_id,
+        MapSnapshotInternal {
+            root: expected_root,
+            nodes,
+        },
+    );
+    Some(cached.snapshot)
+}
+
+#[tauri::command]
+async fn cached_map_snapshot(
+    state: tauri::State<'_, AppState>,
+    root: Option<String>,
+) -> Result<Option<MapSnapshot>, String> {
+    let home = state.home.clone();
+    let map_snapshots = state.map_snapshots.clone();
+    let next_job = state.next_job.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(load_cached_map_snapshot(
+            &home,
+            root.as_deref(),
+            &map_snapshots,
+            &next_job,
+        ))
+    })
+    .await
+    .map_err(|error| format!("cached map snapshot task failed: {error}"))?
 }
 
 fn resolve_map_node(
@@ -6522,6 +7289,8 @@ fn start_tree_scan(
         id: id.clone(),
         phase: "running".into(),
         visited_nodes: 0,
+        scanned_bytes: 0,
+        current_folder: None,
         message: "Building disk map".into(),
         snapshot: None,
         error: None,
@@ -6550,40 +7319,66 @@ fn start_tree_scan(
             min_size.unwrap_or(20 * 1024 * 1024),
             &cancel,
             &mut stats,
-            &mut |visited| {
+            &mut |update| {
                 if let Ok(mut jobs) = progress_jobs.lock() {
                     if let Some(job) = jobs.get_mut(&progress_id) {
-                        job.status.visited_nodes += visited;
-                        job.status.message =
-                            format!("Indexed {} filesystem nodes", job.status.visited_nodes);
+                        if job.status.phase == "running" {
+                            job.status.visited_nodes = update.visited_nodes;
+                            job.status.scanned_bytes = update.scanned_bytes;
+                            job.status.current_folder = update.current_folder.clone();
+                            job.status.message = match update.current_folder {
+                                Some(folder) => {
+                                    format!("Scanning {folder} ({} items)", update.visited_nodes)
+                                }
+                                None => {
+                                    format!("Indexed {} filesystem nodes", update.visited_nodes)
+                                }
+                            };
+                        }
                     }
                 }
             },
         );
         // Snapshot materialization touches the filesystem; never perform it
         // while status/cancel callers are waiting on the jobs mutex.
+        let mut inserted_snapshot_id = None;
         let result = match result {
             Ok(tree) if !cancel.load(Ordering::Relaxed) => {
                 let snapshot_id = format!("map-snapshot-{id}");
-                let (snapshot, internal) =
-                    create_map_snapshot(tree, &home, &canonical, snapshot_id.clone(), stats);
-                if cancel.load(Ordering::Relaxed) {
-                    Err("tree scan cancelled".into())
-                } else if let Ok(mut snapshots) = map_snapshots.lock() {
-                    snapshots.insert(snapshot_id, internal);
-                    Ok(snapshot)
-                } else {
-                    Err("map snapshot state unavailable".into())
+                match create_map_snapshot_with_cancel(
+                    tree,
+                    &home,
+                    &canonical,
+                    snapshot_id.clone(),
+                    stats,
+                    &cancel,
+                ) {
+                    Ok((snapshot, internal)) => match map_snapshots.lock() {
+                        Ok(mut snapshots) => {
+                            if cancel.load(Ordering::Relaxed) {
+                                Err("tree scan cancelled".into())
+                            } else {
+                                snapshots.insert(snapshot_id.clone(), internal);
+                                inserted_snapshot_id = Some(snapshot_id);
+                                Ok(snapshot)
+                            }
+                        }
+                        Err(_) => Err("map snapshot state unavailable".into()),
+                    },
+                    Err(error) => Err(error),
                 }
             }
             Ok(_) => Err("tree scan cancelled".into()),
             Err(_) if cancel.load(Ordering::Relaxed) => Err("tree scan cancelled".into()),
             Err(error) => Err(error),
         };
+        let mut orphan_snapshot_id = None;
+        let mut completed_snapshot = None;
         if let Ok(mut jobs) = jobs.lock() {
             if let Some(job) = jobs.get_mut(&id) {
                 let result =
                     if job.cancel.load(Ordering::Relaxed) || job.status.phase == "cancelling" {
+                        orphan_snapshot_id = inserted_snapshot_id.take();
                         Err("tree scan cancelled".into())
                     } else {
                         result
@@ -6591,20 +7386,32 @@ fn start_tree_scan(
                 match result {
                     Ok(snapshot) => {
                         job.status.phase = "completed".into();
+                        job.status.current_folder = None;
                         job.status.message =
                             format!("Indexed {} filesystem nodes", job.status.visited_nodes);
+                        completed_snapshot = Some(snapshot.clone());
                         job.status.snapshot = Some(snapshot);
                     }
                     Err(error) if error == "tree scan cancelled" => {
                         job.status.phase = "cancelled".into();
+                        job.status.current_folder = None;
                         job.status.message = "Disk map cancelled".into();
                     }
                     Err(error) => {
                         job.status.phase = "failed".into();
+                        job.status.current_folder = None;
                         job.status.error = Some(error);
                         job.status.message = "Disk map failed".into();
                     }
                 }
+            }
+        }
+        if let Some(snapshot) = completed_snapshot {
+            save_cached_map_snapshot(&home, &canonical, &snapshot);
+        }
+        if let Some(orphan_id) = orphan_snapshot_id {
+            if let Ok(mut snapshots) = map_snapshots.lock() {
+                snapshots.remove(&orphan_id);
             }
         }
     });
@@ -6757,6 +7564,36 @@ fn external_link_availability() -> Vec<ExternalLinkAvailability> {
         available: external_link_url(kind).is_some(),
     })
     .collect()
+}
+
+#[tauri::command]
+async fn open_activity_monitor() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("/usr/bin/open")
+                .args(["-b", "com.apple.ActivityMonitor"])
+                .status()
+                .map_err(|error| format!("Activity Monitor could not be opened: {error}"))?;
+            if !status.success() {
+                return Err("Activity Monitor could not be opened".into());
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("taskmgr.exe")
+                .spawn()
+                .map_err(|error| format!("Task Manager could not be opened: {error}"))?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Err("Activity Monitor is not available on this platform".into())
+        }
+    })
+    .await
+    .map_err(|error| format!("Activity Monitor task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -7105,7 +7942,7 @@ pub fn run() {
             tree_jobs: Arc::new(Mutex::new(BTreeMap::new())),
             map_snapshots: Arc::new(Mutex::new(BTreeMap::new())),
             active_run_id: Arc::new(Mutex::new(None)),
-            next_job: AtomicU64::new(1),
+            next_job: Arc::new(AtomicU64::new(1)),
         })
         .invoke_handler(tauri::generate_handler![
             default_roots,
@@ -7128,10 +7965,12 @@ pub fn run() {
             start_tree_scan,
             tree_job_status,
             cancel_tree_scan,
+            cached_map_snapshot,
             reveal_candidate,
             reveal_map_node,
             external_link_availability,
             open_external_link,
+            open_activity_monitor,
             entitlements,
             app_info,
             home_dir
@@ -7386,6 +8225,8 @@ mod tests {
         let mut candidate = fixture_candidate(path.clone(), "editors");
         candidate.owner = "Cursor".into();
         candidate.required_probe = ProbeRequirement::Owner;
+        candidate.size = 12_288;
+        candidate.size_known = true;
         let id = candidate.id.clone();
         let snapshot_id = snapshot_with_candidate(&mut state, candidate);
         let preflight =
@@ -7397,9 +8238,12 @@ mod tests {
         };
         let result = clean_engine_with_probe(&mut state, preflight.id, false, &busy).unwrap();
         assert!(result.deleted.is_empty());
+        assert_eq!(result.skipped.len(), 1);
         assert_eq!(result.outcomes[0].status, "skipped");
         assert_eq!(result.outcomes[0].reason_code, "owner_running");
         assert_eq!(result.outcomes[0].owner, "Cursor");
+        assert_eq!(result.outcomes[0].remaining, 12_288);
+        assert_eq!(result.outcomes[0].measurement, "scanEstimate");
         assert!(path.exists());
         fs::remove_dir_all(home).unwrap();
     }
@@ -7583,6 +8427,7 @@ mod tests {
             &mut candidates,
             &mut skipped,
             &cancelled,
+            &mut |_, _, _| {},
         )
         .unwrap();
         assert_eq!(candidates.len(), 1);
@@ -7695,6 +8540,9 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
         fs::remove_dir_all(external).unwrap();
     }
+    fn test_expected_disk_bytes(path: &Path) -> u64 {
+        entry_disk_bytes(&fs::symlink_metadata(path).unwrap())
+    }
     #[test]
     fn cancelled_scan_creates_no_snapshot() {
         let home = fixture();
@@ -7706,7 +8554,7 @@ mod tests {
             &[],
             Some(vec!["pkg".into()]),
             &cancelled,
-            |_, _, _| {},
+            |_| {},
         );
         assert!(outcome.is_err());
         assert!(state.snapshots.is_empty());
@@ -7716,7 +8564,8 @@ mod tests {
     fn disk_tree_uses_temp_fixture_and_can_cancel() {
         let root = fixture();
         fs::create_dir_all(root.join("a/b")).unwrap();
-        fs::write(root.join("a/b/data"), b"12345").unwrap();
+        let data = root.join("a/b/data");
+        fs::write(&data, b"12345").unwrap();
         let cancel = AtomicBool::new(false);
         let tree = build_node_with_progress(
             &root,
@@ -7728,7 +8577,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        assert_eq!(tree.size, 5);
+        assert_eq!(tree.size, test_expected_disk_bytes(&data));
         cancel.store(true, Ordering::Relaxed);
         assert!(build_node_with_progress(
             &root,
@@ -7768,7 +8617,7 @@ mod tests {
         let mut stats = TreeTraversalStats::default();
         let tree =
             build_node_with_progress(&root, 0, 4, 0, &cancel, &mut stats, &mut |_| {}).unwrap();
-        assert_eq!(tree.size, 5);
+        assert_eq!(tree.size, test_expected_disk_bytes(&root.join("available")));
         assert!(stats.skipped_nodes > 0);
 
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -7782,7 +8631,8 @@ mod tests {
             current = current.join("d");
             fs::create_dir_all(&current).unwrap();
         }
-        fs::write(current.join("payload"), b"123").unwrap();
+        let payload = current.join("payload");
+        fs::write(&payload, b"123").unwrap();
         let cancel = AtomicBool::new(false);
         let tree = build_node_with_progress(
             &root,
@@ -7794,20 +8644,23 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        assert_eq!(tree.size, 3);
+        assert_eq!(tree.size, test_expected_disk_bytes(&payload));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn aggregate_map_nodes_are_selectable_but_never_revealable() {
         let root = fixture();
-        fs::write(root.join("one"), b"1").unwrap();
-        fs::write(root.join("two"), b"2").unwrap();
+        let one = root.join("one");
+        let two = root.join("two");
+        fs::write(&one, [1u8; 4096]).unwrap();
+        fs::write(&two, [2u8; 4096]).unwrap();
+        let min_size = test_expected_disk_bytes(&one).max(test_expected_disk_bytes(&two)) + 1;
         let cancel = AtomicBool::new(false);
         let tree = build_node_with_progress(
             &root,
             0,
             2,
-            10,
+            min_size,
             &cancel,
             &mut TreeTraversalStats::default(),
             &mut |_| {},
@@ -7845,7 +8698,10 @@ mod tests {
             .unwrap();
         let mut candidates = BTreeMap::new();
         candidates.insert("parent".into(), fixture_candidate(cache.clone(), "pkg"));
-        candidates.insert("nested".into(), fixture_candidate(nested, "editors"));
+        candidates.insert(
+            "nested".into(),
+            fixture_candidate(nested.clone(), "editors"),
+        );
         let canonical_home = home.canonicalize().unwrap();
         let measurement_partial =
             assign_candidate_measurements(&mut candidates, &AtomicBool::new(false)).unwrap();
@@ -7856,7 +8712,14 @@ mod tests {
             &[],
             measurement_partial,
         );
-        assert_eq!(breakdown.measurement_kind, "logicalFallback");
+        assert_eq!(
+            breakdown.measurement_kind,
+            if cfg!(unix) {
+                "allocated"
+            } else {
+                "logicalFallback"
+            }
+        );
         assert!(!breakdown.is_partial);
         assert_eq!(breakdown.categories.len(), 1);
         assert_eq!(
@@ -7864,7 +8727,9 @@ mod tests {
             CleanupCategoryId::PackageCaches
         );
         assert_eq!(breakdown.categories[0].candidate_count, 1);
-        assert_eq!(breakdown.categories[0].measured_bytes, 12);
+        let expected_bytes = test_expected_disk_bytes(&cache.join("payload"))
+            + test_expected_disk_bytes(&nested.join("nested-payload"));
+        assert_eq!(breakdown.categories[0].measured_bytes, expected_bytes);
         fs::remove_dir_all(home).unwrap();
         fs::remove_dir_all(outside).unwrap();
     }
@@ -9629,6 +10494,7 @@ mod tests {
             &mut candidates,
             &mut skipped,
             &cancelled,
+            &mut |_, _, _| {},
         )
         .unwrap();
         assert_eq!(candidates.len(), 1);
@@ -10022,5 +10888,543 @@ mod tests {
         let c = candidates.values().next().unwrap();
         assert_eq!(c.required_probe, ProbeRequirement::None);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn lsof_sqlite_args_ands_uid_and_disables_command_truncation() {
+        let args = lsof_sqlite_args("501");
+        assert_eq!(
+            args,
+            ["-n", "-P", "-a", "+c", "0", "-u", "501", "-w", "-Fpc", "--"]
+        );
+        assert!(args.contains(&"-a"));
+        assert!(args.windows(2).any(|w| w == ["+c", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-u", "501"]));
+        assert_eq!(args.last(), Some(&"--"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safari_and_arc_ignore_background_bundle_services_only() {
+        let entries = parse_ps_output(
+            "501 10 /System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/PlugIns/SafariWidgetExtension.appex/Contents/MacOS/SafariWidgetExtension\n\
+             501 11 /Applications/Safari.app/Contents/XPCServices/com.apple.Safari.SandboxBroker.xpc/Contents/MacOS/com.apple.Safari.SandboxBroker\n\
+             501 12 /Applications/Safari.app/Contents/Library/LoginItems/Helper.app/Contents/MacOS/Helper\n\
+             501 13 /Applications/Safari.app/Contents/Frameworks/crashpad_handler\n\
+             501 14 /Applications/Safari.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt\n\
+             501 15 /Applications/Arc.app/Contents/Frameworks/Arc Helper.app/Contents/MacOS/Arc Helper\n",
+        );
+        assert_eq!(
+            owner_state_from_snapshot("Safari", &entries, 501),
+            ProbeState::Idle
+        );
+        assert!(matches!(
+            owner_state_from_snapshot("Arc", &entries, 501),
+            ProbeState::Busy(_)
+        ));
+        let safari_app = parse_ps_output("501 20 /Applications/Safari.app/Contents/MacOS/Safari\n");
+        assert!(matches!(
+            owner_state_from_snapshot("Safari", &safari_app, 501),
+            ProbeState::Busy(_)
+        ));
+        let safari_cryptex = parse_ps_output(
+            "501 21 /System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari\n",
+        );
+        assert!(matches!(
+            owner_state_from_snapshot("Safari", &safari_cryptex, 501),
+            ProbeState::Busy(_)
+        ));
+        let under_extensions_dir = parse_ps_output(
+            "501 22 /Users/tester/Extensions/Dia.app/Contents/Frameworks/ArcCore.framework/Helpers/Browser Helper (Aperitif Renderer).app/Contents/MacOS/Browser Helper (Aperitif Renderer)\n\
+             501 23 /Users/tester/PlugIns/Arc.app/Contents/Frameworks/ArcCore.framework/Helpers/Browser Helper.app/Contents/MacOS/Browser Helper\n",
+        );
+        assert!(matches!(
+            owner_state_from_snapshot("Dia", &under_extensions_dir, 501),
+            ProbeState::Busy(_)
+        ));
+        assert!(matches!(
+            owner_state_from_snapshot("Arc", &under_extensions_dir, 501),
+            ProbeState::Busy(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn playwright_matcher_ignores_standalone_chrome_for_testing() {
+        let standalone = parse_ps_output(
+            "501 30 /Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing\n\
+             501 31 /usr/local/bin/chrome-headless-shell\n",
+        );
+        assert_eq!(
+            owner_state_from_snapshot("Playwright", &standalone, 501),
+            ProbeState::Idle
+        );
+        let managed = parse_ps_output(
+            "501 32 /Users/tester/Library/Caches/ms-playwright/chromium-123/Google Chrome for Testing\n",
+        );
+        assert!(matches!(
+            owner_state_from_snapshot("Playwright", &managed, 501),
+            ProbeState::Busy(_)
+        ));
+    }
+
+    #[test]
+    fn recheck_reports_clean_not_found_and_rejects_already_consumed_preflight() {
+        let home = fixture();
+        let parent = home.join("nested");
+        fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("cache");
+        fs::write(&file, b"data").unwrap();
+        let mut state = engine(&home);
+        let mut candidate = fixture_candidate(file.clone(), "pkg");
+        candidate.size = 4_096;
+        let id = candidate.id.clone();
+        let snapshot_id = snapshot_with_candidate(&mut state, candidate.clone());
+        let preflight = create_preflight_with_probe(
+            &mut state,
+            snapshot_id.clone(),
+            vec![id.clone()],
+            &FakeProbe::idle(),
+        )
+        .unwrap();
+
+        fs::remove_dir_all(&parent).unwrap();
+        let evaluated = evaluate_preflight_candidates(
+            std::slice::from_ref(&candidate),
+            &state.home,
+            &state.exclusions,
+            &FakeProbe::idle(),
+        );
+        let requested = BTreeSet::from([id.clone()]);
+        let revision = state.exclusions.revision;
+        let rechecked = commit_recheck_preflight(
+            &mut state,
+            &preflight.id,
+            snapshot_id.clone(),
+            requested.clone(),
+            revision,
+            evaluated,
+        )
+        .unwrap();
+        assert_eq!(rechecked.entries.len(), 0);
+        assert_eq!(rechecked.blocked_entries.len(), 1);
+        assert_eq!(rechecked.blocked_entries[0].reason_code, "not_found");
+        assert!(!rechecked.blocked_entries[0].detail.contains("os error"));
+        assert!(!rechecked.blocked_entries[0]
+            .detail
+            .contains("metadata failed"));
+        assert!(!rechecked.blocked_entries[0]
+            .detail
+            .contains("canonicalize failed"));
+        assert_eq!(rechecked.blocked_total, 0);
+        assert_eq!(rechecked.requested_count, 1);
+        assert_eq!(rechecked.requested_total, 4_096);
+        assert!(!state.preflights.contains_key(&preflight.id));
+
+        // If `clean` concurrently consumed the preflight before commit, do not mint a new one.
+        let before_count = state.preflights.len();
+        state.preflights.remove(&rechecked.id);
+        let evaluated_again = evaluate_preflight_candidates(
+            std::slice::from_ref(&candidate),
+            &state.home,
+            &state.exclusions,
+            &FakeProbe::idle(),
+        );
+        let err = commit_recheck_preflight(
+            &mut state,
+            &rechecked.id,
+            snapshot_id,
+            requested,
+            revision,
+            evaluated_again,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, "preflight is unavailable or already used");
+        assert_eq!(state.preflights.len(), before_count - 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn preflight_blocked_entries_are_recorded_as_skipped_in_clean_result_and_totals() {
+        struct PerOwnerProbe;
+        impl SafetyProbe for PerOwnerProbe {
+            fn owner_state(&self, owner: &str) -> ProbeState {
+                if owner == "Cursor" {
+                    ProbeState::Busy(vec!["Cursor".into()])
+                } else {
+                    ProbeState::Idle
+                }
+            }
+            fn sqlite_state(&self, _candidate: &Path) -> ProbeState {
+                ProbeState::Idle
+            }
+        }
+        let home = fixture();
+        let allowed_path = home.join("allowed-cache");
+        let blocked_path = home.join("blocked-cache");
+        let missing_path = home.join("missing-cache");
+        let vanished_path = home.join("vanished-cache");
+        fs::write(&allowed_path, b"ok").unwrap();
+        fs::write(&blocked_path, b"busy").unwrap();
+        fs::write(&missing_path, b"gone-before-preflight").unwrap();
+        fs::write(&vanished_path, b"gone-before-clean").unwrap();
+        let mut state = engine(&home);
+        let mut allowed = fixture_candidate(allowed_path.clone(), "pkg");
+        allowed.id = "c-allowed".into();
+        allowed.owner = "npm".into();
+        allowed.size = 4_096;
+        allowed.size_known = true;
+        let mut blocked = fixture_candidate(blocked_path.clone(), "editors");
+        blocked.id = "c-blocked".into();
+        blocked.owner = "Cursor".into();
+        blocked.required_probe = ProbeRequirement::Owner;
+        blocked.size = 8_192;
+        blocked.size_known = true;
+        let mut missing = fixture_candidate(missing_path.clone(), "pkg");
+        missing.id = "c-missing".into();
+        missing.owner = "npm".into();
+        missing.size = 16_384;
+        missing.size_known = true;
+        let mut vanished = fixture_candidate(vanished_path.clone(), "pkg");
+        vanished.id = "c-vanished".into();
+        vanished.owner = "npm".into();
+        vanished.size = 2_048;
+        vanished.size_known = false;
+        let snapshot_id = "fixture-mixed".to_string();
+        allowed.snapshot_id = snapshot_id.clone();
+        blocked.snapshot_id = snapshot_id.clone();
+        missing.snapshot_id = snapshot_id.clone();
+        vanished.snapshot_id = snapshot_id.clone();
+        let blocked_canonical = blocked.canonical_path.to_string_lossy().to_string();
+        fs::remove_file(&missing_path).unwrap();
+        state.snapshots.insert(
+            snapshot_id.clone(),
+            SnapshotInternal {
+                candidates: BTreeMap::from([
+                    (allowed.id.clone(), allowed),
+                    (blocked.id.clone(), blocked),
+                    (missing.id.clone(), missing),
+                    (vanished.id.clone(), vanished),
+                ]),
+            },
+        );
+        let preflight = create_preflight_with_probe(
+            &mut state,
+            snapshot_id,
+            vec![
+                "c-allowed".into(),
+                "c-blocked".into(),
+                "c-missing".into(),
+                "c-vanished".into(),
+            ],
+            &PerOwnerProbe,
+        )
+        .unwrap();
+        assert_eq!(preflight.total, 6_144);
+        assert_eq!(preflight.blocked_total, 8_192);
+        assert_eq!(preflight.requested_total, 30_720);
+        assert_eq!(preflight.requested_count, 4);
+        assert_eq!(
+            preflight
+                .entries
+                .iter()
+                .find(|entry| entry.id == "c-allowed")
+                .unwrap()
+                .owner,
+            "npm"
+        );
+        let blocked_admission = preflight
+            .blocked_entries
+            .iter()
+            .find(|entry| entry.id == "c-blocked")
+            .unwrap();
+        assert_eq!(blocked_admission.size, 8_192);
+        assert!(blocked_admission.size_known);
+
+        fs::remove_file(&vanished_path).unwrap();
+        let result =
+            clean_engine_with_probe(&mut state, preflight.id, false, &PerOwnerProbe).unwrap();
+        assert_eq!(result.deleted.len(), 1);
+        assert_eq!(result.skipped, vec![blocked_canonical.clone()]);
+        assert!(!allowed_path.exists());
+        assert!(blocked_path.exists());
+        let skipped_outcome = result
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.id == "c-blocked")
+            .expect("blocked entry must be present in outcomes");
+        assert_eq!(skipped_outcome.status, "skipped");
+        assert_eq!(skipped_outcome.freed, 0);
+        assert_eq!(skipped_outcome.remaining, 8_192);
+        assert_eq!(skipped_outcome.measurement, "scanEstimate");
+        assert_eq!(skipped_outcome.reason_code, "owner_running");
+        assert_eq!(skipped_outcome.owner, "Cursor");
+        assert_eq!(skipped_outcome.path, blocked_canonical);
+        let missing_outcome = result
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.id == "c-missing")
+            .expect("preflight not_found entry must be present in outcomes");
+        assert_eq!(missing_outcome.status, "skipped");
+        assert_eq!(missing_outcome.reason_code, "not_found");
+        assert_eq!(missing_outcome.remaining, 0);
+        let vanished_outcome = result
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.id == "c-vanished")
+            .expect("runtime not_found entry must be present in outcomes");
+        assert_eq!(vanished_outcome.status, "skipped");
+        assert_eq!(vanished_outcome.reason_code, "not_found");
+        assert_eq!(vanished_outcome.remaining, 0);
+        assert_eq!(vanished_outcome.measurement, "unknown");
+        let history = load_run_history(&state.home);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].skipped, 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn scan_progress_reports_measuring_stage_and_populates_entry_owner() {
+        let home = fixture();
+        fs::create_dir_all(home.join(".npm/_cacache")).unwrap();
+        fs::write(home.join(".npm/_cacache/item"), b"payload").unwrap();
+        let mut state = engine(&home);
+        let cancelled = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let snapshot = scan_snapshot_with_progress(
+            &mut state,
+            &[],
+            Some(vec!["pkg".into()]),
+            &cancelled,
+            |event| events.push(event),
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| e.stage == "discovering"));
+        assert!(events.iter().any(|e| e.stage == "tools"));
+        assert!(events
+            .iter()
+            .any(|e| e.stage == "measuring" && e.total_items >= 1 && e.completed_items >= 1));
+        assert!(events.iter().any(|e| e.stage == "finalizing"));
+        let entry = &snapshot.categories[0].entries[0];
+        assert_eq!(entry.owner, "npm");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn map_cache_persists_reloads_and_revalidates_nodes() {
+        let home = fixture();
+        let canonical = home.canonicalize().unwrap();
+        let keep = canonical.join("keep.bin");
+        let gone = canonical.join("gone.bin");
+        let swap = canonical.join("swap.bin");
+        let sub = canonical.join("sub");
+        let other = canonical.join("other");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(&keep, [1u8; 4096]).unwrap();
+        fs::write(&gone, [2u8; 4096]).unwrap();
+        fs::write(&swap, [3u8; 4096]).unwrap();
+        fs::write(sub.join("deep.bin"), [4u8; 4096]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut stats = TreeTraversalStats::default();
+        let mut updates = Vec::new();
+        let tree = build_node_with_progress(&canonical, 0, 2, 0, &cancel, &mut stats, &mut |u| {
+            updates.push(u);
+        })
+        .unwrap();
+        assert!(updates
+            .iter()
+            .any(|u| u.current_folder.as_deref() == Some("sub")));
+        let last = updates.last().unwrap();
+        assert!(last.visited_nodes >= 6);
+        assert_eq!(last.scanned_bytes, tree.size);
+
+        cancel.store(true, Ordering::Relaxed);
+        assert!(create_map_snapshot_with_cancel(
+            tree.clone(),
+            &canonical,
+            &canonical,
+            "map-cancelled".into(),
+            TreeTraversalStats::default(),
+            &cancel,
+        )
+        .is_err());
+
+        let (snapshot, _) = create_map_snapshot(
+            tree,
+            &canonical,
+            &canonical,
+            "map-snapshot-tree-job-1".into(),
+            stats,
+        );
+        save_cached_map_snapshot(&canonical, &canonical, &snapshot);
+
+        fs::remove_file(&gone).unwrap();
+        fs::remove_file(&swap).unwrap();
+        fs::create_dir_all(&swap).unwrap();
+
+        let store = Mutex::new(BTreeMap::new());
+        let next_job = AtomicU64::new(1);
+        let reloaded = load_cached_map_snapshot(&canonical, None, &store, &next_job)
+            .expect("cached snapshot should load");
+        assert!(reloaded.id.starts_with("map-snapshot-cached-"));
+        assert_ne!(reloaded.id, "map-snapshot-tree-job-1");
+        let reloaded_again = load_cached_map_snapshot(&canonical, None, &store, &next_job)
+            .expect("second cached reload should succeed");
+        assert_ne!(reloaded_again.id, reloaded.id);
+        let keep_node = reloaded
+            .root
+            .children
+            .iter()
+            .find(|n| n.name == "keep.bin")
+            .unwrap();
+        let gone_node = reloaded
+            .root
+            .children
+            .iter()
+            .find(|n| n.name == "gone.bin")
+            .unwrap();
+        let swap_node = reloaded
+            .root
+            .children
+            .iter()
+            .find(|n| n.name == "swap.bin")
+            .unwrap();
+        assert!(keep_node.can_reveal);
+        assert!(!gone_node.can_reveal);
+        assert!(!swap_node.can_reveal);
+        {
+            let guard = store.lock().unwrap();
+            assert!(resolve_map_node(&guard, "map-snapshot-tree-job-1", &keep_node.id).is_err());
+            assert_eq!(
+                resolve_map_node(&guard, &reloaded.id, &keep_node.id).unwrap(),
+                keep
+            );
+            assert!(resolve_map_node(&guard, &reloaded.id, &gone_node.id).is_err());
+            assert!(resolve_map_node(&guard, &reloaded.id, &swap_node.id).is_err());
+        }
+
+        // Mismatched root returns None.
+        let other_str = other.to_string_lossy().to_string();
+        assert!(
+            load_cached_map_snapshot(&canonical, Some(&other_str), &store, &next_job).is_none()
+        );
+
+        // Remembered last map folder mismatch returns None when root is omitted.
+        let mut prefs = default_preferences();
+        prefs.remember_last_map_folder = true;
+        prefs.last_map_folder = Some(other_str);
+        persist_preferences(&canonical, &prefs).unwrap();
+        assert!(load_cached_map_snapshot(&canonical, None, &store, &next_job).is_none());
+
+        // Corrupt cache returns None.
+        fs::write(map_cache_path(&canonical), b"{not valid json").unwrap();
+        let canonical_str = canonical.to_string_lossy().to_string();
+        assert!(
+            load_cached_map_snapshot(&canonical, Some(&canonical_str), &store, &next_job).is_none()
+        );
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn nested_single_link_candidate_is_zeroed_without_double_counting() {
+        let home = fixture();
+        let parent = home.join("Library/Logs/Zed");
+        let nested_file = parent.join("Zed.log");
+        let nested_dir = parent.join("sub");
+        let nested_dir_file = nested_dir.join("child.log");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(&nested_file, [7u8; 4096]).unwrap();
+        fs::write(&nested_dir_file, [9u8; 8192]).unwrap();
+        let expected_total =
+            test_expected_disk_bytes(&nested_file) + test_expected_disk_bytes(&nested_dir_file);
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(
+            "parent".into(),
+            fixture_candidate(parent.clone(), "editors"),
+        );
+        candidates.insert(
+            "nested-file".into(),
+            fixture_candidate(nested_file, "maclogs"),
+        );
+        candidates.insert(
+            "nested-dir".into(),
+            fixture_candidate(nested_dir, "maclogs"),
+        );
+        assert!(!assign_candidate_measurements(&mut candidates, &AtomicBool::new(false)).unwrap());
+        assert_eq!(candidates["parent"].size, expected_total);
+        assert!(candidates["parent"].size_known);
+        assert_eq!(candidates["nested-file"].size, 0);
+        assert!(candidates["nested-file"].size_known);
+        assert_eq!(candidates["nested-dir"].size, 0);
+        assert!(candidates["nested-dir"].size_known);
+
+        let breakdown = cleanup_breakdown_snapshot(
+            "snap-overlap",
+            &home.canonicalize().unwrap(),
+            &candidates,
+            &[],
+            false,
+        );
+        assert_eq!(breakdown.categories.len(), 1);
+        assert_eq!(breakdown.categories[0].measured_bytes, expected_total);
+        #[cfg(not(windows))]
+        {
+            let old = SystemTime::now() - Duration::from_secs(rules::MAC_LOG_MIN_AGE_SECS + 3600);
+            let old_log = parent.join("Zed.log");
+            fs::File::options()
+                .write(true)
+                .open(&old_log)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            assert!(!rules::paths_for("maclogs", &home).contains(&old_log));
+            assert!(rules::paths_for("editors", &home).contains(&parent));
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn review_dev_owner_mappings_and_title() {
+        let home = Path::new("/Users/tester");
+        let rule = rule_for_id("review_dev").unwrap();
+        assert_eq!(rule.title, "Data to review manually");
+        let cases = [
+            (
+                "Library/Application Support/Google/DriveFS/12345/content_cache",
+                "Google Drive",
+            ),
+            (
+                "Library/Application Support/MobileSync/Backup",
+                "iPhone / iPad",
+            ),
+            ("Library/Developer/Xcode/Archives", "Xcode"),
+            (
+                "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+                "Docker",
+            ),
+            (".orbstack/data/data.img", "OrbStack"),
+            (".colima/_lima", "Colima"),
+            (".android/avd", "Android Studio"),
+            (
+                "Library/Application Support/Claude/vm_bundles",
+                "Claude Desktop",
+            ),
+            ("Library/Application Support/Unknown/blob", "Developer data"),
+        ];
+        for (rel, expected) in cases {
+            assert_eq!(
+                candidate_owner(rule, &home.join(rel), home),
+                expected,
+                "unexpected owner for {rel}"
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! project artifact by folder name: every returned path is a cache leaf below
 //! a known application/tool location (or a user-configured tool cache env var).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -125,7 +125,7 @@ impl RuleEnv {
     }
 }
 
-fn default_env() -> RuleEnv {
+pub fn default_env() -> RuleEnv {
     #[cfg(test)]
     {
         RuleEnv::empty()
@@ -453,8 +453,23 @@ pub(crate) fn windows_paths_for_locations(
 /// Returns a rule only for an exact, existing cache root owned by that rule.
 /// This intentionally does not infer cleanup eligibility from a folder name or
 /// from a descendant path: map coloring must not become delete authority.
+#[cfg(test)]
 pub fn exact_rule_for_path(path: &Path, home: &Path) -> Option<&'static str> {
     exact_rule_for_path_with_env(path, home, &default_env())
+}
+
+/// Precomputes canonical path -> owning rule ID once per snapshot so treemap
+/// materialization stays O(N + R) instead of O(N * R * FS).
+pub fn exact_rule_index_with_env(home: &Path, env: &RuleEnv) -> HashMap<PathBuf, &'static str> {
+    let mut index = HashMap::new();
+    for &rule_id in ALL_RULE_IDS {
+        for candidate in paths_for_with_env(rule_id, home, env).paths {
+            if let Ok(canonical) = candidate.canonicalize() {
+                index.entry(canonical).or_insert(rule_id);
+            }
+        }
+    }
+    index
 }
 
 pub fn exact_rule_for_path_with_env(
@@ -955,9 +970,10 @@ fn is_older_than(meta: &fs::Metadata, min_age: Duration) -> bool {
 }
 
 /// macOS user-level logs and thumbnails. Removes only individual log files
-/// older than 24 hours (never whole app log directories, `CrashReporter`, or
-/// `Library/Logs/Claude`). `DiagnosticReports` and `shared-pasteboard` are
-/// surfaced separately as YELLOW (review-only) by the engine.
+/// older than 24 hours (never whole app log directories, `CrashReporter`,
+/// `Library/Logs/Claude`, or `Library/Logs/Zed`, which `editors` owns).
+/// `DiagnosticReports` and `shared-pasteboard` are surfaced separately as
+/// YELLOW (review-only) by the engine.
 #[cfg(not(windows))]
 fn mac_system_paths(home: &Path, denied: &mut Vec<PathBuf>) -> Vec<PathBuf> {
     let mut paths = vec![
@@ -986,7 +1002,7 @@ fn mac_system_paths(home: &Path, denied: &mut Vec<PathBuf>) -> Vec<PathBuf> {
         let name = name.to_string_lossy();
         if matches!(
             &*name,
-            "DiagnosticReports" | "Claude" | "CrashReporter" | "CoreTelephony"
+            "DiagnosticReports" | "Claude" | "CrashReporter" | "CoreTelephony" | "Zed"
         ) || name.starts_with('.')
         {
             continue;
