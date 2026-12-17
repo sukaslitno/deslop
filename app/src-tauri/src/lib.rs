@@ -774,8 +774,42 @@ fn make_entry_writable(path: &Path, meta: &fs::Metadata) {
     }
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_directory_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 && is_symlink_or_reparse(meta)
+}
+
+fn unlink_leaf(path: &Path) -> Result<(), io::Error> {
+    // On Windows, NTFS directory junctions and directory symlinks are reparse
+    // points with FILE_ATTRIBUTE_DIRECTORY: `remove_file` returns AccessDenied,
+    // while `remove_dir` removes only the link itself without touching its target.
+    #[cfg(windows)]
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if is_windows_directory_link(&meta) {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
 fn remove_leaf_best_effort(path: &Path) -> Result<(), io::Error> {
-    match fs::remove_file(path) {
+    match unlink_leaf(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => {
@@ -786,7 +820,7 @@ fn remove_leaf_best_effort(path: &Path) -> Result<(), io::Error> {
                         make_entry_writable(parent, &parent_meta);
                     }
                 }
-                match fs::remove_file(path) {
+                match unlink_leaf(path) {
                     Ok(()) => return Ok(()),
                     Err(retry) if retry.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(retry) => return Err(retry),
@@ -825,8 +859,9 @@ fn remove_authorized_candidate(path: &Path, is_dir: bool) -> Result<(), io::Erro
                         continue;
                     }
                 };
-                // Never descend into a symbolic link; unlink only the link itself.
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                // Never descend into a symbolic link or Windows reparse point;
+                // unlink only the link itself.
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
                     if let Err(err) = remove_leaf_best_effort(&dir) {
                         record_err(&dir, err);
                     }
@@ -9026,10 +9061,22 @@ mod tests {
         let mut state = engine(&home);
         let snapshot = scan_snapshot(&mut state, &[], Some(vec!["pkg".into()]));
         let candidate = snapshot.categories[0].entries[0].id.clone();
-        let preflight = create_preflight(&mut state, snapshot.id, vec![candidate]).unwrap();
+        let preflight = create_preflight_with_probe(
+            &mut state,
+            snapshot.id,
+            vec![candidate],
+            &FakeProbe::idle(),
+        )
+        .unwrap();
         let result =
             clean_engine_with_probe(&mut state, preflight.id, false, &FakeProbe::idle()).unwrap();
-        assert_eq!(result.deleted.len(), 1);
+        assert_eq!(
+            result.deleted.len(),
+            1,
+            "errors={:?} skipped={:?}",
+            result.errors,
+            result.skipped
+        );
         assert_eq!(fs::read(outside.join("valuable")).unwrap(), b"keep");
         fs::remove_dir_all(home).unwrap();
         fs::remove_dir_all(outside).unwrap();
