@@ -13,17 +13,26 @@ export function Toast({ className, children, variant = "success", ...props }: To
   return (
     <div
       className={cn(
-        "vc-corner-smooth flex h-16 w-fit max-w-full items-center gap-[var(--vc-gap-8)] overflow-hidden rounded-[var(--vc-radius-16)] px-[var(--vc-gap-24)] py-[var(--vc-gap-8)]",
+        "vc-corner-smooth flex min-h-12 w-fit max-w-[min(560px,calc(100vw-3rem))] items-center gap-[var(--vc-gap-8)] rounded-[var(--vc-radius-16)] px-[var(--vc-gap-24)] py-3",
         success
           ? "bg-[var(--vc-success-foreground)] text-[var(--vc-success)]"
-          : "bg-[var(--vc-danger-foreground)] text-[var(--vc-danger)]",
+          : "bg-[var(--vc-danger-foreground)] text-[var(--vc-text-primary)]",
         className,
       )}
       role={success ? "status" : "alert"}
       {...props}
     >
-      <Icon aria-hidden className="size-6" name={success ? "check24" : "x24"} />
-      <span className="text-style-heading min-w-0 truncate font-medium tracking-[-0.02em]">{children}</span>
+      <Icon
+        aria-hidden
+        className={cn("size-6 shrink-0", success ? "text-[var(--vc-success)]" : "text-[var(--vc-danger)]")}
+        name={success ? "check24" : "x24"}
+      />
+      <span
+        className="text-style-body min-w-0 break-words font-medium tracking-[-0.02em]"
+        style={{ lineHeight: "var(--vc-leading-caption)" }}
+      >
+        {children}
+      </span>
     </div>
   );
 }

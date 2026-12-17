@@ -1,5 +1,3 @@
-import { motion } from "framer-motion";
-
 import { cn } from "@/lib/utils";
 
 type OrbitingCirclesProps = {
@@ -7,6 +5,7 @@ type OrbitingCirclesProps = {
   size?: number;
   /** Announces the ongoing operation to assistive technology when supplied. */
   label?: string;
+  tone?: "neutral" | "aqua";
   className?: string;
 };
 
@@ -14,10 +13,13 @@ type OrbitingCirclesProps = {
 export function OrbitingCircles({
   size = 48,
   label,
+  tone = "neutral",
   className,
 }: OrbitingCirclesProps) {
   const centerSize = size * 0.25;
   const orbitSize = size / 6;
+  const centerToneClass = tone === "aqua" ? "bg-[var(--vc-color-aqua)]" : "bg-[var(--vc-text-primary)]";
+  const orbitToneClass = tone === "aqua" ? "bg-[var(--vc-color-aqua)]/70" : "bg-[var(--vc-text-secondary)]";
 
   return (
     <div
@@ -29,25 +31,20 @@ export function OrbitingCircles({
     >
       {label && <span className="sr-only">{label}</span>}
       <div
-        className="rounded-full bg-[var(--vc-text-primary)]"
+        className={cn("rounded-full", centerToneClass)}
         style={{ width: centerSize, height: centerSize }}
       />
-      {[1, -1].map((direction) => (
-        <motion.div
-          key={direction}
-          className="absolute inset-0"
-          animate={{ rotate: direction * 360 }}
-          transition={{ duration: 2, repeat: Infinity, ease: "linear" }}
-        >
+      {(["vc-orbit-cw", "vc-orbit-ccw"] as const).map((orbitClass) => (
+        <div key={orbitClass} className={cn("absolute inset-0", orbitClass)}>
           <div
-            className="absolute top-0 left-1/2 rounded-full bg-[var(--vc-text-secondary)]"
+            className={cn("absolute top-0 left-1/2 rounded-full", orbitToneClass)}
             style={{
               width: orbitSize,
               height: orbitSize,
               marginLeft: -orbitSize / 2,
             }}
           />
-        </motion.div>
+        </div>
       ))}
     </div>
   );
