@@ -34,6 +34,8 @@ export type DiskStatsProps = Omit<HTMLAttributes<HTMLElement>, "children"> & {
   usedPercentage?: number;
   segments?: readonly DiskStatsSegment[];
   lastScanLabel?: ReactNode;
+  segmentsAriaLabel?: string;
+  legendAriaLabel?: string;
 };
 
 function percentage(value: number) {
@@ -49,7 +51,9 @@ export function DiskStats({
   className,
   computerName,
   lastScanLabel,
+  legendAriaLabel = "Cache categories",
   segments,
+  segmentsAriaLabel = "Disk capacity segments",
   state = "empty",
   usedLabel,
   usedPercentage,
@@ -62,8 +66,8 @@ export function DiskStats({
     <section
       aria-label="Disk statistics"
       className={cn(
-        "vc-corner-smooth flex w-full max-w-[974px] flex-col items-start gap-[var(--vc-gap-16)] overflow-hidden rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)]",
-        state === "empty" && "h-32 p-[var(--vc-gap-24)]",
+        "vc-corner-smooth flex w-full flex-col items-start gap-[var(--vc-gap-16)] overflow-hidden rounded-[var(--vc-radius-24)] bg-[var(--vc-surface-foreground)]",
+        state === "empty" && "h-32 shrink-0 p-[var(--vc-gap-24)]",
         state === "results" && "min-h-40 shrink-0 p-[var(--vc-gap-24)]",
         state === "compact" && "p-[var(--vc-gap-16)]",
         className,
@@ -94,27 +98,27 @@ export function DiskStats({
 
       {showTrack ? (
         <div
-          aria-label="Disk capacity segments"
+          aria-label={segmentsAriaLabel}
           className="vc-corner-smooth flex h-4 w-full items-start gap-[var(--vc-gap-2)] overflow-hidden rounded-[var(--vc-radius-16)] bg-[var(--vc-surface-background)] p-[var(--vc-gap-2)]"
           role="img"
         >
           <span
-            className="vc-corner-smooth h-3 shrink-0 rounded-[var(--vc-radius-full)] bg-[var(--vc-surface-active)]"
-            style={{ width: `${percentage(usedPercentage)}%` }}
+            className="vc-corner-smooth h-3 min-w-0 max-w-full grow-0 shrink rounded-[var(--vc-radius-full)] bg-[var(--vc-surface-active)]"
+            style={{ flexBasis: `${percentage(usedPercentage)}%` }}
           />
           {showResults ? segments?.map((segment) => (
             <span
               aria-label={`${segment.label}`}
-              className={cn("vc-corner-smooth h-3 shrink-0 rounded-[var(--vc-radius-full)]", segmentToneClasses[segment.tone])}
+              className={cn("vc-corner-smooth h-3 min-w-0 max-w-full grow-0 shrink rounded-[var(--vc-radius-full)]", segmentToneClasses[segment.tone])}
               key={segment.id}
-              style={{ width: `${percentage(segment.percentage)}%` }}
+              style={{ flexBasis: `${percentage(segment.percentage)}%` }}
             />
           )) : null}
         </div>
       ) : null}
 
       {showResults ? (
-        <ul aria-label="Cache categories" className="flex w-full flex-wrap items-start gap-x-[var(--vc-gap-16)] gap-y-[var(--vc-gap-4)]">
+        <ul aria-label={legendAriaLabel} className="flex w-full flex-wrap items-start gap-x-[var(--vc-gap-16)] gap-y-[var(--vc-gap-4)]">
           {segments?.map((segment) => (
             <li className="flex items-center gap-[var(--vc-gap-4)] text-style-caption whitespace-nowrap tracking-[-0.02em] text-[var(--vc-text-secondary)]" key={segment.id}>
               <span aria-hidden className={cn("vc-corner-smooth size-4 rounded-[var(--vc-radius-full)]", segmentToneClasses[segment.tone])} />

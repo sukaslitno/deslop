@@ -48,10 +48,31 @@
   }
 }
 
+@keyframes vc-orbit-cw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes vc-orbit-ccw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
 @layer utilities {
-  .font-numeric,
-  .tabular-nums {
+  .font-numeric {
     font-family: var(--vc-font-numeric);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
 
@@ -90,5 +111,20 @@
     font-family: var(--vc-font-numeric);
     font-size: var(--vc-text-numeric-small);
     line-height: var(--vc-leading-auto);
+  }
+
+  .vc-orbit-cw {
+    animation: vc-orbit-cw 2s linear infinite;
+  }
+
+  .vc-orbit-ccw {
+    animation: vc-orbit-ccw 2s linear infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .vc-orbit-cw,
+    .vc-orbit-ccw {
+      animation-play-state: paused;
+    }
   }
 }

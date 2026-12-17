@@ -1,6 +1,8 @@
 # Publish only the application, its runtime assets, documentation, and CI.
 /*
 !/.gitignore
+!/AGENTS.md
+!/CLAUDE.md
 !/README.md
 !/LICENSE
 !/deslop icon.png
