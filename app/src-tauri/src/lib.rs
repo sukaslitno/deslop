@@ -14,7 +14,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(unix)]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const POLICY_FINGERPRINT: &str = "2026-12-17-snapshot-v4";
@@ -957,8 +959,16 @@ fn io_validation_error(stage: &str, error: &io::Error) -> ValidationError {
 
 fn safe_metadata_typed(path: &Path) -> Result<(PathBuf, fs::Metadata), ValidationError> {
     #[cfg(windows)]
-    windows_path_safety(path)
-        .map_err(|detail| ValidationError::new("identity_or_scope_changed", detail))?;
+    windows_path_safety(path).map_err(|detail| {
+        if detail == "file attributes are unavailable" {
+            if let Err(error) = fs::symlink_metadata(path) {
+                if error.kind() == io::ErrorKind::NotFound {
+                    return io_validation_error("metadata failed", &error);
+                }
+            }
+        }
+        ValidationError::new("identity_or_scope_changed", detail)
+    })?;
     let link =
         fs::symlink_metadata(path).map_err(|e| io_validation_error("metadata failed", &e))?;
     if link.file_type().is_symlink() {
@@ -3789,7 +3799,7 @@ fn process_matchers_for_owner(owner: &str) -> Vec<OwnerMatcher> {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 fn process_names_for_owner(owner: &str) -> Vec<&'static str> {
     process_matchers_for_owner(owner)
         .into_iter()
@@ -9017,7 +9027,8 @@ mod tests {
         let snapshot = scan_snapshot(&mut state, &[], Some(vec!["pkg".into()]));
         let candidate = snapshot.categories[0].entries[0].id.clone();
         let preflight = create_preflight(&mut state, snapshot.id, vec![candidate]).unwrap();
-        let result = clean_engine(&mut state, preflight.id, false).unwrap();
+        let result =
+            clean_engine_with_probe(&mut state, preflight.id, false, &FakeProbe::idle()).unwrap();
         assert_eq!(result.deleted.len(), 1);
         assert_eq!(fs::read(outside.join("valuable")).unwrap(), b"keep");
         fs::remove_dir_all(home).unwrap();
@@ -11334,7 +11345,7 @@ mod tests {
     #[test]
     fn nested_single_link_candidate_is_zeroed_without_double_counting() {
         let home = fixture();
-        let parent = home.join("Library/Logs/Zed");
+        let parent = home.join("Library").join("Logs").join("Zed");
         let nested_file = parent.join("Zed.log");
         let nested_dir = parent.join("sub");
         let nested_dir_file = nested_dir.join("child.log");
