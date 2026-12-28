@@ -1,0 +1,21 @@
+/// Backend QA, `pkg/verify` property test suite, live macOS `TempDir` E2E integration tests,
+/// and strictly read-only performance benchmark harness for Deslop (`DESLOP-59`).
+namespace deslop_qa
+
+/// Formats a nanosecond duration as milliseconds with two decimal digits (`"12.34 ms"`).
+pub fn format_ns_as_ms(ns: u64) -> str {
+    let whole_ms = ns / 1_000_000u64
+    let frac_hundredths = (ns % 1_000_000u64) / 10_000u64
+    if frac_hundredths < 10u64 {
+        "$whole_ms.0$frac_hundredths ms"
+    } else {
+        "$whole_ms.$frac_hundredths ms"
+    }
+}
+
+/// Formats a nanosecond duration as microseconds with one decimal digit (`"42.5 us"`).
+pub fn format_ns_as_us(ns: u64) -> str {
+    let whole_us = ns / 1_000u64
+    let frac_tenths = (ns % 1_000u64) / 100u64
+    "$whole_us.$frac_tenths us"
+}

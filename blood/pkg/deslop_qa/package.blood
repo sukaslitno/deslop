@@ -1,0 +1,21 @@
+/// End-to-end backend QA, property tests (`pkg/verify`), live macOS `TempDir` integration tests,
+/// and read-only benchmark harness covering `deslop_model`, `deslop_platform`, `deslop_rules`,
+/// `deslop_engine`, and `deslop_map`.
+Package {
+    name: "deslop_qa"
+    caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "deslop_model" },
+        Dep { name: "deslop_platform", caps: [.Fs, .Process, .Env, .Clock], allow_ffi: true },
+        Dep { name: "deslop_rules", caps: [.Fs, .Env] },
+        Dep { name: "deslop_engine", caps: [.Fs, .Env, .Clock, .Random, .Scheduler] },
+        Dep { name: "deslop_map", caps: [.Fs, .Env, .Clock, .Random, .Scheduler] },
+        Dep { name: "deslop_schedule", caps: [.Fs, .Env, .Clock, .Random, .Scheduler] },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}

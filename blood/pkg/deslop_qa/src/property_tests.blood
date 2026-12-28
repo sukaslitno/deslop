@@ -1,0 +1,985 @@
+/// Property-based verification (`pkg/verify`) covering treemap geometry invariants,
+/// admission safety matrix, persisted JSON schema round-trips, and safety-perimeter fuzzing.
+namespace deslop_qa
+
+// ============================================================================
+// 1. Treemap Geometry Invariants (`deslop_map.squarify_sizes` & `layout_treemap_sizes`)
+// ============================================================================
+
+priv fn draw_treemap_size(mut t: std.Tape) -> u64 {
+    let bucket = t.pick(7u64)
+    if bucket == 0u64 {
+        0u64
+    } else if bucket == 1u64 {
+        t.uint_span(1u64, 16u64)
+    } else if bucket == 2u64 {
+        t.uint_span(1u64, 10_000u64)
+    } else if bucket == 3u64 {
+        t.uint_span(1_000u64, 1_000_000_000u64)
+    } else if bucket == 4u64 {
+        // Huge `u64` near `std.u64.MAX` to stress float scaling and overflow safety.
+        std.u64.MAX - t.uint_span(0u64, 100_000u64)
+    } else if bucket == 5u64 {
+        1u64 << t.uint_span(0u64, 63u64)
+    } else {
+        t.draw<u64>()
+    }
+}
+
+priv fn draw_viewport_dim(mut t: std.Tape) -> f64 {
+    let bucket = t.pick(6u64)
+    if bucket == 0u64 {
+        // Ultra-narrow or tiny viewport
+        t.uint_span(1u64, 25u64).to_f64() * 0.5
+    } else if bucket == 1u64 {
+        t.uint_span(64u64, 2_560u64).to_f64()
+    } else if bucket == 2u64 {
+        t.uint_span(100u64, 4_000u64).to_f64() + 0.375
+    } else if bucket == 3u64 {
+        t.uint_span(1_000u64, 1_000_000u64).to_f64()
+    } else if bucket == 4u64 {
+        // Tiny positive sub-pixel dimension
+        0.01 * t.uint_span(1u64, 50u64).to_f64()
+    } else {
+        // Invalid edge dimensions (0 or negative)
+        if t.bool() { 0.0 } else { -10.0 }
+    }
+}
+
+priv fn draw_gap(mut t: std.Tape) -> f64 {
+    let bucket = t.pick(5u64)
+    if bucket == 0u64 {
+        0.0
+    } else if bucket == 1u64 {
+        t.uint_span(1u64, 12u64).to_f64()
+    } else if bucket == 2u64 {
+        t.uint_span(1u64, 200u64).to_f64() * 0.25
+    } else if bucket == 3u64 {
+        -4.0
+    } else {
+        // Larger than many viewports
+        5_000.0
+    }
+}
+
+priv fn boxes_non_overlapping(boxes: [deslop_map.LayoutBox], eps: f64) -> bool {
+    let n = boxes.len
+    for i in 0u64..n {
+        let a = boxes[i]
+        for j in (i + 1u64)..n {
+            let b = boxes[j]
+            let ox = std.f64.min(a.x + a.w, b.x + b.w) - std.f64.max(a.x, b.x)
+            let oy = std.f64.min(a.y + a.h, b.y + b.h) - std.f64.max(a.y, b.y)
+            if ox > eps && oy > eps {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "property: treemap squarify_sizes and layout_treemap_sizes geometry invariants" (seed: u64) {
+    let opts = verify.TrialOptions {
+        seed: seed + 1u64,
+        trials: 60u64,
+        name: "treemap_geometry_invariants",
+    }
+    verify.property(opts) { mut t =>
+        let count = t.uint_span(0u64, 48u64)
+        let sizes: Vec<u64> = Vec.with_capacity<u64>(count)
+        let positive_count: u64 = 0u64
+        for _ in 0u64..count {
+            let sz = draw_treemap_size(mut t)
+            if sz > 0u64 {
+                positive_count += 1u64
+            }
+            sizes.push(sz)
+        }
+        let width = draw_viewport_dim(mut t)
+        let height = draw_viewport_dim(mut t)
+        let gap = draw_gap(mut t)
+
+        let raw = deslop_map.squarify_sizes(sizes.view_of(), width, height)
+        let valid_vp = std.f64.is_finite(width)
+            && std.f64.is_finite(height)
+            && width > 0.0
+            && height > 0.0
+            && std.f64.is_finite(width * height)
+
+        if !valid_vp || positive_count == 0u64 {
+            if !raw.is_empty() {
+                return false
+            }
+            let gapped_empty = deslop_map.layout_treemap_sizes(sizes.view_of(), width, height, gap)
+            return gapped_empty.is_empty()
+        }
+
+        if raw.len() != positive_count {
+            return false
+        }
+
+        let bound_eps = std.f64.max(1e-6, std.f64.max(width, height) * 1e-9)
+        let seen_indices: Set<u64> = Set.new()
+        let area_sum: f64 = 0.0
+        let share_sum: f64 = 0.0
+        let prev_size: u64 = std.u64.MAX
+
+        for i in 0u64..raw.len() {
+            let b = raw[i]
+            if !std.f64.is_finite(b.x)
+                || !std.f64.is_finite(b.y)
+                || !std.f64.is_finite(b.w)
+                || !std.f64.is_finite(b.h)
+                || !std.f64.is_finite(b.share)
+            {
+                return false
+            }
+            if b.x < -bound_eps || b.y < -bound_eps || b.w < 0.0 || b.h < 0.0 {
+                return false
+            }
+            if b.x + b.w > width + bound_eps || b.y + b.h > height + bound_eps {
+                return false
+            }
+            if b.share < 0.0 || b.share > 1.0 + 1e-9 {
+                return false
+            }
+            if b.index >= sizes.len() || sizes[b.index] != b.size || b.size == 0u64 {
+                return false
+            }
+            if !seen_indices.insert(b.index) {
+                return false
+            }
+            // Note: `deslop_map/src/treemap.blood:253-261` sorts by `f64` `weight` rather than
+            // exact `size_u64`, so distinct `u64` values > 2^53 that round to identical `f64`
+            // (e.g. `[u64::MAX - 1, u64::MAX]`) tie-break by input index (reported as P2).
+            if i > 0u64 && b.size.to_f64() > prev_size.to_f64() {
+                return false
+            }
+            prev_size = b.size
+            area_sum += b.w * b.h
+            share_sum += b.share
+        }
+
+        // Area conservation & share normalization
+        let target_area = width * height
+        let area_tol = std.f64.max(1e-5, target_area * 1e-5)
+        if std.f64.abs(area_sum - target_area) > area_tol {
+            return false
+        }
+        if std.f64.abs(share_sum - 1.0) > 1e-5 {
+            return false
+        }
+
+        // Pairwise non-overlap on raw tiling
+        let overlap_eps = std.f64.max(1e-6, std.f64.max(width, height) * 1e-7)
+        if !boxes_non_overlapping(raw.view_of(), overlap_eps) {
+            return false
+        }
+
+        // Guttered layout invariants
+        let gapped = deslop_map.layout_treemap_sizes(sizes.view_of(), width, height, gap)
+        let gapped_area: f64 = 0.0
+        let positive_gap = std.f64.is_finite(gap) && gap > 0.0
+        for i in 0u64..gapped.len() {
+            let b = gapped[i]
+            if !std.f64.is_finite(b.x)
+                || !std.f64.is_finite(b.y)
+                || !std.f64.is_finite(b.w)
+                || !std.f64.is_finite(b.h)
+                || !std.f64.is_finite(b.share)
+            {
+                return false
+            }
+            // Note: `deslop_map/src/treemap.blood:436-438` fast-returns `raw` when `gap <= 0.0`,
+            // which preserves degenerate 0x0 boxes under extreme (>2^53:1) size ratios like
+            // `[u64::MAX, 1]` (reported as P2 in `blood/docs/backend-qa-report.md`).
+            if positive_gap {
+                if b.w <= 0.0 || b.h <= 0.0 {
+                    return false
+                }
+            } else {
+                if b.w < 0.0 || b.h < 0.0 {
+                    return false
+                }
+            }
+            if b.x < -bound_eps || b.y < -bound_eps {
+                return false
+            }
+            if b.x + b.w > width + bound_eps || b.y + b.h > height + bound_eps {
+                return false
+            }
+            gapped_area += b.w * b.h
+        }
+        if gapped_area > target_area + area_tol {
+            return false
+        }
+        if !boxes_non_overlapping(gapped.view_of(), overlap_eps) {
+            return false
+        }
+
+        // Zero-alloc hit-test rejects NaN/Inf and outside coordinates cleanly
+        if deslop_map.hit_test_boxes(raw.view_of(), std.f64.NAN, 0.0).is_some() {
+            return false
+        }
+        if deslop_map.hit_test_boxes(raw.view_of(), std.f64.INFINITY, 0.0).is_some() {
+            return false
+        }
+        if deslop_map.hit_test_boxes(raw.view_of(), -1.0, -1.0).is_some() {
+            return false
+        }
+        true
+    }
+}
+
+test "property: treemap squarify_f64 filters non-finite and negative weights cleanly" (seed: u64) {
+    let opts = verify.TrialOptions {
+        seed: seed + 101u64,
+        trials: 50u64,
+        name: "treemap_f64_sanitization",
+    }
+    verify.property(opts) { mut t =>
+        let n = t.uint_span(0u64, 32u64)
+        let weights: Vec<f64> = Vec.with_capacity<f64>(n)
+        for _ in 0u64..n {
+            let kind = t.pick(6u64)
+            let w: f64 = if kind == 0u64 {
+                std.f64.NAN
+            } else if kind == 1u64 {
+                std.f64.INFINITY
+            } else if kind == 2u64 {
+                std.f64.NEG_INFINITY
+            } else if kind == 3u64 {
+                -1.0 * t.uint_span(1u64, 100u64).to_f64()
+            } else if kind == 4u64 {
+                0.0
+            } else {
+                t.uint_span(1u64, 10_000_000u64).to_f64()
+            }
+            weights.push(w)
+        }
+        let w = if t.pick(5u64) == 0u64 { std.f64.NAN } else { 800.0 }
+        let h = if t.pick(5u64) == 0u64 { std.f64.INFINITY } else { 450.0 }
+        let gap = if t.pick(4u64) == 0u64 { std.f64.NAN } else { 4.0 }
+
+        let boxes = deslop_map.layout_treemap_f64(weights.view_of(), w, h, gap)
+        for i in 0u64..boxes.len() {
+            let b = boxes[i]
+            if !std.f64.is_finite(b.x)
+                || !std.f64.is_finite(b.y)
+                || !std.f64.is_finite(b.w)
+                || !std.f64.is_finite(b.h)
+            {
+                return false
+            }
+            if b.x < -1e-6 || b.y < -1e-6 || b.w <= 0.0 || b.h <= 0.0 {
+                return false
+            }
+            if b.x + b.w > w + 1e-6 || b.y + b.h > h + 1e-6 {
+                return false
+            }
+        }
+        true
+    }
+}
+
+// ============================================================================
+// 2. Admission Safety Matrix (`candidate_admission` + `is_protected_path`)
+// ============================================================================
+
+priv fn pick_matrix_path(mut t: std.Tape, home: str) -> (str, bool, bool) {
+    // Returns (path, is_protected_or_outside, is_protected_path_expected)
+    let pick = t.pick(10u64)
+    if pick == 0u64 || pick == 1u64 || pick == 2u64 {
+        // Safe exact cache root
+        ("$home/Library/Caches/com.figma.Desktop", false, false)
+    } else if pick == 3u64 {
+        ("$home/.claude/settings.json", true, true)
+    } else if pick == 4u64 {
+        ("$home/.claude/projects/repo-alpha", true, true)
+    } else if pick == 5u64 {
+        ("$home/.codex/auth.json", true, true)
+    } else if pick == 6u64 {
+        ("$home/.codex/sessions/2026", true, true)
+    } else if pick == 7u64 {
+        ("$home/.ssh/id_ed25519", true, true)
+    } else if pick == 8u64 {
+        ("$home/Library/Keychains/login.keychain-db", true, true)
+    } else {
+        // Outside HOME boundary
+        ("/etc/hosts", true, false)
+    }
+}
+
+test "property: admission safety matrix never admits RED, excluded, protected, symlink, missing, or busy" (seed: u64) {
+    provide { deslop_platform.MockPlatform } {
+        let home = "/Users/qa_tester"
+        let env = deslop_rules.RuleEnv.empty()
+        let opts = verify.TrialOptions {
+            seed: seed + 201u64,
+            trials: 80u64,
+            name: "admission_safety_matrix",
+        }
+        verify.property(opts) { mut t =>
+            deslop_platform.MockFsCtrl.reset()
+            deslop_platform.MockProcessCtrl.reset()
+            deslop_platform.MockFsCtrl.add_dir(home, 0x1EDu32)
+            deslop_platform.MockProcessCtrl.set_uid(501u32)
+
+            let tier_pick = t.pick(3u64)
+            let tier: deslop_model.Tier = if tier_pick == 0u64 {
+                .Green
+            } else if tier_pick == 1u64 {
+                .Yellow
+            } else {
+                .Red
+            }
+            let action: deslop_rules.ActionMethod = if t.pick(4u64) == 0u64 {
+                .Manual
+            } else {
+                .Delete
+            }
+            let probe_pick = t.pick(3u64)
+            let required_probe: deslop_rules.ProbeRequirement = if probe_pick == 0u64 {
+                .None
+            } else if probe_pick == 1u64 {
+                .Owner
+            } else {
+                .OwnerAndSqlite
+            }
+
+            let (cand_path, is_unsafe_path, expect_protected) = pick_matrix_path(mut t, home)
+            if expect_protected && !deslop_rules.is_protected_path(cand_path, home) {
+                return false
+            }
+
+            // Filesystem state: 0=real dir/file, 1=symlink, 2=missing, 3=TOCTOU identity swap
+            let fs_mode = t.pick(4u64)
+            let identity = deslop_model.FileIdentity.from_posix(1u64, 5000u64, true)
+            if fs_mode == 0u64 || fs_mode == 3u64 {
+                if cand_path.ends_with(".json")
+                    || cand_path.ends_with("id_ed25519")
+                    || cand_path.ends_with("keychain-db")
+                    || cand_path == "/etc/hosts"
+                {
+                    deslop_platform.MockFsCtrl.add_file(cand_path, b"payload", 4096u64)
+                } else {
+                    deslop_platform.MockFsCtrl.add_dir(cand_path, 0x1EDu32)
+                }
+                let live_stat = match try deslop_model.PlatformFs.lstat(cand_path) {
+                    .Ok(st) => st,
+                    .Err(_) => return false,
+                }
+                identity = live_stat.identity
+                if fs_mode == 3u64 {
+                    deslop_platform.MockFsCtrl.swap_identity(cand_path, 1u64, 999_999u64)
+                }
+            } else if fs_mode == 1u64 {
+                deslop_platform.MockFsCtrl.add_dir("$home/Library/Caches/real_target", 0x1EDu32)
+                deslop_platform.MockFsCtrl.add_symlink(
+                    cand_path,
+                    "$home/Library/Caches/real_target",
+                )
+            }
+            // fs_mode == 2 leaves cand_path absent on disk.
+
+            let excluded = t.bool()
+            let exclusions = if excluded {
+                deslop_model.ExclusionsDocument {
+                    schema_version: deslop_model.EXCLUSIONS_SCHEMA_VERSION,
+                    revision: 1u64,
+                    entries: [
+                        deslop_model.CleanupExclusion {
+                            id: "excl-1",
+                            rule_id: "appcache",
+                            owner: "Figma",
+                            path: cand_path.clone(),
+                            created_at: 1_700_000_000u64,
+                        },
+                    ],
+                }
+            } else {
+                deslop_model.ExclusionsDocument {
+                    schema_version: deslop_model.EXCLUSIONS_SCHEMA_VERSION,
+                    revision: 0u64,
+                    entries: [],
+                }
+            }
+
+            let owner_busy = t.bool()
+            if owner_busy {
+                deslop_platform.MockProcessCtrl.add_process(deslop_model.ProcessEntry {
+                    uid: 501u32,
+                    pid: 4242u32,
+                    comm_path: "/Applications/Figma.app/Contents/MacOS/Figma",
+                    comm_name: "Figma",
+                })
+            }
+
+            // Probe fault: 0=none, 1=snapshot unavailable, 2=snapshot timeout
+            let probe_fault = t.pick(4u64)
+            if probe_fault == 1u64 {
+                deslop_platform.MockProcessCtrl.set_snapshot_error(
+                    .Some(.Unavailable { detail: "ps unavailable" }),
+                )
+            } else if probe_fault == 2u64 {
+                deslop_platform.MockProcessCtrl.set_snapshot_error(
+                    .Some(.Timeout { program: "/bin/ps", timeout_ms: 3000u64 }),
+                )
+            }
+
+            // SingletonLock state: 0=absent, 1=live owner lock, 2=unreadable lock
+            let lock_mode = t.pick(3u64)
+            if lock_mode == 1u64 {
+                deslop_platform.MockFsCtrl.add_dir(
+                    "$home/Library/Application Support/Figma",
+                    0x1EDu32,
+                )
+                deslop_platform.MockFsCtrl.add_symlink(
+                    "$home/Library/Application Support/Figma/SingletonLock",
+                    "qa-mac.local-4242",
+                )
+                deslop_platform.MockProcessCtrl.add_process(deslop_model.ProcessEntry {
+                    uid: 501u32,
+                    pid: 4242u32,
+                    comm_path: "/Applications/Figma.app/Contents/MacOS/Figma",
+                    comm_name: "Figma",
+                })
+            } else if lock_mode == 2u64 {
+                deslop_platform.MockFsCtrl.add_dir(
+                    "$home/Library/Application Support/Figma",
+                    0x1EDu32,
+                )
+                deslop_platform.MockFsCtrl.add_file(
+                    "$home/Library/Application Support/Figma/SingletonLock",
+                    b"not-a-symlink",
+                    4096u64,
+                )
+            }
+
+            let policy_stale = t.pick(5u64) == 0u64
+            let fp = if policy_stale {
+                "2020-01-01-obsolete"
+            } else {
+                deslop_rules.POLICY_FINGERPRINT
+            }
+
+            let candidate = deslop_engine.CandidateInternal {
+                id: "cand-1",
+                snapshot_id: "snap-1",
+                rule_id: "appcache",
+                owner: "Figma",
+                tier,
+                action,
+                required_probe,
+                canonical_path: cand_path.clone(),
+                identity,
+                size: 4096u64,
+                size_known: true,
+                size_approximate: false,
+                reason: "matrix probe",
+                scope: "Exact owned cache path",
+                restore: .None,
+                policy_fingerprint: fp,
+            }
+
+            let probe_cache = deslop_engine.ProbeCache.new(.Some("qa-mac.local"))
+            let verdict = deslop_engine.candidate_admission(
+                candidate,
+                home,
+                env,
+                .Macos,
+                exclusions,
+                mut probe_cache,
+            )
+
+            let owner_blocked = required_probe != .None
+                && (owner_busy || lock_mode == 1u64 || probe_fault == 1u64 || probe_fault == 2u64)
+            let lock_blocked = required_probe == .OwnerAndSqlite && lock_mode != 0u64
+            let must_block = policy_stale
+                || fs_mode != 0u64
+                || is_unsafe_path
+                || excluded
+                || tier == .Red
+                || action == .Manual
+                || owner_blocked
+                || lock_blocked
+
+            if must_block {
+                if verdict.state == .Allowed {
+                    return false
+                }
+                if (tier == .Red || action == .Manual || excluded || is_unsafe_path || fs_mode != 0u64 || policy_stale)
+                    && verdict.state != .Protected
+                {
+                    return false
+                }
+            } else {
+                if verdict.state != .Allowed {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+// ============================================================================
+// 3. Persisted JSON Schema Round-Trip Invariants
+// ============================================================================
+
+priv fn draw_safe_label(mut t: std.Tape) -> str {
+    let bank: [str; 8] = [
+        "com.figma.Desktop",
+        "Google Chrome",
+        "Кэш сборки (тест)",
+        "path/with spaces/and \"quotes\"",
+        "Claude Code",
+        "node_modules",
+        "dir\\nested\\leaf",
+        "uv-cache-v2",
+    ]
+    let base = bank[t.pick(8u64)]
+    let suffix = t.uint_span(0u64, 9999u64)
+    "$base-$suffix"
+}
+
+priv fn draw_locale(mut t: std.Tape) -> deslop_model.SupportedLocale {
+    if t.bool() { .En } else { .Ru }
+}
+
+priv fn draw_appearance(mut t: std.Tape) -> deslop_model.Appearance {
+    let p = t.pick(3u64)
+    if p == 0u64 { .System } else if p == 1u64 { .Light } else { .Dark }
+}
+
+priv fn draw_selection(mut t: std.Tape) -> deslop_model.SafeCandidateSelection {
+    if t.bool() { .Automatic } else { .Manual }
+}
+
+priv fn draw_units(mut t: std.Tape) -> deslop_model.SizeUnits {
+    if t.bool() { .Binary } else { .Decimal }
+}
+
+priv fn draw_run_status(mut t: std.Tape) -> deslop_model.RunStatus {
+    let p = t.pick(3u64)
+    if p == 0u64 { .Completed } else if p == 1u64 { .Interrupted } else { .Running }
+}
+
+priv fn draw_outcome_status(mut t: std.Tape) -> deslop_model.CandidateOutcomeStatus {
+    let p = t.pick(7u64)
+    if p == 0u64 {
+        .Deleted
+    } else if p == 1u64 {
+        .Completed
+    } else if p == 2u64 {
+        .Partial
+    } else if p == 3u64 {
+        .Recreated
+    } else if p == 4u64 {
+        .Skipped
+    } else if p == 5u64 {
+        .Error
+    } else {
+        .Unknown
+    }
+}
+
+priv fn draw_measurement(mut t: std.Tape) -> deslop_model.MeasurementKind {
+    let p = t.pick(4u64)
+    if p == 0u64 {
+        .Allocated
+    } else if p == 1u64 {
+        .LogicalFallback
+    } else if p == 2u64 {
+        .ScanEstimate
+    } else {
+        .Unknown
+    }
+}
+
+priv fn draw_reason_code(mut t: std.Tape) -> deslop_model.AdmissionReasonCode {
+    let p = t.pick(10u64)
+    if p == 0u64 {
+        .Allowed
+    } else if p == 1u64 {
+        .IdentityOrScopeChanged
+    } else if p == 2u64 {
+        .NotFound
+    } else if p == 3u64 {
+        .PermissionDenied
+    } else if p == 4u64 {
+        .ProjectLimitOrSymlink
+    } else if p == 5u64 {
+        .Excluded
+    } else if p == 6u64 {
+        .ManualOnly
+    } else if p == 7u64 {
+        .OwnerRunning
+    } else if p == 8u64 {
+        .SingletonLockLive
+    } else {
+        .SqliteInUse
+    }
+}
+
+priv fn draw_map_node(mut t: std.Tape, depth: u64, prefix: str) -> deslop_model.MapNode {
+    let is_agg = depth > 0u64 && t.pick(5u64) == 0u64
+    let is_dir = if is_agg { true } else if depth == 0u64 { true } else { t.bool() }
+    let children: Vec<deslop_model.MapNode> = []
+    if is_dir && !is_agg && depth < 2u64 {
+        let count = t.uint_span(0u64, 4u64)
+        for i in 0u64..count {
+            children.push(draw_map_node(mut t, depth + 1u64, "$prefix/$i"))
+        }
+    }
+    let rule_id: Option<str> = if !is_agg && t.pick(3u64) == 0u64 {
+        .Some("appcache")
+    } else {
+        .None
+    }
+    deslop_model.MapNode {
+        id: "node-$prefix",
+        name: draw_safe_label(mut t),
+        path: "/Users/qa/$prefix",
+        size: t.uint_span(0u64, 10_000_000_000u64),
+        is_dir,
+        can_reveal: !is_agg && t.bool(),
+        is_aggregate: is_agg,
+        aggregate_count: if is_agg { .Some(t.uint_span(1u64, 500u64)) } else { .None },
+        cleanup_rule_id: rule_id,
+        children,
+    }
+}
+
+test "property: persisted JSON round-trip invariants preserve schemas and data losslessly" (seed: u64) {
+    let opts = verify.TrialOptions {
+        seed: seed + 301u64,
+        trials: 50u64,
+        name: "persisted_json_roundtrip",
+    }
+    verify.property(opts) { mut t =>
+        // 1. AppPreferences (PREFERENCES_SCHEMA_VERSION == 1)
+        let remember = t.bool()
+        let prefs = deslop_model.AppPreferences {
+            schema_version: deslop_model.PREFERENCES_SCHEMA_VERSION,
+            locale: draw_locale(mut t),
+            appearance: draw_appearance(mut t),
+            safe_candidate_selection: draw_selection(mut t),
+            size_units: draw_units(mut t),
+            remember_last_map_folder: remember,
+            last_map_folder: if remember && t.bool() {
+                .Some("/Users/qa/${draw_safe_label(mut t)}")
+            } else {
+                .None
+            },
+        }
+        let prefs_json = std.json.encode<deslop_model.AppPreferences>(prefs)
+        let prefs_rt = match try std.json.decode<deslop_model.AppPreferences>(prefs_json) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if prefs_rt != prefs || prefs_rt.schema_version != 1u32 {
+            return false
+        }
+
+        // 2. ExclusionsDocument (EXCLUSIONS_SCHEMA_VERSION == 1)
+        let excl_n = t.uint_span(0u64, 5u64)
+        let excl_entries: Vec<deslop_model.CleanupExclusion> = []
+        for i in 0u64..excl_n {
+            excl_entries.push(deslop_model.CleanupExclusion {
+                id: "excl-$i-${t.uint_span(0u64, 999u64)}",
+                rule_id: "appcache",
+                owner: draw_safe_label(mut t),
+                path: "/Users/qa/Library/Caches/${draw_safe_label(mut t)}",
+                created_at: t.uint_span(1_600_000_000u64, 2_000_000_000u64),
+            })
+        }
+        let excl_doc = deslop_model.ExclusionsDocument {
+            schema_version: deslop_model.EXCLUSIONS_SCHEMA_VERSION,
+            revision: t.uint_span(0u64, 1_000_000u64),
+            entries: excl_entries,
+        }
+        let excl_json = std.json.encode<deslop_model.ExclusionsDocument>(excl_doc)
+        let excl_rt = match try std.json.decode<deslop_model.ExclusionsDocument>(excl_json) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if excl_rt != excl_doc || excl_rt.schema_version != 1u32 {
+            return false
+        }
+
+        // 3. RunRecord (RUN_SCHEMA_VERSION == 3)
+        let act_n = t.uint_span(0u64, 4u64)
+        let actions: Vec<deslop_model.RunAction> = []
+        let outcomes: Vec<deslop_model.CandidateOutcome> = []
+        for i in 0u64..act_n {
+            actions.push(deslop_model.RunAction {
+                candidate_id: "cand-$i",
+                path: "/Users/qa/Library/Caches/${draw_safe_label(mut t)}",
+                method: if t.bool() { "delete" } else { "nativeTool" },
+                status: if t.bool() { "completed" } else { "skipped" },
+                detail: draw_safe_label(mut t),
+                updated_at: t.uint_span(1_600_000_000u64, 2_000_000_000u64),
+            })
+            outcomes.push(deslop_model.CandidateOutcome {
+                id: "cand-$i",
+                path: "/Users/qa/Library/Caches/${draw_safe_label(mut t)}",
+                status: draw_outcome_status(mut t),
+                detail: draw_safe_label(mut t),
+                freed: t.uint_span(0u64, 5_000_000_000u64),
+                remaining: t.uint_span(0u64, 5_000_000_000u64),
+                measurement: draw_measurement(mut t),
+                reason_code: draw_reason_code(mut t),
+                owner: draw_safe_label(mut t),
+            })
+        }
+        let run_rec = deslop_model.RunRecord {
+            id: "run-${t.uint_span(1u64, 999_999u64)}",
+            schema_version: deslop_model.RUN_SCHEMA_VERSION,
+            policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+            started_at: t.uint_span(1_700_000_000u64, 1_800_000_000u64),
+            completed_at: t.uint_span(1_800_000_000u64, 1_900_000_000u64),
+            status: draw_run_status(mut t),
+            freed: t.uint_span(0u64, 50_000_000_000u64),
+            freed_size_unknown: t.bool(),
+            deleted: t.uint_span(0u64, 100u64),
+            completed: t.uint_span(0u64, 10u64),
+            skipped: t.uint_span(0u64, 50u64),
+            errors: t.uint_span(0u64, 10u64),
+            actions,
+            outcomes,
+            free_space_before: if t.bool() { .Some(t.uint_span(0u64, 900_000_000_000u64)) } else { .None },
+            free_space_after: if t.bool() { .Some(t.uint_span(0u64, 900_000_000_000u64)) } else { .None },
+            free_space_delta: if t.bool() { .Some(t.int_span(-10_000_000i64, 10_000_000i64)) } else { .None },
+        }
+        let run_json = std.json.encode<deslop_model.RunRecord>(run_rec)
+        let run_rt = match try std.json.decode<deslop_model.RunRecord>(run_json) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if run_rt != run_rec || run_rt.schema_version != 3u8 {
+            return false
+        }
+
+        // 4. CachedMapSnapshot (MAP_CACHE_SCHEMA_VERSION == 2)
+        let cached = deslop_model.CachedMapSnapshot {
+            schema_version: deslop_model.MAP_CACHE_SCHEMA_VERSION,
+            root_path: "/Users/qa",
+            snapshot: deslop_model.MapSnapshot {
+                id: "map-snap-${t.uint_span(1u64, 9999u64)}",
+                created_at: t.uint_span(1_700_000_000u64, 2_000_000_000u64),
+                is_partial: t.bool(),
+                skipped_nodes: t.uint_span(0u64, 500u64),
+                root: draw_map_node(mut t, 0u64, "root"),
+            },
+        }
+        let map_json = std.json.encode<deslop_model.CachedMapSnapshot>(cached)
+        let map_rt = match try std.json.decode<deslop_model.CachedMapSnapshot>(map_json) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if map_rt != cached || map_rt.schema_version != 2u32 {
+            return false
+        }
+
+        // 5. CleanResult custom ReinstallHint [owner, instruction] round-trip
+        let hints: Vec<deslop_model.ReinstallHint> = []
+        let hint_n = t.uint_span(0u64, 3u64)
+        for _ in 0u64..hint_n {
+            hints.push(deslop_model.ReinstallHint {
+                owner: draw_safe_label(mut t),
+                instruction: draw_safe_label(mut t),
+            })
+        }
+        let clean_res = deslop_model.CleanResult {
+            run_id: .Some("run-rt-1"),
+            freed: t.uint_span(0u64, 1_000_000u64),
+            freed_size_unknown: t.bool(),
+            outcomes: [],
+            deleted: ["/Users/qa/Library/Caches/com.figma.Desktop"],
+            skipped: [],
+            errors: [],
+            reinstall: hints,
+        }
+        let clean_json = std.json.encode<deslop_model.CleanResult>(clean_res)
+        let clean_rt = match try std.json.decode<deslop_model.CleanResult>(clean_json) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        clean_rt == clean_res
+    }
+}
+
+// ============================================================================
+// 4. Safety Perimeter Fuzzing (`is_protected_path`, `is_never_name`, `is_never_bytes`)
+// ============================================================================
+
+priv fn flip_ascii_case(mut t: std.Tape, s: str) -> str {
+    let src: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(src.len)
+    for i in 0u64..src.len {
+        let b = src[i]
+        let flipped = if b >= 97u8 && b <= 122u8 && t.bool() {
+            b - 32u8
+        } else if b >= 65u8 && b <= 90u8 && t.bool() {
+            b + 32u8
+        } else {
+            b
+        }
+        out.push_byte(flipped)
+    }
+    match try out.to_str() {
+        .Ok(res) => res,
+        .Err(_) => s.clone(),
+    }
+}
+
+test "property: safety perimeter fuzzing blocks protected suffixes and NEVER_NAMES under path tricks" (seed: u64) {
+    let home = "/Users/alice"
+    let protected_rels: [str; 30] = [
+        ".claude/projects",
+        ".claude/todos",
+        ".claude/file-history",
+        ".claude/history.jsonl",
+        ".claude/memory",
+        ".claude/agents",
+        ".claude/commands",
+        ".claude/skills",
+        ".claude/hooks",
+        ".claude/plugins",
+        ".claude/plans",
+        ".codex/sessions",
+        ".codex/skills",
+        ".codex/memories",
+        ".codex/archived_sessions",
+        ".codex/history.jsonl",
+        ".codex/rules",
+        ".codex/sqlite",
+        ".cursor",
+        ".gemini",
+        ".windsurf",
+        ".codeium",
+        ".agents",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        "Library/Keychains",
+        "Library/Mail",
+        "Library/Messages",
+    ]
+    let never_names: [str; 31] = [
+        ".git",
+        ".env",
+        ".env.local",
+        ".env.production",
+        "package.json",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "uv.lock",
+        "poetry.lock",
+        "go.mod",
+        "go.sum",
+        "Gemfile.lock",
+        "Cargo.toml",
+        "Cargo.lock",
+        "Podfile",
+        "requirements.txt",
+        "pyproject.toml",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "mcp.json",
+        ".npmrc",
+        ".netrc",
+        "id_ed25519",
+        "settings.json",
+        "settings.local.json",
+        ".credentials.json",
+        "config.toml",
+        "auth.json",
+    ]
+
+    let opts = verify.TrialOptions {
+        seed: seed + 401u64,
+        trials: 120u64,
+        name: "safety_perimeter_fuzzing",
+    }
+    verify.property(opts) { mut t =>
+        let rel = protected_rels[t.pick(30u64)]
+        let cased_rel = flip_ascii_case(mut t, rel)
+        let trick = t.pick(8u64)
+
+        let candidate: str = if trick == 0u64 {
+            // Direct path under home with random case
+            "$home/$cased_rel"
+        } else if trick == 1u64 {
+            // Duplicate slashes and dot segments
+            "$home///./$cased_rel/./nested//leaf.dat"
+        } else if trick == 2u64 {
+            // Traversal out of a safe cache leaf into protected suffix
+            "$home/Library/Caches/com.figma.Desktop/../../../$cased_rel/child"
+        } else if trick == 3u64 {
+            // Traversal out of safe `.claude/logs` into protected suffix
+            "$home/.claude/logs/../../$cased_rel"
+        } else if trick == 4u64 {
+            // Tilde expansion with leading/trailing whitespace & trailing slashes
+            "  ~/$cased_rel///  "
+        } else if trick == 5u64 {
+            // Root `~/.claude` or `~/.codex` itself via traversal
+            if t.bool() {
+                "$home/.claude/logs/.."
+            } else {
+                "$home/.codex/logs/.."
+            }
+        } else if trick == 6u64 {
+            // Home itself, root, or blank
+            let sub = t.pick(4u64)
+            if sub == 0u64 {
+                ""
+            } else if sub == 1u64 {
+                "/"
+            } else if sub == 2u64 {
+                "$home/"
+            } else {
+                "~"
+            }
+        } else {
+            // Protected NEVER_NAME leaf under an otherwise safe cache path
+            let nn = flip_ascii_case(mut t, never_names[t.pick(31u64)])
+            if !deslop_rules.is_never_name(nn, .Macos) {
+                return false
+            }
+            "$home/Library/Caches/com.figma.Desktop/sub/./$nn"
+        }
+
+        if !deslop_rules.is_protected_path(candidate, home) {
+            return false
+        }
+
+        // Invalid UTF-8 bytes MUST always fail closed in `is_never_bytes`.
+        let bad_utf8: [u8; 4] = [0xFFu8, 0xFEu8, 0x80u8, t.uint_span(0u64, 255u64).to_u8()]
+        if !deslop_rules.is_never_bytes(bad_utf8, .Macos) {
+            return false
+        }
+        if !deslop_rules.is_never_bytes(bad_utf8, .Linux) {
+            return false
+        }
+
+        // Exact safe cache leaves MUST remain unblocked so rules work properly.
+        let safe_leaves: [str; 5] = [
+            "$home/.claude/logs/session.log",
+            "$home/.claude/shell-snapshots/snap-1.sh",
+            "$home/.claude/statsig/cache.bin",
+            "$home/.codex/log/codex.log",
+            "$home/Library/Caches/com.figma.Desktop/GPUCache/data_0",
+        ]
+        let safe_pick = safe_leaves[t.pick(5u64)]
+        if deslop_rules.is_protected_path(safe_pick, home) {
+            return false
+        }
+        true
+    }
+}

@@ -1,0 +1,171 @@
+name: Verify Blood (macOS arm64)
+
+on:
+  push:
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood-verify.yml"
+  pull_request:
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood-verify.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  verify-macos-arm64:
+    name: Blood check, lint, test, ASan & bundle (macOS 15 arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain
+        id: blood-toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-${{ env.BLOOD_VERSION }}-macos-arm64
+
+      - name: Install and SHA-256 verify Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="macos-arm64"
+          dir="$HOME/.local/blood"
+          rm -rf "$dir"
+          mkdir -p "$HOME/.local"
+          tmp="$(mktemp -d "$HOME/.local/blood.XXXXXX")"
+          cleanup() {
+            rc=$?
+            if [ ! -L "$tmp" ] && [ ! -L "$tmp/install" ] &&
+               [ ! -L "$tmp/install/std-store" ] && [ -d "$tmp/install/std-store" ]; then
+              find -P "$tmp/install/std-store" -type d -exec chmod u+w {} + || :
+            fi
+            rm -rf "$tmp" || :
+            return "$rc"
+          }
+          trap cleanup EXIT
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd -- "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            shasum -a 256 -c archive.sha256
+          )
+          mkdir "$tmp/install"
+          tar -xzf "$tmp/$archive" -C "$tmp/install"
+          if [ ! -x "$tmp/install/blood" ] || [ ! -s "$tmp/install/std-store/sysroot.k2" ]; then
+            echo "expected blood and its precompiled std-store at the archive root" >&2
+            exit 1
+          fi
+          mv "$tmp/install" "$dir"
+
+      - name: Configure Blood PATH and log toolchain versions
+        run: |
+          set -euo pipefail
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+          clang --version
+
+      - name: Cache Blood locked packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ env.BLOOD_VERSION }}-macos-arm64-${{ hashFiles('blood/package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ env.BLOOD_VERSION }}-macos-arm64-
+
+      - name: Fetch locked dependencies
+        working-directory: blood
+        run: blood pkg fetch
+
+      - name: Check workspace (frozen)
+        working-directory: blood
+        run: blood check --frozen
+
+      - name: Lint workspace
+        working-directory: blood
+        run: blood lint
+
+      - name: Run Blood test suite
+        working-directory: blood
+        run: blood test
+
+      - name: Run Darwin FFI & live E2E tests under AddressSanitizer
+        working-directory: blood
+        run: blood test --asan pkg/deslop_platform pkg/deslop_qa
+
+      - name: Run pkg/verify property seed sweep
+        working-directory: blood
+        run: blood test --seeds 0:15 pkg/deslop_qa
+
+      - name: Verify packaging scripts syntax and dry-run installer
+        run: |
+          set -euo pipefail
+          bash -n blood/scripts/bundle-macos.sh
+          bash -n blood/scripts/install-local.sh
+          blood/scripts/install-local.sh --dry-run
+
+      - name: Build, sign, and package Deslop.app + DMG
+        env:
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/deslop-blood-dist"
+          short_sha="${SHORT_SHA:0:7}"
+          version="0.2.0-ci.${GITHUB_RUN_NUMBER}"
+          blood/scripts/bundle-macos.sh \
+            --out-dir "$out_dir" \
+            --version "$version" \
+            --build "$short_sha" \
+            --dmg \
+            --frozen
+
+      - name: Verify bundle signature, Info.plist, CLI smoke, and DMG checksums
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/deslop-blood-dist"
+          plutil -lint "$out_dir/Deslop.app/Contents/Info.plist"
+          codesign --verify --deep --strict "$out_dir/Deslop.app"
+          "$out_dir/Deslop.app/Contents/MacOS/Deslop" --check-startup
+          "$out_dir/Deslop.app/Contents/MacOS/Deslop" --schedule-status
+          (
+            cd "$out_dir"
+            shasum -a 256 -c checksums.txt
+            ls -lh Deslop_*.dmg checksums.txt
+          )
+
+      - name: Upload DMG and checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deslop-blood-macos-arm64
+          path: |
+            ${{ runner.temp }}/deslop-blood-dist/Deslop_*.dmg
+            ${{ runner.temp }}/deslop-blood-dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Unregister staging bundle from LaunchServices
+        if: always()
+        run: |
+          LSR="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+          app="${RUNNER_TEMP}/deslop-blood-dist/Deslop.app"
+          if [ -x "$LSR" ] && [ -e "$app" ]; then
+            "$LSR" -u "$app" >/dev/null 2>&1 || true
+          fi

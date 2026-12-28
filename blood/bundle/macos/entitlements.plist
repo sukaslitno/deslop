@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Deslop inspects user-selected project folders and system/developer caches across the filesystem,
+	     so App Sandbox must remain disabled. Ahead-of-time Blood Mach-O binaries require no JIT or
+	     unsigned-memory relaxations, making this entitlement set Hardened Runtime clean when signed
+	     with a Developer ID Application identity (`codesign -o runtime -t`). -->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+</dict>
+</plist>

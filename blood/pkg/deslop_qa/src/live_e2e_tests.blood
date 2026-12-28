@@ -1,0 +1,584 @@
+/// Full-stack LIVE macOS integration tests wiring the real production stack
+/// (`std.sys.Host`, `std.os.Libc`, `deslop_platform.DarwinSys`, `ui.desktop.DesktopSys`,
+/// `ui.desktop.Host.Memory`, `deslop_platform.LivePlatform`, `std.tasks.PoolTasks`)
+/// strictly against isolated `std.r#test.TempDir` fake `$HOME` trees (ZERO mocks for FS,
+/// Process, or Volume).
+namespace deslop_qa
+
+priv fn write_file_bytes(path: str, payload: [u8])
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if (try std.path.parent(path)).ok() is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let buf: Vec<u8> = Vec.with_capacity_u8(payload.len())
+    buf.push_bytes(payload)
+    std.sys.Fs.write(path, buf)?
+}
+
+priv fn write_readonly_file(path: str, payload: [u8])
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    write_file_bytes(path, payload)?
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0x124u32)? // 0o444
+}
+
+priv fn find_map_node_by_path(
+    node: deslop_model.MapNode,
+    target_path: str,
+) -> Option<deslop_model.MapNode> {
+    if node.path == target_path {
+        return .Some(node.clone())
+    }
+    for i in 0u64..node.children.len() {
+        if find_map_node_by_path(node.children[i], target_path) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 1. Full-Stack Live Engine E2E (`scan -> preflight -> recheck -> clean -> journal -> history`)
+// ============================================================================
+
+test "live macOS E2E: full engine scan, preflight, recheck, clean, symlink trap, read-only leaf, hardlinks, RunJournal" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        deslop_platform.DarwinSys,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Memory,
+        deslop_platform.LivePlatform,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("deslop_qa_live_engine_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = deslop_model.PlatformFs.canonicalize(tmp.path())?
+
+        // 1. Protected user & agent files (MUST NEVER be scanned or touched)
+        let claude_settings = std.path.join(home, ".claude/settings.json")
+        let claude_memory = std.path.join(home, ".claude/projects/alpha/memory.md")
+        let codex_auth = std.path.join(home, ".codex/auth.json")
+        let codex_sessions = std.path.join(home, ".codex/sessions/s1.jsonl")
+        let ssh_dir = std.path.join(home, ".ssh")
+        let ssh_key = std.path.join(home, ".ssh/id_ed25519")
+
+        write_file_bytes(claude_settings, b"{\"theme\":\"dark\"}")?
+        write_file_bytes(claude_memory, b"# protected agent memory")?
+        write_file_bytes(codex_auth, b"{\"token\":\"secret\"}")?
+        write_file_bytes(codex_sessions, b"{\"msg\":\"keep\"}")?
+        write_file_bytes(ssh_key, b"-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n")?
+
+        // 2. Realistic macOS caches
+        // 2a. Cold cache leaf (`required_probe == .None`, always safe even if Figma is running on host)
+        //     with normal blob + 0o444 read-only leaf + symlink trap pointing at `~/.ssh`!
+        let figma_shipit = std.path.join(home, "Library/Caches/com.figma.Desktop.ShipIt")
+        let shipit_blob = std.path.join(figma_shipit, "update.bin")
+        let shipit_ro = std.path.join(figma_shipit, "readonly_leaf.dat")
+        let shipit_trap = std.path.join(figma_shipit, "trap_to_ssh")
+        let blob_8k: Vec<u8> = Vec.filled<u8>(8_192u64, 65u8)
+        let blob_4k: Vec<u8> = Vec.filled<u8>(4_096u64, 66u8)
+        write_file_bytes(shipit_blob, blob_8k.view_of())?
+        write_readonly_file(shipit_ro, blob_4k.view_of())?
+        std.os.symlink(ssh_dir, shipit_trap)?
+
+        // Verify the read-only leaf really has no u+w bit on real macOS filesystem
+        let ro_stat = deslop_model.PlatformFs.lstat(shipit_ro)?
+        assert (ro_stat.mode & 0x80u32) == 0u32
+
+        // 2b. Figma Desktop main cache + Chrome cache
+        let figma_cache = std.path.join(home, "Library/Caches/com.figma.Desktop")
+        let figma_ro = std.path.join(figma_cache, "ro_cache.dat")
+        let figma_trap = std.path.join(figma_cache, "ssh_trap")
+        write_file_bytes(std.path.join(figma_cache, "gpu.bin"), blob_8k.view_of())?
+        write_readonly_file(figma_ro, blob_4k.view_of())?
+        std.os.symlink(ssh_dir, figma_trap)?
+
+        let chrome_cache_leaf = std.path.join(
+            home,
+            "Library/Application Support/Google/Chrome/Default/Code Cache",
+        )
+        let chrome_http_cache = std.path.join(home, "Library/Caches/Google/Chrome")
+        write_file_bytes(std.path.join(chrome_cache_leaf, "js_cache.bin"), blob_8k.view_of())?
+        write_file_bytes(
+            std.path.join(chrome_http_cache, "Default/Cache/data_0"),
+            blob_8k.view_of(),
+        )?
+
+        // 2c. Safe Claude cache leaf with REAL hardlinked files (counted once!)
+        let claude_snaps = std.path.join(home, ".claude/shell-snapshots")
+        let hl_a = std.path.join(claude_snaps, "snap_a.sh")
+        let hl_b = std.path.join(claude_snaps, "snap_b.sh")
+        let blob_16k: Vec<u8> = Vec.filled<u8>(16_384u64, 67u8)
+        write_file_bytes(hl_a, blob_16k.view_of())?
+        std.os.link_bytes(std.bytes.of_str(hl_a).view_of(), std.bytes.of_str(hl_b).view_of())?
+        let hl_stat_a = deslop_model.PlatformFs.lstat(hl_a)?
+        let hl_stat_b = deslop_model.PlatformFs.lstat(hl_b)?
+        assert hl_stat_a.identity == hl_stat_b.identity
+        assert hl_stat_a.nlink >= 2u64
+
+        // 2d. Fake project with `node_modules` (only discovered in explicit project scan mode)
+        let project_root = std.path.join(home, "Projects/demo-app")
+        let node_modules = std.path.join(project_root, "node_modules")
+        write_file_bytes(
+            std.path.join(project_root, "package.json"),
+            b"{\"name\":\"demo-app\",\"version\":\"1.0.0\"}",
+        )?
+        write_file_bytes(
+            std.path.join(node_modules, "tiny-pkg/index.js"),
+            blob_8k.view_of(),
+        )?
+
+        // 3. Run real exact-rule scan on fake `$HOME`
+        let state = deslop_engine.EngineState.new(home)
+        let snapshot = deslop_engine.scan_snapshot(mut state, [], .None)?
+        assert snapshot.policy_fingerprint == deslop_rules.POLICY_FINGERPRINT
+
+        let found_shipit_id: Option<str> = .None
+        let found_claude_id: Option<str> = .None
+        let found_figma_id: Option<str> = .None
+        let found_chrome_code_id: Option<str> = .None
+        let found_claude_size: u64 = 0u64
+        let candidate_ids: Vec<str> = []
+
+        for cat in snapshot.categories {
+            for entry in cat.entries {
+                // Hard safety invariant: NO protected path or unrequested project artifact EVER appears!
+                assert !deslop_rules.is_protected_path(entry.path, home)
+                assert entry.path != claude_settings
+                assert entry.path != claude_memory
+                assert entry.path != codex_auth
+                assert entry.path != codex_sessions
+                assert entry.path != ssh_dir
+                assert entry.path != ssh_key
+                assert entry.path != node_modules
+
+                if entry.path == figma_shipit {
+                    found_shipit_id = .Some(entry.id.clone())
+                    candidate_ids.push(entry.id.clone())
+                } else if entry.path == claude_snaps {
+                    found_claude_id = .Some(entry.id.clone())
+                    found_claude_size = entry.size
+                    candidate_ids.push(entry.id.clone())
+                } else if entry.path == figma_cache {
+                    found_figma_id = .Some(entry.id.clone())
+                    candidate_ids.push(entry.id.clone())
+                } else if entry.path == chrome_cache_leaf {
+                    found_chrome_code_id = .Some(entry.id.clone())
+                    candidate_ids.push(entry.id.clone())
+                }
+            }
+        }
+
+        assert found_shipit_id.is_some()
+        assert found_claude_id.is_some()
+        assert found_figma_id.is_some()
+        assert found_chrome_code_id.is_some()
+        // Hardlink pair in `.claude/shell-snapshots` MUST be counted strictly once!
+        assert found_claude_size == hl_stat_a.allocated_bytes
+
+        // 4. Create preflight -> Recheck preflight -> Execute clean
+        let pf1 = deslop_engine.create_preflight(mut state, snapshot.id, candidate_ids.view_of())?
+        assert pf1.requested_count == candidate_ids.len()
+        // ShipIt (`required_probe == .None`) and `.claude/shell-snapshots` (`required_probe == .None`)
+        // MUST always be allowed regardless of whether Figma or Chrome is open on the host Mac.
+        assert pf1.entries.len() >= 2u64
+
+        let pf2 = deslop_engine.recheck_preflight(mut state, pf1.id)?
+        assert pf2.id != pf1.id
+        assert pf2.requested_count == pf1.requested_count
+
+        // Old preflight ID was replaced and must now be rejected
+        let stale_recheck = try deslop_engine.recheck_preflight(mut state, pf1.id)
+        assert stale_recheck is .Err(.StateConflict { .. })
+
+        let clean_result = deslop_engine.execute_clean(mut state, pf2.id, true)?
+        assert clean_result.record_error == .None
+        let .Some(run_id) = clean_result.run_id else {
+            assert false
+            return
+        }
+        assert clean_result.freed > 0u64
+        assert clean_result.deleted.contains(figma_shipit)
+        assert clean_result.deleted.contains(claude_snaps)
+
+        // Single-use preflight invariant: second clean with same ID must fail StateConflict
+        let replay_clean = try deslop_engine.execute_clean(mut state, pf2.id, true)
+        assert replay_clean is .Err(.StateConflict { .. })
+
+        // 5. Verify actual on-disk state after real deletion
+        assert (try deslop_model.PlatformFs.lstat(figma_shipit)) is .Err(.NotFound { .. })
+        assert (try deslop_model.PlatformFs.lstat(shipit_ro)) is .Err(.NotFound { .. })
+        assert (try deslop_model.PlatformFs.lstat(claude_snaps)) is .Err(.NotFound { .. })
+
+        // Symlink trap MUST NOT have been followed — `~/.ssh` and ALL protected files remain intact!
+        assert (try deslop_model.PlatformFs.lstat(ssh_dir)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(ssh_key)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(claude_settings)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(claude_memory)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(codex_auth)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(codex_sessions)) is .Ok(_)
+        let ssh_bytes = deslop_engine.read_bounded_file(ssh_key, 4096u64)?
+        assert ssh_bytes == std.bytes.of_str("-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n")
+
+        // 6. Verify RunJournal atomically created parent dirs & wrote `runs/run-*.json` on fresh `$HOME`
+        let journal_file = deslop_engine.run_path(home, run_id, .Macos)
+        let journal_stat = deslop_model.PlatformFs.lstat(journal_file)?
+        assert journal_stat.kind == .File
+        // Private file permissions (`0o600` masked by umask -> no group/other bits)
+        assert (journal_stat.mode & 0o077u32) == 0u32
+
+        let history = deslop_engine.load_run_history(home, .Macos)
+        assert history.len() == 1u64
+        assert history[0u64].id == run_id
+        assert history[0u64].schema_version == deslop_model.RUN_SCHEMA_VERSION
+        assert history[0u64].status == .Completed
+        assert history[0u64].freed == clean_result.freed
+        assert history[0u64].deleted == clean_result.deleted.len()
+
+        // 7. Verify explicit project-artifact scan discovers `Projects/demo-app/node_modules` as YELLOW
+        let proj_roots: [str; 1] = [project_root]
+        let proj_snap = deslop_engine.scan_snapshot(mut state, proj_roots, .Some(["project"]))?
+        let saw_node_modules = false
+        for cat in proj_snap.categories {
+            for entry in cat.entries {
+                if entry.path == node_modules {
+                    saw_node_modules = true
+                    assert entry.tier == .Yellow
+                    assert entry.size > 0u64
+                }
+            }
+        }
+        assert saw_node_modules
+    }
+}
+
+// ============================================================================
+// 2. Full-Stack Live Disk Map E2E (`PoolTasks` + `LivePlatformFs` + `ExactRuleIndex` + cache)
+// ============================================================================
+
+test "live macOS E2E: parallel disk map scan, hardlink dedupe, cache v2 save/prune/reload, TOCTOU verify" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        deslop_platform.DarwinSys,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Memory,
+        deslop_platform.LivePlatform,
+        std.tasks.PoolTasks,
+        deslop_map.MapProgressSink.Noop,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("deslop_qa_live_map_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = deslop_model.PlatformFs.canonicalize(tmp.path())?
+
+        // Create >= 4 top-level directories so `PoolTasks` parallel fan-out is exercised on real FS
+        let keep_file = std.path.join(home, "dir_alpha/keep.bin")
+        let swap_file = std.path.join(home, "dir_alpha/swap_me.bin")
+        let del_file = std.path.join(home, "dir_beta/delete_me.bin")
+        let hl_orig = std.path.join(home, "dir_gamma/shared_orig.bin")
+        let hl_copy = std.path.join(home, "dir_delta/shared_link.bin")
+        let sym_trap = std.path.join(home, "dir_epsilon/escape_sym")
+        let figma_dir = std.path.join(home, "Library/Caches/com.figma.Desktop")
+        let figma_blob = std.path.join(figma_dir, "cache.bin")
+
+        let b16k: Vec<u8> = Vec.filled<u8>(16_384u64, 11u8)
+        let b12k: Vec<u8> = Vec.filled<u8>(12_288u64, 22u8)
+        let b32k: Vec<u8> = Vec.filled<u8>(32_768u64, 33u8)
+        let b24k: Vec<u8> = Vec.filled<u8>(24_576u64, 44u8)
+        let b8k: Vec<u8> = Vec.filled<u8>(8_192u64, 55u8)
+
+        write_file_bytes(keep_file, b16k.view_of())?
+        write_file_bytes(swap_file, b12k.view_of())?
+        write_file_bytes(del_file, b32k.view_of())?
+        write_file_bytes(hl_orig, b24k.view_of())?
+        std.sys.Fs.make_dir_all(std.path.join(home, "dir_delta"))?
+        std.os.link_bytes(
+            std.bytes.of_str(hl_orig).view_of(),
+            std.bytes.of_str(hl_copy).view_of(),
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(home, "dir_epsilon"))?
+        std.os.symlink(keep_file, sym_trap)?
+        write_file_bytes(figma_blob, b8k.view_of())?
+
+        let keep_alloc = deslop_model.PlatformFs.lstat(keep_file)?.allocated_bytes
+        let swap_alloc = deslop_model.PlatformFs.lstat(swap_file)?.allocated_bytes
+        let del_alloc = deslop_model.PlatformFs.lstat(del_file)?.allocated_bytes
+        let hl_alloc = deslop_model.PlatformFs.lstat(hl_orig)?.allocated_bytes
+        let figma_alloc = deslop_model.PlatformFs.lstat(figma_blob)?.allocated_bytes
+        let expected_total = keep_alloc + swap_alloc + del_alloc + hl_alloc + figma_alloc
+
+        // Run parallel map scan with real PoolTasks + LivePlatformFs + ExactRuleIndex
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let opts = deslop_map.MapScanOptions {
+            max_depth: 5u64,
+            min_size: 1u64,
+            max_children_per_dir: 64u64,
+            partial_on_cancel: false,
+        }
+        let bundle = deslop_map.create_map_snapshot_with_options(
+            home,
+            home,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            opts,
+            cancel,
+        )?
+        assert !bundle.snapshot.is_partial
+        assert bundle.snapshot.skipped_nodes == 0u64
+        // Hardlink across `dir_gamma` and `dir_delta` MUST be counted strictly once!
+        assert bundle.snapshot.root.size == expected_total
+
+        // Verify ExactRuleIndex tagged `Library/Caches/com.figma.Desktop` as `"appcache"`
+        let .Some(figma_node) = find_map_node_by_path(bundle.snapshot.root, figma_dir) else {
+            assert false
+            return
+        }
+        assert figma_node.cleanup_rule_id == .Some("appcache")
+
+        // Verify symlink node has 0 size and `can_reveal == false`
+        let .Some(keep_node) = find_map_node_by_path(bundle.snapshot.root, keep_file) else {
+            assert false
+            return
+        }
+        let .Some(swap_node) = find_map_node_by_path(bundle.snapshot.root, swap_file) else {
+            assert false
+            return
+        }
+        let .Some(del_node) = find_map_node_by_path(bundle.snapshot.root, del_file) else {
+            assert false
+            return
+        }
+        assert keep_node.can_reveal
+        assert swap_node.can_reveal
+        assert del_node.can_reveal
+        if find_map_node_by_path(bundle.snapshot.root, sym_trap) is .Some(sym_node) {
+            assert sym_node.size == 0u64
+            assert !sym_node.can_reveal
+        }
+
+        // Save cached map snapshot to `<home>/Library/Application Support/Deslop/map-snapshot.json`
+        deslop_map.save_cached_map_snapshot(home, home, bundle.snapshot, .Macos)?
+        let cache_file = deslop_map.map_cache_path(home)
+        let raw_cache_bytes = deslop_engine.read_bounded_file(cache_file, deslop_map.MAX_MAP_CACHE_BYTES)?
+        let raw_cache = std.json.decode_bytes<deslop_model.CachedMapSnapshot>(raw_cache_bytes.view_of())?
+        assert raw_cache.schema_version == deslop_model.MAP_CACHE_SCHEMA_VERSION
+        assert raw_cache.schema_version == 2u32
+
+        // Delete `dir_beta/delete_me.bin` on real disk BEFORE reloading cache
+        deslop_model.PlatformFs.unlink_nofollow(del_file)?
+
+        let .Some(reloaded) = deslop_map.load_cached_map_snapshot(home, .Some(home.clone()), .Macos) else {
+            assert false
+            return
+        }
+        // Fresh unique snapshot ID minted on reload
+        assert reloaded.snapshot.id != bundle.snapshot.id
+        // Deleted node MUST be pruned and its size subtracted from root total!
+        assert find_map_node_by_path(reloaded.snapshot.root, del_file) == .None
+        assert reloaded.snapshot.root.size == expected_total - del_alloc
+
+        // Remaining node resolves cleanly via TOCTOU-verified index
+        let resolved_keep = deslop_map.resolve_map_node_verified(
+            reloaded.index,
+            keep_node.id,
+            .Macos,
+        )?
+        assert resolved_keep == keep_file
+
+        // Deleted node is rejected
+        let resolved_del = try deslop_map.resolve_map_node_verified(
+            reloaded.index,
+            del_node.id,
+            .Macos,
+        )
+        assert resolved_del is .Err(.NodeNotFound { .. })
+
+        // Swap `swap_me.bin` for a symlink AFTER cache load -> MUST be rejected with IsSymlink!
+        deslop_model.PlatformFs.unlink_nofollow(swap_file)?
+        std.os.symlink(keep_file, swap_file)?
+        let resolved_sym = try deslop_map.resolve_map_node_verified(
+            reloaded.index,
+            swap_node.id,
+            .Macos,
+        )
+        assert resolved_sym is .Err(.IsSymlink { .. })
+
+        // Delete `keep.bin` AFTER cache load -> MUST be rejected with Fs(NotFound)!
+        deslop_model.PlatformFs.unlink_nofollow(keep_file)?
+        let resolved_gone = try deslop_map.resolve_map_node_verified(
+            reloaded.index,
+            keep_node.id,
+            .Macos,
+        )
+        assert resolved_gone is .Err(.Fs { error: .NotFound { .. } })
+    }
+}
+
+// ============================================================================
+// 3. Live Exclusions, Preferences, and Atomic Storage Persistence Check
+// ============================================================================
+
+test "live macOS E2E: exclusions lifecycle, preferences validation, and real VolumeInfo/FDA probes" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        deslop_platform.DarwinSys,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Memory,
+        deslop_platform.LivePlatform,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("deslop_qa_live_prefs_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = deslop_model.PlatformFs.canonicalize(tmp.path())?
+
+        let safe_folder = std.path.join(home, "Projects")
+        std.sys.Fs.make_dir_all(safe_folder)?
+        let sym_folder = std.path.join(home, "ProjectsLink")
+        std.os.symlink(safe_folder, sym_folder)?
+
+        // Preferences persistence + `validated_map_folder` symlink/outside-HOME guards
+        let updated = deslop_engine.update_preferences(
+            home,
+            .Macos,
+            deslop_model.AppPreferencesPatch {
+                locale: .Some(.Ru),
+                appearance: .Some(.Dark),
+                remember_last_map_folder: .Some(true),
+                last_map_folder: .Some(safe_folder.clone()),
+            },
+        )?
+        assert updated.locale == .Ru
+        assert updated.appearance == .Dark
+        assert updated.last_map_folder == .Some(safe_folder.clone())
+
+        let loaded = deslop_engine.load_preferences(home, .Macos)
+        assert loaded.has_persisted_preferences
+        assert loaded.preferences == updated
+
+        // Symlink and outside-HOME paths MUST be rejected by `validated_map_folder`
+        assert (try deslop_engine.validated_map_folder(sym_folder, home, .Macos))
+            is .Err(.SafetyViolation { .. })
+        assert (try deslop_engine.validated_map_folder("/tmp", home, .Macos))
+            is .Err(.SafetyViolation { .. })
+
+        let reset = deslop_engine.reset_preferences(home, .Macos)?
+        assert reset == deslop_engine.default_preferences()
+        assert !deslop_engine.load_preferences(home, .Macos).has_persisted_preferences
+
+        // Live exclusion add -> preflight blocks -> remove -> preflight admits
+        let claude_logs = std.path.join(home, ".claude/logs")
+        write_file_bytes(std.path.join(claude_logs, "old.log"), b"log content")?
+        let state = deslop_engine.EngineState.new(home)
+        let snap = deslop_engine.scan_snapshot(mut state, [], .Some(["claude"]))?
+        assert snap.categories.len() == 1u64
+        let cand_id = snap.categories[0u64].entries[0u64].id.clone()
+
+        let excls = deslop_engine.add_cleanup_exclusion(mut state, snap.id, cand_id)?
+        assert excls.len() == 1u64
+        let cids: [str; 1] = [cand_id.clone()]
+        let pf_blocked = deslop_engine.create_preflight(mut state, snap.id, cids)?
+        assert pf_blocked.entries.is_empty()
+        assert pf_blocked.blocked_entries.len() == 1u64
+        assert pf_blocked.blocked_entries[0u64].reason_code == .Excluded
+
+        let after_rm = deslop_engine.remove_cleanup_exclusion(mut state, excls[0u64].id)?
+        assert after_rm.is_empty()
+        let pf_ok = deslop_engine.create_preflight(mut state, snap.id, cids)?
+        assert pf_ok.entries.len() == 1u64
+
+        // Real macOS VolumeInfo & FDA probe
+        let di = deslop_engine.disk_info(home)
+        assert di.total > 0u64
+        assert di.free > 0u64
+        assert di.free <= di.total
+        let fda = deslop_model.DesktopBridge.probe_full_disk_access(home)
+        assert fda.state == .Unknown
+    }
+}
+
+// ============================================================================
+// 4. QA Evidence Witnesses (reproducing documented P2 findings for Wave 2/3 follow-up)
+// ============================================================================
+
+test "QA regression locks: treemap extreme-ratio/precision edges, cache root canonicalization, storage dir mode" {
+    // Regression A (P2-1 fixed in `deslop_map/src/treemap.blood`):
+    // `apply_gap_boxes` filters degenerate `0x0` tiles unconditionally even when `gap <= 0.0`.
+    let extreme: [u64; 2] = [std.u64.MAX, 1u64]
+    let g0 = deslop_map.layout_treemap_sizes(extreme, 0.5, 0.5, 0.0)
+    assert g0.len() == 1u64
+    assert g0[0u64].w > 0.0 && g0[0u64].h > 0.0
+    let g1 = deslop_map.layout_treemap_sizes(extreme, 100.0, 100.0, 1.0)
+    assert g1.len() == 1u64
+    assert g1[0u64].w > 0.0 && g1[0u64].h > 0.0
+
+    // Regression B (P2-2 fixed in `deslop_map/src/treemap.blood`):
+    // `cmp_weighted_desc` breaks `f64` ties using exact `size_u64` descending order (> 2^53).
+    let huge_pair: [u64; 2] = [std.u64.MAX - 1u64, std.u64.MAX]
+    let ordered = deslop_map.squarify_sizes(huge_pair, 100.0, 100.0)
+    assert ordered.len() == 2u64
+    assert ordered[0u64].size == std.u64.MAX
+    assert ordered[1u64].size == std.u64.MAX - 1u64
+
+    // Regression C & D (live macOS filesystem):
+    // C (P2-3 open, `deslop_platform/src/fs.blood`): file is strictly `0o600`; parent dir inherits umask.
+    // D (P2-4 fixed in `deslop_map/src/cache.blood`): `save_cached_map_snapshot` canonicalizes `root`,
+    //   so saving with `/var/folders/...` reloads cleanly against `/private/var/folders/...`.
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        deslop_platform.DarwinSys,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Memory,
+        deslop_platform.LivePlatform,
+        std.tasks.PoolTasks,
+        deslop_map.MapProgressSink.Noop,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("deslop_qa_witness_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raw_home = tmp.path()
+        let canon_home = deslop_model.PlatformFs.canonicalize(raw_home)?
+
+        let record_path = deslop_engine.run_path(canon_home, "run-mode-check", .Macos)
+        deslop_model.PlatformFs.write_atomic_fsync(record_path, b"{\"ok\":true}")?
+        let file_mode = deslop_model.PlatformFs.lstat(record_path)?.mode & 0x1FFu32
+        let runs_mode = deslop_model.PlatformFs.lstat(deslop_engine.runs_dir(canon_home, .Macos))?.mode & 0x1FFu32
+        // File itself is strictly private (`0o600` = `0x180`) and auto-created `runs/` dir is strictly `0o700` (`0x1C0`, P2-3 fixed)
+        assert (file_mode & 0x3Fu32) == 0u32
+        assert runs_mode == 0x1C0u32
+
+        // Verify Regression D when macOS `/var` symlink differs from `/private/var`
+        if raw_home != canon_home {
+            write_file_bytes(std.path.join(canon_home, "a/f.bin"), b"hello")?
+            let cancel = std.sync.Atomic.new<bool>(false)
+            let bundle = deslop_map.create_map_snapshot_with_options(
+                canon_home,
+                canon_home,
+                deslop_rules.RuleEnv.empty(),
+                .Macos,
+                deslop_map.MapScanOptions {
+                    max_depth: 3u64,
+                    min_size: 1u64,
+                    max_children_per_dir: 64u64,
+                    partial_on_cancel: false,
+                },
+                cancel,
+            )?
+            // Passing uncanonicalized `raw_home` now canonicalizes on save and reloads cleanly
+            deslop_map.save_cached_map_snapshot(canon_home, raw_home, bundle.snapshot, .Macos)?
+            assert deslop_map.load_cached_map_snapshot(canon_home, .Some(raw_home.clone()), .Macos).is_some()
+            // Passing canonical `bundle.snapshot.root.path` also reloads cleanly
+            deslop_map.save_cached_map_snapshot(
+                canon_home,
+                bundle.snapshot.root.path,
+                bundle.snapshot,
+                .Macos,
+            )?
+            assert deslop_map.load_cached_map_snapshot(canon_home, .Some(raw_home), .Macos).is_some()
+        }
+    }
+}

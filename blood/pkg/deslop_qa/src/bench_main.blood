@@ -1,0 +1,293 @@
+/// Read-only live macOS performance benchmark harness (`DESLOP-59`).
+///
+/// Measures:
+/// 1. Parallel (`PoolTasks`) vs sequential `deslop_map` scan on a generated 2,000-file / 100-dir
+///    isolated `TempDir` tree.
+/// 2. `deslop_engine.scan_snapshot` on a populated isolated fake `$HOME` tree.
+/// 3. Pure `deslop_map.squarify_sizes` / `layout_treemap_sizes` (64 & 1,000 tiles) and
+///    zero-alloc `hit_test_boxes`.
+/// 4. Strictly READ-ONLY host probes against real `$HOME` (`statvfs`, APFS purgeable, `disk_info`,
+///    `probe_full_disk_access`, `ExactRuleIndex` build, and read-only `claude`/`codex`/`maclogs`
+///    dry-run scan — NEVER modifies or deletes anything outside `TempDir`!).
+namespace deslop_qa
+
+priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+}
+
+priv fn populate_bench_tree(root: str, dir_count: u64, files_per_dir: u64)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let payload: Vec<u8> = Vec.filled<u8>(4_096u64, 42u8)
+    for d in 0u64..dir_count {
+        let dir = std.path.join(root, "bucket_$d")
+        std.sys.Fs.make_dir_all(dir)?
+        for f in 0u64..files_per_dir {
+            let file_path = std.path.join(dir, "item_$f.dat")
+            let fd = std.sys.Fs.open(file_path, .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, payload.view_of())?
+        }
+    }
+    // Also create a realistic cache directory so `ExactRuleIndex` and `deslop_engine` discover it
+    let cache_dir = std.path.join(root, "Library/Caches/com.figma.Desktop")
+    std.sys.Fs.make_dir_all(cache_dir)?
+    for i in 0u64..20u64 {
+        let p = std.path.join(cache_dir, "cache_$i.bin")
+        let fd = std.sys.Fs.open(p, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, payload.view_of())?
+    }
+}
+
+priv fn median3(a: u64, b: u64, c: u64) -> u64 {
+    let v: Vec<u64> = [a, b, c]
+    v.sort()
+    v[1u64]
+}
+
+/// Runs the full read-only benchmark suite and prints structured timings to stdout.
+pub fn run_qa_benchmarks()
+    needs {
+        std.sys.Stdio,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+        deslop_map.MapProgressSink,
+    }
+    fails { std.sys.IoError, deslop_model.FsError, deslop_map.MapError, deslop_engine.EngineError }
+{
+    print_line("=== Deslop Blood Backend Live Performance Benchmark (macOS arm64) ===")?
+
+    // 1. Isolated 2,000-file / 100-dir TempDir benchmark
+    let tmp = std.r#test.TempDir.with_prefix("deslop_qa_bench_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let bench_home = deslop_model.PlatformFs.canonicalize(tmp.path())?
+
+    let t_setup0 = std.perf.now_ns()
+    populate_bench_tree(bench_home, 100u64, 20u64)?
+    let setup_ns = std.perf.now_ns() - t_setup0
+    print_line("fixture_setup (2020 files / 101 dirs): ${format_ns_as_ms(setup_ns)}")?
+
+    let cancel = std.sync.Atomic.new<bool>(false)
+    let map_opts = deslop_map.MapScanOptions {
+        max_depth: 5u64,
+        min_size: 1u64,
+        max_children_per_dir: 64u64,
+        partial_on_cancel: false,
+    }
+
+    // Parallel `deslop_map` (3 runs, full end-to-end incl. ExactRuleIndex)
+    let par_times: Vec<u64> = []
+    let par_total_bytes: u64 = 0u64
+    for _ in 0u64..3u64 {
+        let t0 = std.perf.now_ns()
+        let bundle = deslop_map.create_map_snapshot_with_options(
+            bench_home,
+            bench_home,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            map_opts,
+            cancel,
+        )?
+        let dt = std.perf.now_ns() - t0
+        par_total_bytes = bundle.snapshot.root.size
+        par_times.push(dt)
+    }
+    let par_med = median3(par_times[0u64], par_times[1u64], par_times[2u64])
+    print_line(
+        "deslop_map parallel end-to-end (PoolTasks + ExactRuleIndex, 2020 files): median=${format_ns_as_ms(par_med)} (runs: ${format_ns_as_ms(par_times[0u64])}, ${format_ns_as_ms(par_times[1u64])}, ${format_ns_as_ms(par_times[2u64])}; total_bytes=$par_total_bytes)",
+    )?
+
+    // Prebuilt `ExactRuleIndex` apples-to-apples parallel vs sequential walk comparison (3 runs each)
+    let rule_idx = deslop_rules.exact_rule_index_with_env(
+        bench_home,
+        deslop_rules.RuleEnv.empty(),
+        .Macos,
+    )?
+    let par_walk_times: Vec<u64> = []
+    for run_i in 0u64..3u64 {
+        let t0 = std.perf.now_ns()
+        let bundle = deslop_map.create_map_snapshot_parallel_with_index(
+            bench_home,
+            rule_idx,
+            .Macos,
+            map_opts,
+            "par-$run_i",
+            1_700_000_000u64,
+            cancel,
+        )?
+        let dt = std.perf.now_ns() - t0
+        let _ = bundle.snapshot.root.size.black_box()
+        par_walk_times.push(dt)
+    }
+    let par_walk_med = median3(par_walk_times[0u64], par_walk_times[1u64], par_walk_times[2u64])
+    print_line(
+        "deslop_map parallel walk-only (PoolTasks, prebuilt index, 2020 files): median=${format_ns_as_ms(par_walk_med)} (runs: ${format_ns_as_ms(par_walk_times[0u64])}, ${format_ns_as_ms(par_walk_times[1u64])}, ${format_ns_as_ms(par_walk_times[2u64])})",
+    )?
+
+    let seq_times: Vec<u64> = []
+    for run_i in 0u64..3u64 {
+        let t0 = std.perf.now_ns()
+        let bundle = deslop_map.create_map_snapshot_deterministic(
+            bench_home,
+            bench_home,
+            rule_idx,
+            .Macos,
+            map_opts,
+            "seq-$run_i",
+            1_700_000_000u64,
+            cancel,
+            { _ => {} },
+        )?
+        let dt = std.perf.now_ns() - t0
+        let _ = bundle.snapshot.root.size.black_box()
+        seq_times.push(dt)
+    }
+    let seq_med = median3(seq_times[0u64], seq_times[1u64], seq_times[2u64])
+    print_line(
+        "deslop_map sequential walk-only (prebuilt index, 2020 files): median=${format_ns_as_ms(seq_med)} (runs: ${format_ns_as_ms(seq_times[0u64])}, ${format_ns_as_ms(seq_times[1u64])}, ${format_ns_as_ms(seq_times[2u64])})",
+    )?
+
+    // `deslop_engine.scan_snapshot` on isolated fake `$HOME` (3 runs)
+    let eng_times: Vec<u64> = []
+    let eng_cats: u64 = 0u64
+    let eng_state = deslop_engine.EngineState.new(bench_home)
+    for _ in 0u64..3u64 {
+        let t0 = std.perf.now_ns()
+        let snap = deslop_engine.scan_snapshot(mut eng_state, [], .None)?
+        let dt = std.perf.now_ns() - t0
+        eng_cats = snap.categories.len()
+        eng_times.push(dt)
+    }
+    let eng_med = median3(eng_times[0u64], eng_times[1u64], eng_times[2u64])
+    print_line(
+        "deslop_engine.scan_snapshot (fake HOME, full 12 rules + native tools): median=${format_ns_as_ms(eng_med)} (runs: ${format_ns_as_ms(eng_times[0u64])}, ${format_ns_as_ms(eng_times[1u64])}, ${format_ns_as_ms(eng_times[2u64])}; categories=$eng_cats)",
+    )?
+
+    // 2. Pure Treemap layout + zero-alloc hit test benchmark
+    let sizes64: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    for i in 0u64..64u64 {
+        sizes64.push((64u64 - i) * 1_048_576u64)
+    }
+    let t_tm64 = std.perf.now_ns()
+    let boxes64: Vec<deslop_map.LayoutBox> = []
+    for _ in 0u64..100u64 {
+        boxes64 = deslop_map.layout_treemap_sizes(sizes64.view_of(), 1040.0, 620.0, 4.0)
+    }
+    let tm64_per_ns = (std.perf.now_ns() - t_tm64) / 100u64
+    print_line("treemap layout (64 tiles, 100x avg): ${format_ns_as_us(tm64_per_ns)} (visible=${boxes64.len()})")?
+
+    let sizes1k: Vec<u64> = Vec.with_capacity<u64>(1_000u64)
+    for i in 0u64..1_000u64 {
+        sizes1k.push((1_000u64 - i) * 65_536u64)
+    }
+    let t_tm1k = std.perf.now_ns()
+    let boxes1k = deslop_map.squarify_sizes(sizes1k.view_of(), 1440.0, 900.0)
+    let tm1k_ns = std.perf.now_ns() - t_tm1k
+    print_line("treemap squarify_sizes (1,000 tiles): ${format_ns_as_us(tm1k_ns)} (rects=${boxes1k.len()})")?
+
+    let allocs_before = std.perf.heap_allocs()
+    let t_hit = std.perf.now_ns()
+    let hits: u64 = 0u64
+    for i in 0u64..10_000u64 {
+        let px = ((i * 37u64) % 1040u64).to_f64()
+        let py = ((i * 53u64) % 620u64).to_f64()
+        if deslop_map.hit_test_boxes(boxes64.view_of(), px, py).is_some() {
+            hits += 1u64
+        }
+    }
+    let hit_ns = std.perf.now_ns() - t_hit
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    print_line("treemap hit_test_boxes (10,000 queries): ${format_ns_as_us(hit_ns)} (hits=$hits, heap_allocs_delta=$allocs_delta)")?
+
+    // 3. Strictly READ-ONLY host probes against real `$HOME` (NEVER modifies or deletes anything)
+    if std.sys.Env.var("HOME") is .Some(real_home) && !real_home.is_empty() {
+        let t_statfs = std.perf.now_ns()
+        let vs = deslop_engine.volume_stats(real_home)
+        let purgeable = deslop_model.VolumeInfo.apfs_purgeable_bytes(real_home, vs.free)
+        let statfs_ns = std.perf.now_ns() - t_statfs
+        print_line(
+            "host_readonly statfs + APFS purgeable: ${format_ns_as_us(statfs_ns)} (vol=${vs.id}, total_gb=${vs.total / 1_000_000_000u64}, free_gb=${vs.free / 1_000_000_000u64}, purgeable=${purgeable ?? 0u64})",
+        )?
+
+        let t_di = std.perf.now_ns()
+        let di = deslop_engine.disk_info(real_home)
+        let di_ns = std.perf.now_ns() - t_di
+        print_line(
+            "host_readonly disk_info (incl. tmutil snapshots): ${format_ns_as_ms(di_ns)} (local_snaps=${di.local_snapshot_count ?? 0u64})",
+        )?
+
+        let t_fda = std.perf.now_ns()
+        let fda = deslop_model.DesktopBridge.probe_full_disk_access(real_home)
+        let fda_ns = std.perf.now_ns() - t_fda
+        print_line(
+            "host_readonly probe_full_disk_access: ${format_ns_as_us(fda_ns)} (state=${fda.state}, checked=${fda.checked_paths.len()}, denied=${fda.denied_paths.len()})",
+        )?
+
+        let t_idx = std.perf.now_ns()
+        let host_env = deslop_rules.RuleEnv.from_host()
+        let host_idx = deslop_rules.exact_rule_index_with_env(real_home, host_env, .Macos)?
+        let idx_ns = std.perf.now_ns() - t_idx
+        print_line(
+            "host_readonly ExactRuleIndex build (real HOME): ${format_ns_as_ms(idx_ns)} (indexed_roots=${host_idx.len()})",
+        )?
+
+        // Strictly read-only dry-run scan of lightweight rules on real `$HOME`
+        let ro_state = deslop_engine.EngineState.with_env(real_home, host_env)
+        let t_ro = std.perf.now_ns()
+        let ro_snap = deslop_engine.scan_snapshot(
+            mut ro_state,
+            [],
+            .Some(["claude", "codex", "maclogs"]),
+        )?
+        let ro_ns = std.perf.now_ns() - t_ro
+        let ro_entries: u64 = 0u64
+        for cat in ro_snap.categories {
+            ro_entries += cat.entries.len()
+        }
+        print_line(
+            "host_readonly scan_snapshot dry-run (claude+codex+maclogs on real HOME): ${format_ns_as_ms(ro_ns)} (categories=${ro_snap.categories.len()}, entries=$ro_entries)",
+        )?
+    }
+
+    if std.perf.peak_rss_bytes() is .Some(rss) {
+        let rss_mib = rss / (1_024u64 * 1_024u64)
+        print_line("process peak_rss: $rss_mib MiB ($rss bytes)")?
+    }
+}
+
+/// Standalone entry point runnable via `blood --db /tmp/blood-db-qa run --release pkg/deslop_qa/src/bench_main.blood`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        deslop_platform.DarwinSys,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Memory,
+        deslop_platform.LivePlatform,
+        std.tasks.PoolTasks,
+        deslop_map.MapProgressSink.Noop,
+    } {
+        try {
+            run_qa_benchmarks()?
+            0u8
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("benchmark IoError: $path")
+                1u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("benchmark failed")
+                1u8
+            }
+        }
+    }
+}

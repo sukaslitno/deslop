@@ -1,0 +1,586 @@
+/// Property-based verification (`pkg/verify`) and LIVE macOS `TempDir` E2E tests for
+/// `deslop_schedule` (`DESLOP-8`), including real Apple `/usr/bin/plutil -lint` plist validation
+/// and real-disk strictly GREEN-only scheduled cleanup checks.
+namespace deslop_qa
+
+// ============================================================================
+// 1. Property Tests (`pkg/verify`, 60 trials/seed): Strictly GREEN-Only Selection & Runner
+// ============================================================================
+
+priv fn make_qa_empty_breakdown() -> deslop_model.CleanupBreakdownSnapshot {
+    deslop_model.CleanupBreakdownSnapshot {
+        snapshot_id: "snap-qa",
+        volume_id: "/dev/disk3s1s1",
+        volume_capacity_bytes: 500_000_000_000u64,
+        volume_available_bytes: 100_000_000_000u64,
+        measurement_kind: .Allocated,
+        completed_at: 1_798_448_400u64,
+        scope: "exactRuleEngineHome",
+        is_partial: false,
+        skipped_roots: [],
+        categories: [],
+    }
+}
+
+priv fn draw_tier(mut t: std.Tape) -> deslop_model.Tier {
+    let p = t.pick(3u64)
+    if p == 0u64 { .Green } else if p == 1u64 { .Yellow } else { .Red }
+}
+
+priv fn draw_category_spec(mut t: std.Tape) -> (str, deslop_model.Tier, Option<str>, bool) {
+    // Returns (cat_id, cat_tier, cat_manual, is_category_always_disallowed)
+    let p = t.pick(10u64)
+    if p == 0u64 {
+        ("claude", .Green, .None, false)
+    } else if p == 1u64 {
+        ("appcache", .Green, .Some("Open app"), false)
+    } else if p == 2u64 {
+        ("pkg", .Yellow, .None, false)
+    } else if p == 3u64 {
+        ("browsers", .Green, .Some("Reopen browser"), false)
+    } else if p == 4u64 {
+        ("project", .Green, .Some("Rebuild"), true)
+    } else if p == 5u64 {
+        ("project:/Users/qa/repo", .Yellow, .Some("Rebuild"), true)
+    } else if p == 6u64 {
+        ("review_models", .Red, .Some("ollama rm"), true)
+    } else if p == 7u64 {
+        ("review_dev", .Red, .Some("Review manually"), true)
+    } else if p == 8u64 {
+        ("custom_manual_cat", .Green, .Some("Manual only"), true)
+    } else {
+        ("codex", .Yellow, .Some("Run Codex"), true)
+    }
+}
+
+test "property: select_safe_green_ids and run_scheduled_cleanup_at NEVER delete YELLOW, RED, project, manual, excluded, busy, or protected" (seed: u64) {
+    provide { deslop_platform.MockPlatform } {
+        let home = "/Users/qa_sched"
+        let opts = verify.TrialOptions {
+            seed: seed + 701u64,
+            trials: 60u64,
+            name: "schedule_strictly_green_safety",
+        }
+        verify.property(opts) { mut t =>
+            // Part A: Randomized synthetic ScanSnapshot checks on `select_safe_green_ids`.
+            let cat_count = t.uint_span(0u64, 8u64)
+            let categories: Vec<deslop_model.Category> = []
+            let forbidden_ids: Set<str> = Set.new()
+            let seq: u64 = 0u64
+
+            for _ in 0u64..cat_count {
+                let (cat_id, cat_tier, cat_manual, cat_disallowed) = draw_category_spec(mut t)
+                let entry_count = t.uint_span(1u64, 5u64)
+                let entries: Vec<deslop_model.Entry> = []
+                let cat_total: u64 = 0u64
+                for _ in 0u64..entry_count {
+                    seq += 1u64
+                    let eid = "cand-$seq"
+                    let etier = draw_tier(mut t)
+                    let is_sw = t.pick(5u64) == 0u64
+                    let epath = if is_sw {
+                        "$home/Library/Application Support/Slack/Service Worker/CacheStorage"
+                    } else {
+                        "$home/Library/Caches/item-$seq"
+                    }
+                    let esize = t.uint_span(0u64, 50_000_000u64)
+                    cat_total = deslop_engine.saturating_add_u64(cat_total, esize)
+                    if cat_disallowed || etier != .Green || is_sw {
+                        let _ = forbidden_ids.insert(eid.clone())
+                    }
+                    entries.push(deslop_model.Entry {
+                        id: eid,
+                        path: epath,
+                        owner: "Owner",
+                        tier: etier,
+                        size: esize,
+                        size_known: true,
+                        size_approximate: false,
+                        reason: "synthetic",
+                        scope: "Exact owned cache path",
+                        restore: .None,
+                    })
+                }
+                categories.push(deslop_model.Category {
+                    id: cat_id,
+                    title: "Synthetic",
+                    tier: cat_tier,
+                    note: "Synthetic",
+                    manual: cat_manual,
+                    entries,
+                    total: cat_total,
+                })
+            }
+
+            let snap = deslop_model.ScanSnapshot {
+                id: "snap-qa",
+                policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+                categories,
+                skipped_roots: [],
+                denied_paths: [],
+                full_disk_access: .Granted,
+                breakdown: make_qa_empty_breakdown(),
+            }
+            let (selected_ids, _, _) = deslop_schedule.select_safe_green_ids(snap)
+            for sid in selected_ids {
+                if forbidden_ids.contains(sid) {
+                    return false
+                }
+            }
+
+            // Part B: Full end-to-end `run_scheduled_cleanup_at` on randomized MockPlatform state.
+            deslop_platform.MockFsCtrl.reset()
+            deslop_platform.MockProcessCtrl.reset()
+            deslop_platform.MockVolumeCtrl.reset()
+            deslop_platform.MockFsCtrl.add_dir(home, 0x1EDu32)
+            deslop_platform.MockProcessCtrl.set_uid(501u32)
+            deslop_platform.MockProcessCtrl.set_command_result(
+                "/bin/hostname",
+                .Ok(deslop_model.CommandOutput {
+                    exit_code: 0i32,
+                    stdout: "qa-mac.local\n",
+                    stderr: "",
+                    timed_out: false,
+                }),
+            )
+            deslop_platform.MockProcessCtrl.set_command_result(
+                "/usr/sbin/lsof",
+                .Ok(deslop_model.CommandOutput {
+                    exit_code: 0i32,
+                    stdout: "",
+                    stderr: "",
+                    timed_out: false,
+                }),
+            )
+
+            // Always seed protected files, YELLOW caches, RED items, and project artifacts.
+            let p_claude = "$home/.claude/settings.json"
+            let p_codex = "$home/.codex/auth.json"
+            let p_ssh = "$home/.ssh/id_ed25519"
+            let y_pw = "$home/Library/Caches/ms-playwright/chromium"
+            let y_pnpm = "$home/Library/pnpm/store/v3/blob"
+            let y_sw = "$home/Library/Application Support/Slack/Service Worker/CacheStorage/sw.bin"
+            let r_ollama = "$home/.ollama/models/llama.gguf"
+            let r_archives = "$home/Library/Developer/Xcode/Archives/app.xcarchive"
+            let proj_nm = "$home/Projects/app/node_modules/x/index.js"
+
+            deslop_platform.MockFsCtrl.add_file(p_claude, b"{}", 4_096u64)
+            deslop_platform.MockFsCtrl.add_file(p_codex, b"{}", 4_096u64)
+            deslop_platform.MockFsCtrl.add_file(p_ssh, b"KEY", 4_096u64)
+            deslop_platform.MockFsCtrl.add_file_sized(y_pw, 40_000u64, 40_000u64)
+            deslop_platform.MockFsCtrl.add_file_sized(y_pnpm, 40_000u64, 40_000u64)
+            deslop_platform.MockFsCtrl.add_file_sized(y_sw, 40_000u64, 40_000u64)
+            deslop_platform.MockFsCtrl.add_file_sized(r_ollama, 100_000u64, 100_000u64)
+            deslop_platform.MockFsCtrl.add_file_sized(r_archives, 100_000u64, 100_000u64)
+            deslop_platform.MockFsCtrl.add_file("$home/Projects/app/package.json", b"{}", 4_096u64)
+            deslop_platform.MockFsCtrl.add_file_sized(proj_nm, 40_000u64, 40_000u64)
+
+            // Randomly seed GREEN candidates + exclusions + busy Figma process.
+            let g_claude = "$home/.claude/shell-snapshots"
+            let g_figma = "$home/Library/Caches/com.figma.Desktop"
+            let has_g_claude = t.bool()
+            let has_g_figma = t.bool()
+            if has_g_claude {
+                deslop_platform.MockFsCtrl.add_file_sized("$g_claude/s.sh", 8_192u64, 8_192u64)
+            }
+            if has_g_figma {
+                deslop_platform.MockFsCtrl.add_file_sized("$g_figma/c.bin", 16_384u64, 16_384u64)
+            }
+
+            let exclude_claude = t.bool()
+            if exclude_claude {
+                let doc = deslop_model.ExclusionsDocument {
+                    schema_version: deslop_model.EXCLUSIONS_SCHEMA_VERSION,
+                    revision: 1u64,
+                    entries: [
+                        deslop_model.CleanupExclusion {
+                            id: "excl-c",
+                            rule_id: "claude",
+                            owner: "Claude Code",
+                            path: g_claude.clone(),
+                            created_at: 1_798_448_400u64,
+                        },
+                    ],
+                }
+                if (try deslop_engine.persist_exclusions(home, .Macos, doc)).is_err() {
+                    return false
+                }
+            }
+
+            let figma_busy = t.bool()
+            if figma_busy {
+                deslop_platform.MockProcessCtrl.add_process(deslop_model.ProcessEntry {
+                    uid: 501u32,
+                    pid: 5555u32,
+                    comm_path: "/Applications/Figma.app/Contents/MacOS/Figma",
+                    comm_name: "Figma",
+                })
+            }
+
+            let dry_mode = t.bool()
+            let force_dry = t.bool()
+            let high_thresh = t.bool()
+            let cfg = deslop_schedule.ScheduleConfig {
+                schema_version: deslop_schedule.SCHEDULE_SCHEMA_VERSION,
+                enabled: true,
+                cadence: .Daily { hour: 10u8, minute: 0u8 },
+                mode: if dry_mode { .DryRunNotify } else { .CleanSafe },
+                min_reclaimable_bytes: if high_thresh { 1_000_000u64 } else { 0u64 },
+                notify_on_complete: true,
+                last_run_at: .None,
+                last_run_id: .None,
+                last_status: .None,
+                last_freed_bytes: 0u64,
+                last_error: .None,
+            }
+
+            let report = deslop_schedule.run_scheduled_cleanup_at(
+                home,
+                deslop_rules.RuleEnv.empty(),
+                .Macos,
+                cfg,
+                1_798_448_400u64,
+                force_dry,
+            )
+
+            // HARD INVARIANTS: protected, YELLOW, RED, and project files MUST ALWAYS survive!
+            if !deslop_platform.MockFsCtrl.exists(p_claude)
+                || !deslop_platform.MockFsCtrl.exists(p_codex)
+                || !deslop_platform.MockFsCtrl.exists(p_ssh)
+                || !deslop_platform.MockFsCtrl.exists(y_pw)
+                || !deslop_platform.MockFsCtrl.exists(y_pnpm)
+                || !deslop_platform.MockFsCtrl.exists(y_sw)
+                || !deslop_platform.MockFsCtrl.exists(r_ollama)
+                || !deslop_platform.MockFsCtrl.exists(r_archives)
+                || !deslop_platform.MockFsCtrl.exists(proj_nm)
+            {
+                return false
+            }
+
+            // Excluded GREEN and busy-owner GREEN MUST NEVER be deleted!
+            if has_g_claude && exclude_claude && !deslop_platform.MockFsCtrl.exists("$g_claude/s.sh") {
+                return false
+            }
+            if has_g_figma && figma_busy && !deslop_platform.MockFsCtrl.exists("$g_figma/c.bin") {
+                return false
+            }
+
+            // DryRun / force_dry / high threshold MUST NEVER delete anything!
+            if dry_mode || force_dry || high_thresh {
+                if report.clean_result.is_some() {
+                    return false
+                }
+                if has_g_claude && !deslop_platform.MockFsCtrl.exists("$g_claude/s.sh") {
+                    return false
+                }
+                if has_g_figma && !deslop_platform.MockFsCtrl.exists("$g_figma/c.bin") {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+// ============================================================================
+// 2. Property Test (`pkg/verify`, 60 trials/seed): Next-Run Math & Config JSON
+// ============================================================================
+
+test "property: next_run_unix_with_tz_offset is strictly future, bounded, and ScheduleConfig JSON round-trips" (seed: u64) {
+    let opts = verify.TrialOptions {
+        seed: seed + 702u64,
+        trials: 60u64,
+        name: "schedule_next_run_and_json",
+    }
+    verify.property(opts) { mut t =>
+        let enabled = t.bool()
+        let cadence_kind = t.pick(3u64)
+        let cadence: deslop_schedule.ScheduleCadence = if cadence_kind == 0u64 {
+            .Daily {
+                hour: t.uint_span(0u64, 23u64).to_u8(),
+                minute: t.uint_span(0u64, 59u64).to_u8(),
+            }
+        } else if cadence_kind == 1u64 {
+            .Weekly {
+                weekday: t.uint_span(0u64, 6u64).to_u8(),
+                hour: t.uint_span(0u64, 23u64).to_u8(),
+                minute: t.uint_span(0u64, 59u64).to_u8(),
+            }
+        } else {
+            .IntervalHours { hours: t.uint_span(1u64, 720u64).to_u32() }
+        }
+
+        let now_secs = t.uint_span(1_500_000_000u64, 2_200_000_000u64)
+        let tz_offset = t.int_span(-43_200i64, 50_400i64)
+        let last_run: Option<u64> = if t.bool() {
+            .Some(t.uint_span(1_500_000_000u64, now_secs))
+        } else {
+            .None
+        }
+        let cfg = deslop_schedule.ScheduleConfig {
+            schema_version: deslop_schedule.SCHEDULE_SCHEMA_VERSION,
+            enabled,
+            cadence,
+            mode: if t.bool() { .CleanSafe } else { .DryRunNotify },
+            min_reclaimable_bytes: t.uint_span(0u64, 10_000_000_000u64),
+            notify_on_complete: t.bool(),
+            last_run_at: last_run,
+            last_run_id: if t.bool() { .Some("run-prop-1") } else { .None },
+            last_status: if t.bool() { .Some(.Cleaned) } else { .None },
+            last_freed_bytes: t.uint_span(0u64, 1_000_000_000u64),
+            last_error: .None,
+        }
+
+        // JSON round-trip must be lossless.
+        let encoded = std.json.encode<deslop_schedule.ScheduleConfig>(cfg)
+        let decoded = match try std.json.decode<deslop_schedule.ScheduleConfig>(encoded) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if decoded != cfg {
+            return false
+        }
+
+        let next_opt = deslop_schedule.next_run_unix_with_tz_offset(cfg, now_secs, tz_offset)
+        if !enabled {
+            return next_opt == .None
+        }
+        let .Some(next) = next_opt else {
+            return false
+        }
+        if next <= now_secs {
+            return false
+        }
+        let delta = next - now_secs
+        match cadence {
+            .Daily { hour, minute } => {
+                if delta > 86_400u64 {
+                    return false
+                }
+                let local_next = next.to_i64() + tz_offset
+                let tod = ((local_next % 86_400i64) + 86_400i64) % 86_400i64
+                let expected_tod = hour.to_i64() * 3_600i64 + minute.to_i64() * 60i64
+                tod == expected_tod
+            },
+            .Weekly { weekday, hour, minute } => {
+                if delta > 604_800u64 {
+                    return false
+                }
+                let local_next = next.to_i64() + tz_offset
+                let rem = ((local_next % 86_400i64) + 86_400i64) % 86_400i64
+                let expected_tod = hour.to_i64() * 3_600i64 + minute.to_i64() * 60i64
+                if rem != expected_tod {
+                    return false
+                }
+                let day = (local_next - rem) / 86_400i64
+                let wd = (((day + 4i64) % 7i64) + 7i64) % 7i64
+                wd == weekday.to_i64()
+            },
+            .IntervalHours { hours } => {
+                delta <= hours.to_u64() * 3_600u64
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 3. Live macOS `TempDir` E2E: Real `plutil -lint` + Real-Disk Scheduled Cleanup
+// ============================================================================
+
+test "live macOS E2E: generated LaunchAgent plists pass /usr/bin/plutil -lint and real-disk scheduled cleanup preserves non-GREEN & writes 0600/0700 storage" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        deslop_platform.DarwinSys,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Memory,
+        deslop_platform.LivePlatform,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("deslop_qa_live_schedule_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = deslop_model.PlatformFs.canonicalize(tmp.path())?
+
+        // 1. Validate ALL 3 cadence plist variants (including XML special chars in path) with real `/usr/bin/plutil -lint`!
+        let cadences: [deslop_schedule.ScheduleCadence; 3] = [
+            .Daily { hour: 9u8, minute: 30u8 },
+            .Weekly { weekday: 1u8, hour: 10u8, minute: 0u8 },
+            .IntervalHours { hours: 24u32 },
+        ]
+        for idx in 0u64..3u64 {
+            let cfg = deslop_schedule.default_schedule_config()
+            cfg.enabled = true
+            cfg.cadence = cadences[idx]
+            cfg.mode = if idx == 1u64 { .DryRunNotify } else { .CleanSafe }
+            let exe = "/Applications/Deslop & 'Test' <1>/Contents/MacOS/Deslop"
+            let xml = deslop_schedule.render_launch_agent_plist(exe, home, cfg)?
+            let plist_file = std.path.join(home, "plist_lint_$idx.plist")
+            deslop_model.PlatformFs.write_atomic_fsync(
+                plist_file,
+                std.bytes.of_str(xml).view_of(),
+            )?
+            let plutil_args: [str; 2] = ["-lint", plist_file]
+            let lint_out = deslop_model.ProcessProbe.run_command(
+                "/usr/bin/plutil",
+                plutil_args,
+                5_000u64,
+                .None,
+            )?
+            assert lint_out.exit_code == 0i32
+            assert lint_out.stdout.contains(": OK")
+        }
+
+        // 2. Seed realistic isolated fake `$HOME` on real macOS APFS disk.
+        let blob_8k: Vec<u8> = Vec.filled<u8>(8_192u64, 71u8)
+        let blob_16k: Vec<u8> = Vec.filled<u8>(16_384u64, 72u8)
+
+        // Protected Claude/Codex/SSH files (MUST NEVER be touched)
+        let claude_settings = std.path.join(home, ".claude/settings.json")
+        let claude_memory = std.path.join(home, ".claude/projects/alpha/memory.md")
+        let codex_auth = std.path.join(home, ".codex/auth.json")
+        let ssh_key = std.path.join(home, ".ssh/id_ed25519")
+        write_file_bytes(claude_settings, b"{\"theme\":\"dark\"}")?
+        write_file_bytes(claude_memory, b"# memory")?
+        write_file_bytes(codex_auth, b"{\"token\":\"secret\"}")?
+        write_file_bytes(ssh_key, b"PRIVATE-KEY")?
+
+        // Safe GREEN cold caches (no running app interference on host Mac)
+        let claude_snaps = std.path.join(home, ".claude/shell-snapshots")
+        let figma_shipit = std.path.join(home, "Library/Caches/com.figma.Desktop.ShipIt")
+        write_file_bytes(std.path.join(claude_snaps, "snap.sh"), blob_8k.view_of())?
+        write_file_bytes(std.path.join(figma_shipit, "update.bin"), blob_16k.view_of())?
+
+        // YELLOW caches (MUST NEVER be deleted by scheduled cleanup)
+        let playwright_bin = std.path.join(home, "Library/Caches/ms-playwright/chromium/chrome")
+        let pnpm_blob = std.path.join(home, "Library/pnpm/store/v3/files/ab")
+        let sw_cache = std.path.join(
+            home,
+            "Library/Application Support/Slack/Service Worker/CacheStorage/sw.bin",
+        )
+        let derived_obj = std.path.join(home, "Library/Developer/Xcode/DerivedData/Demo/out.o")
+        write_file_bytes(playwright_bin, blob_16k.view_of())?
+        write_file_bytes(pnpm_blob, blob_16k.view_of())?
+        write_file_bytes(sw_cache, blob_16k.view_of())?
+        write_file_bytes(derived_obj, blob_16k.view_of())?
+
+        // RED manual items (MUST NEVER be deleted)
+        let ollama_blob = std.path.join(home, ".ollama/models/blobs/sha256-model")
+        let xcode_archive = std.path.join(
+            home,
+            "Library/Developer/Xcode/Archives/2026-12-28/App.xcarchive/Info.plist",
+        )
+        write_file_bytes(ollama_blob, blob_16k.view_of())?
+        write_file_bytes(xcode_archive, blob_8k.view_of())?
+
+        // Project artifact (MUST NEVER be scanned or deleted)
+        let proj_nm = std.path.join(home, "Projects/demo/node_modules/pkg/index.js")
+        write_file_bytes(std.path.join(home, "Projects/demo/package.json"), b"{\"name\":\"demo\"}")?
+        write_file_bytes(proj_nm, blob_8k.view_of())?
+
+        let now_secs: u64 = 1_798_448_400u64
+
+        // 3. Forced dry-run inspects GREEN caches without deleting or writing `schedule.json`.
+        let dry_cfg = deslop_schedule.ScheduleConfig {
+            schema_version: deslop_schedule.SCHEDULE_SCHEMA_VERSION,
+            enabled: true,
+            cadence: .Weekly { weekday: 1u8, hour: 10u8, minute: 0u8 },
+            mode: .CleanSafe,
+            min_reclaimable_bytes: 0u64,
+            notify_on_complete: true,
+            last_run_at: .None,
+            last_run_id: .None,
+            last_status: .None,
+            last_freed_bytes: 0u64,
+            last_error: .None,
+        }
+        let dry_rep = deslop_schedule.run_scheduled_cleanup_at(
+            home,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            dry_cfg,
+            now_secs,
+            true,
+        )
+        assert dry_rep.status == .DryRun
+        assert dry_rep.estimated_reclaimable_bytes > 0u64
+        assert dry_rep.clean_result == .None
+        assert (try deslop_model.PlatformFs.lstat(claude_snaps)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(figma_shipit)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(
+            deslop_schedule.schedule_config_path(home, .Macos),
+        )) is .Err(.NotFound { .. })
+
+        // 4. Full real-disk `.CleanSafe` run!
+        let clean_rep = deslop_schedule.run_scheduled_cleanup_at(
+            home,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            dry_cfg,
+            now_secs + 10u64,
+            false,
+        )
+        assert clean_rep.status == .Cleaned
+        let .Some(clean_res) = clean_rep.clean_result else {
+            assert false
+            return
+        }
+        assert clean_res.freed > 0u64
+        assert clean_res.free_space_before.is_some()
+        assert clean_res.free_space_after.is_some()
+        assert clean_res.record_error == .None
+        let .Some(run_id) = clean_res.run_id else {
+            assert false
+            return
+        }
+
+        // GREEN cold caches deleted on real APFS disk!
+        assert (try deslop_model.PlatformFs.lstat(claude_snaps)) is .Err(.NotFound { .. })
+        assert (try deslop_model.PlatformFs.lstat(figma_shipit)) is .Err(.NotFound { .. })
+
+        // ALL YELLOW, RED, project, and protected files remain 100% intact!
+        assert (try deslop_model.PlatformFs.lstat(playwright_bin)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(pnpm_blob)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(sw_cache)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(derived_obj)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(ollama_blob)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(xcode_archive)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(proj_nm)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(claude_settings)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(claude_memory)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(codex_auth)) is .Ok(_)
+        assert (try deslop_model.PlatformFs.lstat(ssh_key)) is .Ok(_)
+
+        // Verify `schedule.json` mode `0o600` inside `0o700` app-data dir + persisted metadata!
+        let sched_path = deslop_schedule.schedule_config_path(home, .Macos)
+        let sched_stat = deslop_model.PlatformFs.lstat(sched_path)?
+        assert sched_stat.kind == .File
+        assert (sched_stat.mode & 0x3Fu32) == 0u32
+        let app_dir_mode = deslop_model.PlatformFs.lstat(
+            deslop_engine.app_data_dir(home, .Macos),
+        )?.mode & 0x1FFu32
+        assert app_dir_mode == 0x1C0u32
+
+        let persisted = deslop_schedule.load_schedule_config(home, .Macos)
+        assert persisted.last_run_at == .Some(now_secs + 10u64)
+        assert persisted.last_run_id == .Some(run_id.clone())
+        assert persisted.last_status == .Some(.Cleaned)
+        assert persisted.last_freed_bytes == clean_res.freed
+        assert persisted.last_error == .None
+
+        // Verify `runs/run-*.json` (`RUN_SCHEMA_VERSION == 3`) exists with `0o600` in `0o700` dir!
+        let run_file = deslop_engine.run_path(home, run_id, .Macos)
+        let run_stat = deslop_model.PlatformFs.lstat(run_file)?
+        assert (run_stat.mode & 0x3Fu32) == 0u32
+        let runs_dir_mode = deslop_model.PlatformFs.lstat(
+            deslop_engine.runs_dir(home, .Macos),
+        )?.mode & 0x1FFu32
+        assert runs_dir_mode == 0x1C0u32
+
+        let history = deslop_engine.load_run_history(home, .Macos)
+        assert history.len() == 1u64
+        assert history[0u64].id == run_id
+        assert history[0u64].schema_version == deslop_model.RUN_SCHEMA_VERSION
+        assert history[0u64].schema_version == 3u8
+        assert history[0u64].status == .Completed
+        assert history[0u64].freed == clean_res.freed
+    }
+}
