@@ -1,0 +1,495 @@
+/// JSON schema compatibility and open-service tests for `deslop_model`.
+namespace deslop_model
+
+test "preferences.json matches exact real App Support persisted format" {
+    let raw = """
+        {
+          "schemaVersion": 1,
+          "locale": "ru",
+          "appearance": "system",
+          "safeCandidateSelection": "automatic",
+          "sizeUnits": "binary",
+          "rememberLastMapFolder": false,
+          "lastMapFolder": null
+        }
+        """
+    let prefs = std.json.decode<AppPreferences>(raw)?
+    assert prefs.schema_version == PREFERENCES_SCHEMA_VERSION
+    assert prefs.locale == .Ru
+    assert prefs.appearance == .System
+    assert prefs.safe_candidate_selection == .Automatic
+    assert prefs.size_units == .Binary
+    assert !prefs.remember_last_map_folder
+    assert prefs.last_map_folder is .None
+
+    let encoded = std.json.encode<AppPreferences>(prefs)
+    assert encoded.contains(r#""schemaVersion":1"#)
+    assert encoded.contains(r#""locale":"ru""#)
+    assert encoded.contains(r#""appearance":"system""#)
+    assert encoded.contains(r#""safeCandidateSelection":"automatic""#)
+    assert encoded.contains(r#""sizeUnits":"binary""#)
+    assert encoded.contains(r#""rememberLastMapFolder":false"#)
+    assert encoded.contains(r#""lastMapFolder":null"#)
+    assert std.json.decode<AppPreferences>(encoded)? == prefs
+
+    let patch = AppPreferencesPatch { locale: .Some(.En), appearance: .Some(.Dark) }
+    let patch_json = std.json.encode<AppPreferencesPatch>(patch)
+    assert patch_json == r#"{"locale":"en","appearance":"dark"}"#
+    assert std.json.decode<AppPreferencesPatch>(patch_json)? == patch
+
+    let resp = PreferencesResponse { preferences: prefs, has_persisted_preferences: true }
+    let resp_json = std.json.encode<PreferencesResponse>(resp)
+    assert resp_json.contains(r#""hasPersistedPreferences":true"#)
+    assert std.json.decode<PreferencesResponse>(resp_json)? == resp
+}
+
+test "runs/run-*.json matches exact real persisted RunRecord format" {
+    let raw = """
+        {
+          "id": "run-1797712512-1797712512882793000-88990-3",
+          "schema_version": 3,
+          "policy_fingerprint": "2026-12-17-snapshot-v4",
+          "started_at": 1797712512,
+          "completed_at": 1797712527,
+          "status": "completed",
+          "freed": 7313088512,
+          "freed_size_unknown": false,
+          "deleted": 46,
+          "completed": 0,
+          "skipped": 0,
+          "errors": 0,
+          "actions": [
+            {
+              "candidateId": "candidate-11",
+              "path": "/Users/apple/Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches",
+              "method": "delete",
+              "status": "completed",
+              "detail": "deleted after safety and identity revalidation",
+              "updatedAt": 1797712513
+            }
+          ],
+          "outcomes": [
+            {
+              "id": "candidate-9",
+              "path": "/Users/apple/Library/Caches/Dia",
+              "status": "deleted",
+              "detail": "deleted after safety and identity revalidation",
+              "freed": 2161143808,
+              "remaining": 0,
+              "measurement": "allocated",
+              "reason_code": "allowed",
+              "owner": "Dia"
+            }
+          ],
+          "free_space_before": 52924792832,
+          "free_space_after": 59968663552,
+          "free_space_delta": 7043870720
+        }
+        """
+    let rec = std.json.decode<RunRecord>(raw)?
+    assert rec.id == "run-1797712512-1797712512882793000-88990-3"
+    assert rec.schema_version == RUN_SCHEMA_VERSION
+    assert rec.status == .Completed
+    assert rec.freed == 7313088512u64
+    assert rec.deleted == 46u64
+    assert rec.actions.len() == 1u64
+    assert rec.actions[0].candidate_id == "candidate-11"
+    assert rec.actions[0].updated_at == 1797712513u64
+    assert rec.outcomes.len() == 1u64
+    assert rec.outcomes[0].status == .Deleted
+    assert rec.outcomes[0].measurement == .Allocated
+    assert rec.outcomes[0].reason_code == .Allowed
+    assert rec.free_space_delta == .Some(7043870720i64)
+
+    let encoded = std.json.encode<RunRecord>(rec)
+    assert encoded.contains(r#""candidateId":"candidate-11""#)
+    assert encoded.contains(r#""free_space_delta":7043870720"#)
+    assert std.json.decode<RunRecord>(encoded)? == rec
+}
+
+test "legacy RunRecord v1 missing optional fields decodes with defaults" {
+    let legacy = """
+        {
+          "id": "run-100",
+          "schema_version": 1,
+          "policy_fingerprint": "v1",
+          "completed_at": 1700000000,
+          "freed": 4096,
+          "deleted": 1,
+          "skipped": 0,
+          "errors": 0,
+          "outcomes": [
+            {
+              "id": "c-1",
+              "path": "/tmp/cache",
+              "status": "skipped",
+              "detail": "owner running",
+              "freed": 0
+            }
+          ]
+        }
+        """
+    let rec = std.json.decode<RunRecord>(legacy)?
+    assert rec.status == .Completed
+    assert rec.started_at == 0u64
+    assert rec.actions.is_empty()
+    assert rec.outcomes[0].remaining == 0u64
+    assert rec.outcomes[0].measurement == .Unknown
+    assert rec.outcomes[0].reason_code == .Allowed
+    assert rec.outcomes[0].owner == ""
+}
+
+test "cleanup-exclusions.json round-trips camelCase fields" {
+    let doc = ExclusionsDocument {
+        schema_version: EXCLUSIONS_SCHEMA_VERSION,
+        revision: 4u64,
+        entries: [
+            CleanupExclusion {
+                id: "excl-1",
+                rule_id: "hf",
+                owner: "Hugging Face",
+                path: "/Users/apple/.cache/huggingface",
+                created_at: 1797712500u64,
+            },
+        ],
+    }
+    let wire = std.json.encode<ExclusionsDocument>(doc)
+    assert wire.contains(r#""schemaVersion":1"#)
+    assert wire.contains(r#""ruleId":"hf""#)
+    assert wire.contains(r#""createdAt":1797712500"#)
+    assert std.json.decode<ExclusionsDocument>(wire)? == doc
+}
+
+test "ScanSnapshot, ScanJobStatus, Preflight, CleanResult, and DiskInfo round-trip" {
+    let entry = Entry {
+        id: "candidate-1",
+        path: "/Users/apple/Library/Caches/com.figma.Desktop",
+        owner: "Figma",
+        tier: .Green,
+        size: 1048576u64,
+        size_known: true,
+        size_approximate: false,
+        reason: "Browser/App render cache",
+        scope: "Figma cache",
+        restore: .Some("Reopen Figma"),
+    }
+    let cat = Category {
+        id: "appcache",
+        title: "Known app caches",
+        tier: .Green,
+        note: "Safe render caches",
+        manual: .None,
+        entries: [entry.clone()],
+        total: 1048576u64,
+    }
+    let breakdown = CleanupBreakdownSnapshot {
+        snapshot_id: "snap-1",
+        volume_id: "/dev/disk3s5",
+        volume_capacity_bytes: 500_000_000_000u64,
+        volume_available_bytes: 60_000_000_000u64,
+        measurement_kind: .Allocated,
+        completed_at: 1797712500u64,
+        scope: "default",
+        is_partial: false,
+        skipped_roots: [],
+        categories: [
+            CleanupBreakdownCategory {
+                category_id: .ApplicationCaches,
+                candidate_count: 1u64,
+                measured_bytes: 1048576u64,
+            },
+        ],
+    }
+    let snap = ScanSnapshot {
+        id: "snap-1",
+        policy_fingerprint: "2026-12-17-snapshot-v4",
+        categories: [cat],
+        skipped_roots: [],
+        denied_paths: ["/Users/apple/Library/Mail"],
+        full_disk_access: .Denied,
+        breakdown,
+    }
+    let snap_wire = std.json.encode<ScanSnapshot>(snap)
+    assert snap_wire.contains(r#""tier":"GREEN""#)
+    assert snap_wire.contains(r#""categoryId":"applicationCaches""#)
+    assert snap_wire.contains(r#""measurementKind":"allocated""#)
+    assert snap_wire.contains(r#""full_disk_access":"denied""#)
+    assert std.json.decode<ScanSnapshot>(snap_wire)? == snap
+
+    let job = ScanJobStatus {
+        id: "scan-job-1",
+        phase: .Completed,
+        stage: .Finalizing,
+        completed_rules: 13u64,
+        total_rules: 13u64,
+        completed_items: 42u64,
+        total_items: 42u64,
+        current_label: .Some("Figma"),
+        message: "Done",
+        snapshot: .Some(snap),
+        error: .None,
+    }
+    let job_wire = std.json.encode<ScanJobStatus>(job)
+    assert job_wire.contains(r#""phase":"completed""#)
+    assert job_wire.contains(r#""stage":"finalizing""#)
+    assert std.json.decode<ScanJobStatus>(job_wire)? == job
+
+    let blocked = Admission {
+        id: "candidate-2",
+        path: "/Users/apple/Library/Application Support/Cursor/Cache",
+        owner: "Cursor",
+        state: .Busy,
+        reason_code: .SingletonLockLive,
+        detail: "Cursor is running",
+        size: 2048u64,
+        size_known: true,
+    }
+    let preflight = Preflight {
+        id: "preflight-1",
+        snapshot_id: "snap-1",
+        entries: [entry],
+        total: 1048576u64,
+        requested_count: 2u64,
+        requested_total: 1050624u64,
+        blocked_total: 2048u64,
+        yellow_count: 0u64,
+        warnings: [],
+        running_apps: ["Cursor"],
+        blocked_entries: [blocked],
+        requires_yellow_confirmation: false,
+    }
+    let pf_wire = std.json.encode<Preflight>(preflight)
+    assert pf_wire.contains(r#""reasonCode":"singleton_lock_live""#)
+    assert pf_wire.contains(r#""sizeKnown":true"#)
+    assert std.json.decode<Preflight>(pf_wire)? == preflight
+
+    let clean = CleanResult {
+        run_id: .Some("run-1"),
+        record_error: .None,
+        freed: 1048576u64,
+        freed_size_unknown: false,
+        free_space_before: .Some(50_000_000_000u64),
+        free_space_after: .Some(50_001_048_576u64),
+        free_space_delta: .Some(1048576i64),
+        purgeable_bytes: .Some(4_000_000_000u64),
+        local_snapshot_count: .Some(2u64),
+        outcomes: [],
+        deleted: ["/Users/apple/Library/Caches/com.figma.Desktop"],
+        completed: [],
+        skipped: [],
+        errors: [],
+        reinstall: [ReinstallHint { owner: "pnpm", instruction: "pnpm store prune" }],
+    }
+    let clean_wire = std.json.encode<CleanResult>(clean)
+    assert clean_wire.contains(r#""purgeable_bytes":4000000000"#)
+    assert clean_wire.contains(r#""reinstall":[["pnpm","pnpm store prune"]]"#)
+    assert std.json.decode<CleanResult>(clean_wire)? == clean
+
+    let disk = DiskInfo { total: 500_000_000_000u64, free: 60_000_000_000u64 }
+    let disk_wire = std.json.encode<DiskInfo>(disk)
+    assert disk_wire == r#"{"total":500000000000,"free":60000000000}"#
+    assert std.json.decode<DiskInfo>(disk_wire)? == disk
+}
+
+test "map-snapshot.json recursive MapNode, CachedMapSnapshot, and TreeJobStatus round-trip" {
+    let leaf = MapNode {
+        id: "node-2",
+        name: "Cache",
+        path: "/Users/apple/Library/Caches/Cache",
+        size: 524288u64,
+        is_dir: true,
+        can_reveal: true,
+        is_aggregate: false,
+        aggregate_count: .None,
+        cleanup_rule_id: .Some("appcache"),
+        children: [],
+    }
+    let agg = MapNode {
+        id: "node-3",
+        name: "12 smaller items",
+        path: "/Users/apple/Library/Caches",
+        size: 16384u64,
+        is_dir: false,
+        can_reveal: false,
+        is_aggregate: true,
+        aggregate_count: .Some(12u64),
+        cleanup_rule_id: .None,
+        children: [],
+    }
+    let root = MapNode {
+        id: "node-1",
+        name: "Caches",
+        path: "/Users/apple/Library/Caches",
+        size: 540672u64,
+        is_dir: true,
+        can_reveal: true,
+        children: [leaf, agg],
+    }
+    let snap = MapSnapshot {
+        id: "map-snapshot-tree-job-1",
+        created_at: 1797712500u64,
+        is_partial: false,
+        skipped_nodes: 0u64,
+        root,
+    }
+    let cached = CachedMapSnapshot {
+        schema_version: MAP_CACHE_SCHEMA_VERSION,
+        root_path: "/Users/apple/Library/Caches",
+        snapshot: snap.clone(),
+    }
+    let wire = std.json.encode<CachedMapSnapshot>(cached)
+    assert wire.contains(r#""schema_version":2"#)
+    assert wire.contains(r#""aggregate_count":12"#)
+    assert wire.contains(r#""cleanup_rule_id":"appcache""#)
+    assert std.json.decode<CachedMapSnapshot>(wire)? == cached
+
+    let tree_job = TreeJobStatus {
+        id: "tree-job-1",
+        phase: .Completed,
+        visited_nodes: 3u64,
+        scanned_bytes: 540672u64,
+        current_folder: .Some("/Users/apple/Library/Caches"),
+        message: "Ready",
+        snapshot: .Some(snap),
+        error: .None,
+    }
+    let tj_wire = std.json.encode<TreeJobStatus>(tree_job)
+    assert std.json.decode<TreeJobStatus>(tj_wire)? == tree_job
+}
+
+test "external links, AppInfo, FullDiskAccessStatus, and PlatformKind serialize cleanly" {
+    let links: Vec<ExternalLinkAvailability> = [
+        ExternalLinkAvailability { kind: .GithubRepository, available: true },
+        ExternalLinkAvailability { kind: .GithubStar, available: true },
+        ExternalLinkAvailability { kind: .BuyMeACoffee, available: false },
+        ExternalLinkAvailability { kind: .TelegramChannel, available: true },
+        ExternalLinkAvailability { kind: .BetaTestersChat, available: true },
+    ]
+    let wire = std.json.encode<Vec<ExternalLinkAvailability>>(links)
+    assert wire.contains(r#""kind":"github_repository""#)
+    assert wire.contains(r#""kind":"buy_me_a_coffee""#)
+    assert wire.contains(r#""kind":"beta_testers_chat""#)
+    assert std.json.decode<Vec<ExternalLinkAvailability>>(wire)? == links
+
+    let info = AppInfo { name: "Deslop", version: "0.2.0", build: "blood-spike", license: "MIT" }
+    assert std.json.decode<AppInfo>(std.json.encode<AppInfo>(info))? == info
+
+    let fda = FullDiskAccessStatus {
+        state: .NotApplicable,
+        checked_paths: [],
+        denied_paths: [],
+    }
+    let fda_wire = std.json.encode<FullDiskAccessStatus>(fda)
+    assert fda_wire == r#"{"state":"not_applicable","checkedPaths":[],"deniedPaths":[]}"#
+    assert std.json.decode<FullDiskAccessStatus>(fda_wire)? == fda
+
+    assert std.json.encode<PlatformKind>(.Macos) == r#""macos""#
+    assert std.json.encode<PlatformKind>(.Linux) == r#""linux""#
+    assert std.json.encode<PlatformKind>(.Windows) == r#""windows""#
+}
+
+priv layer PlatformFs.Stub: PlatformFs {
+    fn lstat(_path: str) -> FileStat fails { FsError } {
+        FileStat {
+            identity: FileIdentity.from_posix(1u64, 42u64, false),
+            kind: .File,
+            logical_bytes: 128u64,
+            allocated_bytes: 4096u64,
+            is_dataless: false,
+            mode: 0o644u32,
+            modified_secs: 1797712500i64,
+            nlink: 1u64,
+        }
+    }
+    fn list_dir(_dir: str) -> Vec<DirItem> fails { FsError } { [] }
+    fn open_nofollow(_path: str) -> FileHandle fails { FsError } { FileHandle.from_raw(7i32) }
+    fn fstat_handle(_handle: FileHandle) -> FileStat fails { FsError } {
+        FileStat {
+            identity: FileIdentity.from_posix(1u64, 42u64, false),
+            kind: .File,
+            logical_bytes: 128u64,
+            allocated_bytes: 4096u64,
+        }
+    }
+    fn read_handle(_handle: FileHandle, _max_bytes: u64) -> Vec<u8> fails { FsError } { [1u8, 2u8] }
+    fn close_handle(move handle: FileHandle) fails { FsError } {
+        let _raw = handle.into_raw()
+    }
+    fn close_handle_quiet(move handle: FileHandle) {
+        let _raw = handle.into_raw()
+    }
+    fn read_link(path: str) -> str fails { FsError } { fail .NotFound { path: path.clone() } }
+    fn canonicalize(path: str) -> str fails { FsError } { path.clone() }
+    fn chmod_writable(_path: str) fails { FsError } {}
+    fn unlink_nofollow(_path: str) fails { FsError } {}
+    fn rmdir_nofollow(_path: str) fails { FsError } {}
+    fn write_atomic_fsync(_path: str, _data: [u8]) fails { FsError } {}
+}
+
+priv layer ProcessProbe.Stub: ProcessProbe {
+    fn snapshot() -> Vec<ProcessEntry> fails { ProcessError } {
+        [ProcessEntry { uid: 501u32, pid: 100u32, comm_path: "/Applications/Figma.app", comm_name: "Figma" }]
+    }
+    fn lookup_pid(pid: u32) -> Option<ProcessEntry> fails { ProcessError } {
+        if pid == 100u32 {
+            .Some(ProcessEntry { uid: 501u32, pid: 100u32, comm_path: "/Applications/Figma.app", comm_name: "Figma" })
+        } else {
+            .None
+        }
+    }
+    fn current_uid() -> u32 { 501u32 }
+    fn run_command(_program: str, _args: [str], _timeout_ms: u64, _extra_path: Option<str>) -> CommandOutput fails { ProcessError } {
+        CommandOutput { exit_code: 0i32, stdout: "ok", stderr: "" }
+    }
+    fn augmented_path(home: str) -> str { "/opt/homebrew/bin:$home/.local/bin:/usr/bin:/bin" }
+}
+
+priv layer VolumeInfo.Stub: VolumeInfo {
+    fn statvfs(_path: str) -> VolumeStats fails { VolumeError } {
+        VolumeStats {
+            id: "/dev/disk3s5",
+            total: 500_000_000_000u64,
+            free: 60_000_000_000u64,
+            purgeable_bytes: .Some(4_000_000_000u64),
+            local_snapshot_count: .Some(1u64),
+        }
+    }
+    fn apfs_purgeable_bytes(_path: str, _free_bytes: u64) -> Option<u64> { .Some(4_000_000_000u64) }
+    fn apfs_local_snapshot_count() -> Option<u64> { .Some(1u64) }
+}
+
+priv layer DesktopBridge.Stub: DesktopBridge {
+    fn platform() -> PlatformKind { .Macos }
+    fn probe_full_disk_access(_home: str) -> FullDiskAccessStatus {
+        FullDiskAccessStatus { state: .Granted, checked_paths: ["/Library/Application Support/com.apple.TCC/TCC.db"], denied_paths: [] }
+    }
+    fn reveal_in_finder(_path: str) fails { DesktopError } {}
+    fn open_activity_monitor() fails { DesktopError } {}
+    fn pick_folders(_title: str, _start_dir: Option<str>, _allows_multiple: bool) -> Option<Vec<str>> fails { DesktopError } {
+        .Some(["/Users/apple/Projects"])
+    }
+    fn open_external_link(_kind: ExternalLinkKind) fails { DesktopError } {}
+}
+
+test "open platform service interfaces wire cleanly with stub layers and linear FileHandle" {
+    provide { PlatformFs.Stub, ProcessProbe.Stub, VolumeInfo.Stub, DesktopBridge.Stub } {
+        let st = PlatformFs.lstat("/tmp/a")?
+        assert st.allocated_bytes == 4096u64 && !st.is_dataless
+        let fh = PlatformFs.open_nofollow("/tmp/a")?
+        defer PlatformFs.close_handle_quiet(move fh)
+        let fst = PlatformFs.fstat_handle(fh)?
+        let bytes = PlatformFs.read_handle(fh, 1024u64)?
+        assert fst.identity == st.identity && bytes.len() == 2u64
+
+        let procs = ProcessProbe.snapshot()?
+        assert procs.len() == 1u64 && ProcessProbe.current_uid() == 501u32
+        assert ProcessProbe.lookup_pid(100u32)? is .Some(_)
+
+        let vol = VolumeInfo.statvfs("/")?
+        assert vol.total == 500_000_000_000u64 && VolumeInfo.apfs_local_snapshot_count() == .Some(1u64)
+
+        assert DesktopBridge.platform() == .Macos
+        assert DesktopBridge.probe_full_disk_access("/Users/apple").state == .Granted
+        assert DesktopBridge.pick_folders("Pick", .None, false)? is .Some(_)
+    }
+}

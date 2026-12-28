@@ -10,6 +10,8 @@
 !/.github/**
 !/app/
 !/app/**
+!/blood/
+!/blood/**
 !/assets/
 /assets/*
 !/assets/font/
@@ -22,6 +24,11 @@
 # Generated output and local tooling state.
 node_modules/
 dist/
+blood/target/
+blood/.blood-db/
+blood/docs/ui-concept.md
+blood/docs/ui-previews/
+blood/docs/design-explorations/
 app/src-tauri/target/
 app/src-tauri/gen/
 app/src-tauri/icons/android/

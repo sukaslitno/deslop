@@ -1,0 +1,171 @@
+/// Open Blood service interfaces defining the platform boundaries for Wave 1–2 layers.
+///
+/// `deslop_model` declares only the contracts (`caps: []`, zero FFI). Production layers live in
+/// `deslop_platform` (Wave 1) and in-memory test layers live in core/UI unit tests.
+namespace deslop_model
+
+/// Typed failure returned by `PlatformFs` operations.
+@derive(Eq, Show)
+pub enum FsError {
+    NotFound { pub path: str },
+    PermissionDenied { pub path: str },
+    IsSymlink { pub path: str },
+    NotEmpty { pub path: str },
+    StorageFull { pub path: str },
+    InvalidPath { pub path: str, pub detail: str },
+    Io { pub path: str, pub code: i32, pub detail: str },
+}
+
+/// Typed failure returned by `ProcessProbe` operations.
+@derive(Eq, Show)
+pub enum ProcessError {
+    Unavailable { pub detail: str },
+    Timeout { pub program: str, pub timeout_ms: u64 },
+    Unsupported { pub detail: str },
+    Failed { pub program: str, pub detail: str },
+}
+
+/// Typed failure returned by `VolumeInfo` operations.
+@derive(Eq, Show)
+pub enum VolumeError {
+    NotFound { pub path: str },
+    Unavailable { pub path: str, pub detail: str },
+}
+
+/// Typed failure returned by `DesktopBridge` operations.
+@derive(Eq, Show)
+pub enum DesktopError {
+    Unsupported { pub detail: str },
+    NotConfigured { pub detail: str },
+    InvalidInput { pub detail: str },
+    Failed { pub detail: str },
+}
+
+/// Linear handle returned by `PlatformFs.open_nofollow`, guaranteed to be closed via
+/// `PlatformFs.close_handle` (or unwrapped by the implementing platform layer via `into_raw`).
+pub linear struct FileHandle {
+    priv raw: i32,
+}
+
+/// Constructs a `FileHandle` from a platform descriptor or synthetic test token.
+pub fn FileHandle.from_raw(raw: i32) -> FileHandle {
+    FileHandle { raw }
+}
+
+/// Borrows the underlying descriptor/token value without consuming `handle`.
+pub fn FileHandle.raw(handle: FileHandle) -> i32 {
+    handle.raw
+}
+
+/// Consumes `handle` and returns its raw descriptor/token for `close(2)` or mock teardown.
+pub fn FileHandle.into_raw(move handle: FileHandle) -> i32 {
+    let FileHandle { raw } = move handle
+    raw
+}
+
+/// Safe, symlink-aware filesystem contract for scanning, validation, deletion, and durable storage.
+/// Marked `shareable` so scoped `std.tasks` workers can traverse and measure concurrently.
+pub shareable service PlatformFs {
+    /// Queries metadata without following symlinks (`lstat`), returning file identity, logical and
+    /// allocated bytes, and macOS `SF_DATALESS` status.
+    fn lstat(path: str) -> FileStat fails { FsError }
+
+    /// Lists direct children of `dir` without following symlinks or returning `.` / `..`.
+    fn list_dir(dir: str) -> Vec<DirItem> fails { FsError }
+
+    /// Opens `path` read-only with `O_NOFOLLOW` (`IsSymlink` if the final component is a symlink).
+    fn open_nofollow(path: str) -> FileHandle fails { FsError }
+
+    /// Reads metadata from an already-open `FileHandle` (`fstat`) for identity revalidation.
+    fn fstat_handle(handle: FileHandle) -> FileStat fails { FsError }
+
+    /// Reads up to `max_bytes` from `handle` (fails `InvalidPath` / `Io` if the file exceeds bounds).
+    fn read_handle(handle: FileHandle, max_bytes: u64) -> Vec<u8> fails { FsError }
+
+    /// Closes a `FileHandle` obtained from `open_nofollow`.
+    fn close_handle(move handle: FileHandle) fails { FsError }
+
+    /// Infallible `defer`-friendly close for `FileHandle` (swallows close errors during unwind).
+    fn close_handle_quiet(move handle: FileHandle)
+
+    /// Reads the raw target of a symbolic link (`readlink`).
+    fn read_link(path: str) -> str fails { FsError }
+
+    /// Resolves `path` to its canonical absolute path.
+    fn canonicalize(path: str) -> str fails { FsError }
+
+    /// Adds user-writable permission bits (`u+w` / `0o200`, plus `u+wx` on directories) without
+    /// following symlinks so read-only cache leaves can be unlinked safely.
+    fn chmod_writable(path: str) fails { FsError }
+
+    /// Unlinks a single non-directory entry (or symlink itself) without following symlinks.
+    fn unlink_nofollow(path: str) fails { FsError }
+
+    /// Removes an empty directory without following symlinks.
+    fn rmdir_nofollow(path: str) fails { FsError }
+
+    /// Atomically replaces `path` via sibling temp file + file `fsync` + atomic rename + parent
+    /// directory `fsync`.
+    fn write_atomic_fsync(path: str, data: [u8]) fails { FsError }
+}
+
+/// Process and external-command probe contract used by admission safety checks and tool pruning.
+pub shareable service ProcessProbe {
+    /// Captures a snapshot of running processes visible to the current user.
+    fn snapshot() -> Vec<ProcessEntry> fails { ProcessError }
+
+    /// Looks up a single process by PID (used for `SingletonLock` liveness checks).
+    fn lookup_pid(pid: u32) -> Option<ProcessEntry> fails { ProcessError }
+
+    /// Returns the effective user ID (`geteuid` on POSIX, `0` on Windows).
+    fn current_uid() -> u32
+
+    /// Runs `program` with `args` under a strict wall-clock timeout in milliseconds and optional
+    /// explicit `PATH` override, killing the process tree if the timeout expires.
+    fn run_command(
+        program: str,
+        args: [str],
+        timeout_ms: u64,
+        extra_path: Option<str>,
+    ) -> CommandOutput fails { ProcessError }
+
+    /// Builds the augmented search `PATH` including Homebrew/toolchain bin directories under `home`.
+    fn augmented_path(home: str) -> str
+}
+
+/// Filesystem volume and macOS APFS purgeable/local-snapshot query contract.
+pub shareable service VolumeInfo {
+    /// Queries total and available bytes plus volume identifier for the mount holding `path`.
+    fn statvfs(path: str) -> VolumeStats fails { VolumeError }
+
+    /// Queries macOS APFS purgeable capacity (`important_usage - free_bytes`), or `.None` off macOS.
+    fn apfs_purgeable_bytes(path: str, free_bytes: u64) -> Option<u64>
+
+    /// Queries the count of local APFS Time Machine snapshots (`tmutil`), or `.None` when unavailable.
+    fn apfs_local_snapshot_count() -> Option<u64>
+}
+
+/// Main-thread desktop integration bridge (AppKit panels, NSWorkspace, FDA probes, external links).
+pub service DesktopBridge {
+    /// Reports the active host operating system.
+    fn platform() -> PlatformKind
+
+    /// Probes macOS Full Disk Access against standard TCC-protected paths under `home`.
+    fn probe_full_disk_access(home: str) -> FullDiskAccessStatus
+
+    /// Reveals an existing path in Finder / system file manager without executing it.
+    fn reveal_in_finder(path: str) fails { DesktopError }
+
+    /// Launches Activity Monitor (macOS) or Task Manager (Windows).
+    fn open_activity_monitor() fails { DesktopError }
+
+    /// Opens a native folder picker dialog; returns `.None` if cancelled by the user.
+    fn pick_folders(
+        title: str,
+        start_dir: Option<str>,
+        allows_multiple: bool,
+    ) -> Option<Vec<str>> fails { DesktopError }
+
+    /// Opens an allowlisted external link without passing untrusted URLs through a shell.
+    fn open_external_link(kind: ExternalLinkKind) fails { DesktopError }
+}

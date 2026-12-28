@@ -1,0 +1,6 @@
+/// Pure domain contracts, persisted JSON schemas, and open platform service interfaces for Deslop.
+/// Strictly zero host capabilities (`caps: []`) and zero FFI so every layer and test can depend on it.
+Package {
+    name: "deslop_model"
+    caps: []
+}

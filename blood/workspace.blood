@@ -1,0 +1,16 @@
+/// Deslop native Blood workspace (Wave 0 scaffolding).
+/// Centralizes toolchain pinning and transitive FFI/capability grants across members.
+Workspace {
+    toolchain: "0.0.25"
+    members: [
+        "pkg/deslop_model",
+        "pkg/deslop_platform",
+        "pkg/deslop_rules",
+        "pkg/deslop_engine",
+        "pkg/deslop_map",
+        "pkg/deslop_schedule",
+        "pkg/deslop_i18n",
+        "pkg/deslop_qa",
+        "app/deslop_app",
+    ]
+}

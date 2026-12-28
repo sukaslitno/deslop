@@ -1,0 +1,631 @@
+/// Shared domain, wire, and persisted JSON contracts for Deslop.
+///
+/// Field names and enum encodings match existing user data in
+/// `~/Library/Application Support/Deslop/` (`preferences.json`, `cleanup-exclusions.json`,
+/// `runs/run-*.json`, `map-snapshot.json`) and `app/src/lib/api.ts`.
+namespace deslop_model
+
+/// Persisted schema version for `preferences.json`.
+pub const PREFERENCES_SCHEMA_VERSION: u32 = 1u32
+
+/// Persisted schema version for `cleanup-exclusions.json`.
+pub const EXCLUSIONS_SCHEMA_VERSION: u32 = 1u32
+
+/// Persisted schema version for `runs/run-*.json`.
+pub const RUN_SCHEMA_VERSION: u8 = 3u8
+
+/// Persisted schema version for `map-snapshot.json` (matches Rust `MAP_CACHE_SCHEMA_VERSION = 2`).
+pub const MAP_CACHE_SCHEMA_VERSION: u32 = 2u32
+
+/// Cleanup safety tier (`"GREEN"` | `"YELLOW"` | `"RED"`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "UPPERCASE")
+pub enum Tier {
+    Green,
+    Yellow,
+    Red,
+}
+
+/// Logical category identifier for cleanup breakdown telemetry.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum CleanupCategoryId {
+    AgentCaches,
+    EditorCaches,
+    ApplicationCaches,
+    PackageCaches,
+    DeveloperCaches,
+    ModelCaches,
+    ProjectArtifacts,
+}
+
+/// How byte size was obtained for a breakdown or outcome.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum MeasurementKind {
+    Allocated,
+    LogicalFallback,
+    ScanEstimate,
+    Unknown,
+}
+
+/// Full Disk Access probe state on macOS (`"granted"` | `"denied"` | `"unknown"` | `"not_applicable"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FullDiskAccessState {
+    Granted,
+    Denied,
+    Unknown,
+    NotApplicable,
+}
+
+/// Full Disk Access probe report.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FullDiskAccessStatus {
+    pub state: FullDiskAccessState,
+    pub checked_paths: Vec<str>,
+    pub denied_paths: Vec<str>,
+}
+
+/// One discovered cleanup candidate.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub id: str,
+    pub path: str,
+    pub owner: str = "",
+    pub tier: Tier = .Green,
+    pub size: u64,
+    pub size_known: bool,
+    pub size_approximate: bool = false,
+    pub reason: str,
+    pub scope: str,
+    pub restore: Option<str> = .None,
+}
+
+/// Grouped cleanup category in a scan snapshot.
+@derive(Eq, Show, std.Json)
+pub struct Category {
+    pub id: str,
+    pub title: str,
+    pub tier: Tier,
+    pub note: str,
+    pub manual: Option<str> = .None,
+    pub entries: Vec<Entry>,
+    pub total: u64,
+}
+
+/// Per-category byte summary inside `CleanupBreakdownSnapshot`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CleanupBreakdownCategory {
+    pub category_id: CleanupCategoryId,
+    pub candidate_count: u64,
+    pub measured_bytes: u64,
+}
+
+/// Volume-relative cleanup breakdown produced alongside a scan snapshot.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CleanupBreakdownSnapshot {
+    pub snapshot_id: str,
+    pub volume_id: str,
+    pub volume_capacity_bytes: u64,
+    pub volume_available_bytes: u64,
+    pub measurement_kind: MeasurementKind,
+    pub completed_at: u64,
+    pub scope: str,
+    pub is_partial: bool,
+    pub skipped_roots: Vec<str>,
+    pub categories: Vec<CleanupBreakdownCategory>,
+}
+
+/// Immutable scan result returned to the UI and pinned for preflight.
+@derive(Eq, Show, std.Json)
+pub struct ScanSnapshot {
+    pub id: str,
+    pub policy_fingerprint: str,
+    pub categories: Vec<Category>,
+    pub skipped_roots: Vec<str>,
+    pub denied_paths: Vec<str> = [],
+    pub full_disk_access: FullDiskAccessState = .Unknown,
+    pub breakdown: CleanupBreakdownSnapshot,
+}
+
+/// Lifecycle phase of an async scan or disk-map job.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScanPhase {
+    Running,
+    Cancelling,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Current stage within a cleanup scan job.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScanStage {
+    Discovering,
+    Tools,
+    Projects,
+    Measuring,
+    Finalizing,
+}
+
+/// Polled status of a background cleanup scan job.
+@derive(Eq, Show, std.Json)
+pub struct ScanJobStatus {
+    pub id: str,
+    pub phase: ScanPhase,
+    pub stage: ScanStage = .Discovering,
+    pub completed_rules: u64,
+    pub total_rules: u64,
+    pub completed_items: u64 = 0u64,
+    pub total_items: u64 = 0u64,
+    pub current_label: Option<str> = .None,
+    pub message: str,
+    pub snapshot: Option<ScanSnapshot> = .None,
+    pub error: Option<str> = .None,
+}
+
+/// Safety admission verdict for a candidate during preflight or final validation.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AdmissionState {
+    Allowed,
+    Busy,
+    Unknown,
+    Protected,
+}
+
+/// Machine-readable reason code explaining an admission decision.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AdmissionReasonCode {
+    Allowed,
+    IdentityOrScopeChanged,
+    NotFound,
+    PermissionDenied,
+    ProjectLimitOrSymlink,
+    ToolUnavailable,
+    Excluded,
+    ManualOnly,
+    OwnerRunning,
+    SingletonLockLive,
+    SqliteInUse,
+    ProcessProbeUnavailable,
+    ProcessProbeTimeout,
+    ProcessProbeUnsupported,
+    SqliteProbeUnavailable,
+    SqliteProbeTimeout,
+    ProbeTimeout,
+    SqliteFamilyIncomplete,
+    LockUnreadable,
+}
+
+/// Admission record for a single candidate (`camelCase` on the wire).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Admission {
+    pub id: str,
+    pub path: str,
+    pub owner: str = "",
+    pub state: AdmissionState,
+    pub reason_code: AdmissionReasonCode,
+    pub detail: str,
+    pub size: u64 = 0u64,
+    pub size_known: bool = true,
+}
+
+/// Preflight evaluation of selected candidates before cleanup runs.
+@derive(Eq, Show, std.Json)
+pub struct Preflight {
+    pub id: str,
+    pub snapshot_id: str,
+    pub entries: Vec<Entry>,
+    pub total: u64,
+    pub requested_count: u64 = 0u64,
+    pub requested_total: u64 = 0u64,
+    pub blocked_total: u64 = 0u64,
+    pub yellow_count: u64,
+    pub warnings: Vec<str>,
+    pub running_apps: Vec<str>,
+    pub blocked_entries: Vec<Admission>,
+    pub requires_yellow_confirmation: bool,
+}
+
+/// Per-candidate outcome status recorded in `CleanResult` and `RunRecord`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CandidateOutcomeStatus {
+    Deleted,
+    Completed,
+    Partial,
+    Recreated,
+    Skipped,
+    Error,
+    Unknown,
+}
+
+/// Outcome recorded for one candidate during cleanup execution.
+@derive(Eq, Show, std.Json)
+pub struct CandidateOutcome {
+    pub id: str,
+    pub path: str,
+    pub status: CandidateOutcomeStatus,
+    pub detail: str,
+    pub freed: u64,
+    pub remaining: u64 = 0u64,
+    pub measurement: MeasurementKind = .Unknown,
+    pub reason_code: AdmissionReasonCode = .Allowed,
+    pub owner: str = "",
+}
+
+/// Volume capacity and macOS APFS purgeable/snapshot summary.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DiskInfo {
+    pub total: u64,
+    pub free: u64,
+    @std.Json(omit_empty: true)
+    pub purgeable_bytes: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub local_snapshot_count: Option<u64> = .None,
+}
+
+/// Post-cleanup reinstall / rebuild hint serialized as a 2-element JSON array `[owner, instruction]`
+/// to stay wire-compatible with `api.ts`'s `reinstall: [string, string][]`.
+@derive(Eq, Show)
+pub struct ReinstallHint {
+    pub owner: str,
+    pub instruction: str,
+}
+
+impl std.Json for ReinstallHint {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let pair: Vec<str> = [x.owner.clone(), x.instruction.clone()]
+        std.Json.to_json<Vec<str>>(pair, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<ReinstallHint>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let pair = std.Json.from_json_at<Vec<str>>(bytes, mut at, depth)?
+        if pair.len() != 2u64 {
+            fail std.json.Bad {
+                at: start,
+                expected: "ReinstallHint [owner, instruction]",
+                found: .Other,
+                field: .None,
+            }
+        }
+        ReinstallHint { owner: pair[0].clone(), instruction: pair[1].clone() }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "ReinstallHint", found: .Missing, field: .None }
+    }
+}
+
+/// Result returned after executing a cleanup run.
+@derive(Eq, Show, std.Json)
+pub struct CleanResult {
+    pub run_id: Option<str> = .None,
+    pub record_error: Option<str> = .None,
+    pub freed: u64,
+    pub freed_size_unknown: bool,
+    pub free_space_before: Option<u64> = .None,
+    pub free_space_after: Option<u64> = .None,
+    pub free_space_delta: Option<i64> = .None,
+    @std.Json(omit_empty: true)
+    pub purgeable_bytes: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub local_snapshot_count: Option<u64> = .None,
+    pub outcomes: Vec<CandidateOutcome>,
+    pub deleted: Vec<str>,
+    pub completed: Vec<str> = [],
+    pub skipped: Vec<str>,
+    pub errors: Vec<str>,
+    pub reinstall: Vec<ReinstallHint> = [],
+}
+
+/// Lifecycle status of a persisted run journal (`runs/run-*.json`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RunStatus {
+    Completed,
+    Interrupted,
+    Running,
+}
+
+/// Action journal entry persisted inside `runs/run-*.json` (`camelCase`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunAction {
+    pub candidate_id: str,
+    pub path: str,
+    pub method: str,
+    pub status: str,
+    pub detail: str,
+    pub updated_at: u64,
+}
+
+/// Persisted cleanup run record (`~/Library/Application Support/Deslop/runs/run-*.json`).
+@derive(Eq, Show, std.Json)
+pub struct RunRecord {
+    pub id: str,
+    pub schema_version: u8,
+    pub policy_fingerprint: str,
+    pub started_at: u64 = 0u64,
+    pub completed_at: u64,
+    pub status: RunStatus = .Completed,
+    pub freed: u64,
+    pub freed_size_unknown: bool = false,
+    pub deleted: u64,
+    pub completed: u64 = 0u64,
+    pub skipped: u64,
+    pub errors: u64,
+    pub actions: Vec<RunAction> = [],
+    pub outcomes: Vec<CandidateOutcome>,
+    pub free_space_before: Option<u64> = .None,
+    pub free_space_after: Option<u64> = .None,
+    pub free_space_delta: Option<i64> = .None,
+}
+
+/// User-configured path exclusion persisted in `cleanup-exclusions.json`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CleanupExclusion {
+    pub id: str,
+    pub rule_id: str,
+    pub owner: str,
+    pub path: str,
+    pub created_at: u64,
+}
+
+/// Root document stored in `~/Library/Application Support/Deslop/cleanup-exclusions.json`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExclusionsDocument {
+    pub schema_version: u32 = EXCLUSIONS_SCHEMA_VERSION,
+    pub revision: u64 = 0u64,
+    pub entries: Vec<CleanupExclusion> = [],
+}
+
+/// Recursive directory/file node in a disk-map treemap snapshot.
+@derive(Eq, Show, std.Json)
+pub struct MapNode {
+    pub id: str = "",
+    pub name: str = "",
+    pub path: str = "",
+    pub size: u64 = 0u64,
+    pub is_dir: bool = false,
+    pub can_reveal: bool = false,
+    pub is_aggregate: bool = false,
+    @std.Json(omit_empty: true)
+    pub aggregate_count: Option<u64> = .None,
+    pub cleanup_rule_id: Option<str> = .None,
+    pub children: Vec<MapNode> = [],
+}
+
+/// Disk-map snapshot returned to the treemap view and persisted in `map-snapshot.json`.
+@derive(Eq, Show, std.Json)
+pub struct MapSnapshot {
+    pub id: str = "",
+    pub created_at: u64 = 0u64,
+    pub is_partial: bool = false,
+    pub skipped_nodes: u64 = 0u64,
+    pub root: MapNode,
+}
+
+/// Envelope stored on disk in `~/Library/Application Support/Deslop/map-snapshot.json`.
+@derive(Eq, Show, std.Json)
+pub struct CachedMapSnapshot {
+    pub schema_version: u32 = MAP_CACHE_SCHEMA_VERSION,
+    pub root_path: str,
+    pub snapshot: MapSnapshot,
+}
+
+/// Polled status of a background disk-map tree walk.
+@derive(Eq, Show, std.Json)
+pub struct TreeJobStatus {
+    pub id: str,
+    pub phase: ScanPhase,
+    pub visited_nodes: u64,
+    pub scanned_bytes: u64 = 0u64,
+    pub current_folder: Option<str> = .None,
+    pub message: str,
+    pub snapshot: Option<MapSnapshot> = .None,
+    pub error: Option<str> = .None,
+}
+
+/// Supported UI locale (`"en"` | `"ru"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SupportedLocale {
+    En,
+    Ru,
+}
+
+/// UI color theme preference (`"system"` | `"light"` | `"dark"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
+/// Default selection behavior for safe GREEN candidates (`"automatic"` | `"manual"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum SafeCandidateSelection {
+    Automatic,
+    Manual,
+}
+
+/// Byte formatting unit system (`"binary"` | `"decimal"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SizeUnits {
+    Binary,
+    Decimal,
+}
+
+/// Persisted user preferences (`~/Library/Application Support/Deslop/preferences.json`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AppPreferences {
+    pub schema_version: u32 = PREFERENCES_SCHEMA_VERSION,
+    pub locale: SupportedLocale = .En,
+    pub appearance: Appearance = .System,
+    pub safe_candidate_selection: SafeCandidateSelection = .Automatic,
+    pub size_units: SizeUnits = .Binary,
+    pub remember_last_map_folder: bool = false,
+    pub last_map_folder: Option<str> = .None,
+}
+
+/// Partial update patch applied to `AppPreferences`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AppPreferencesPatch {
+    @std.Json(omit_empty: true)
+    pub locale: Option<SupportedLocale> = .None,
+    @std.Json(omit_empty: true)
+    pub appearance: Option<Appearance> = .None,
+    @std.Json(omit_empty: true)
+    pub safe_candidate_selection: Option<SafeCandidateSelection> = .None,
+    @std.Json(omit_empty: true)
+    pub size_units: Option<SizeUnits> = .None,
+    @std.Json(omit_empty: true)
+    pub remember_last_map_folder: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub last_map_folder: Option<str> = .None,
+}
+
+/// Preferences response indicating whether a persisted file existed on disk.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PreferencesResponse {
+    pub preferences: AppPreferences,
+    pub has_persisted_preferences: bool,
+}
+
+/// Static application build metadata shown in About / Settings.
+@derive(Eq, Show, std.Json)
+pub struct AppInfo {
+    pub name: str,
+    pub version: str,
+    pub build: str,
+    pub license: str,
+}
+
+/// Allowlisted external link kinds opened by the desktop bridge.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ExternalLinkKind {
+    GithubRepository,
+    GithubStar,
+    BuyMeACoffee,
+    TelegramChannel,
+    BetaTestersChat,
+}
+
+/// Availability status for one allowlisted external link.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ExternalLinkAvailability {
+    pub kind: ExternalLinkKind,
+    pub available: bool,
+}
+
+/// Target operating system classification.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PlatformKind {
+    Macos,
+    Linux,
+    Windows,
+}
+
+/// Stable file/directory identity used to detect TOCTOU swaps between scan and cleanup.
+/// POSIX uses `(st_dev, st_ino, 0)`; Windows uses `(volume_serial, id_lo, id_hi)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct FileIdentity {
+    pub volume: u64,
+    pub file_id_lo: u64,
+    pub file_id_hi: u64 = 0u64,
+    pub is_dir: bool,
+}
+
+/// Constructs a POSIX `(st_dev, st_ino)` file identity.
+pub fn FileIdentity.from_posix(volume: u64, inode: u64, is_dir: bool) -> FileIdentity {
+    FileIdentity { volume, file_id_lo: inode, file_id_hi: 0u64, is_dir }
+}
+
+/// Filesystem node kind returned by `PlatformFs.lstat` and directory listings.
+@derive(Copy, Eq, Hash, Show)
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// Metadata obtained without following symlinks (`lstat` / `fstat`).
+/// Intentionally non-`Copy` (72 bytes; parameters borrow by default in Blood).
+@derive(Eq, Show)
+pub struct FileStat {
+    pub identity: FileIdentity,
+    pub kind: FileKind,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    /// True on macOS when `st_flags & SF_DATALESS (0x4000_0000)` is set (iCloud / cloud stub).
+    pub is_dataless: bool = false,
+    pub mode: u32 = 0u32,
+    pub modified_secs: i64 = 0i64,
+    pub nlink: u64 = 1u64,
+}
+
+/// One directory entry returned by `PlatformFs.list_dir`.
+@derive(Eq, Show)
+pub struct DirItem {
+    pub name: str,
+    pub kind: FileKind,
+}
+
+/// Running process snapshot entry used for owner-application safety probes.
+@derive(Eq, Show)
+pub struct ProcessEntry {
+    pub uid: u32,
+    pub pid: u32,
+    pub comm_path: str,
+    pub comm_name: str,
+}
+
+/// Volume capacity and free-space snapshot returned by `VolumeInfo.statvfs`.
+@derive(Eq, Show)
+pub struct VolumeStats {
+    pub id: str,
+    pub total: u64,
+    pub free: u64,
+    pub purgeable_bytes: Option<u64> = .None,
+    pub local_snapshot_count: Option<u64> = .None,
+}
+
+/// Returns an unknown/unmeasured `VolumeStats` sentinel matching the legacy engine.
+pub fn VolumeStats.unknown() -> VolumeStats {
+    VolumeStats { id: "unknown", total: 0u64, free: 0u64 }
+}
+
+/// Captured output of a bounded external probe command (`ProcessProbe.run_command`).
+@derive(Eq, Show)
+pub struct CommandOutput {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool = false,
+}
