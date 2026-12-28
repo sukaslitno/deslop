@@ -1,0 +1,669 @@
+/// Deslop Wave 0 Go/No-Go Native UI Spike (`1040×700`, usable at `920×620`).
+///
+/// Proves on macOS 15+ arm64:
+/// 1. Native Cyrillic + English text rendering (live RU/EN toggle) + `ui.kit.rolling_number`
+/// 2. Background `PoolTasks` worker sending staged progress & completion via `ui.inbox`
+///    generational tickets with working cancel
+/// 3. Interactive `v.canvas` GPU Treemap rectangles with pointer hover & click selection
+/// 4. `ui.desktop` native folder picker + scheme-validated external link wiring
+namespace deslop_app
+
+priv const WINDOW_W: f32 = 1040.0
+priv const WINDOW_H: f32 = 700.0
+priv const GITHUB_REPO_URL: str = "https://github.com/sukaslitno/deslop"
+
+@derive(Copy, Eq, Show)
+priv enum Msg {
+    ToggleLocale,
+    StartScan,
+    CancelScan,
+    PollInbox,
+    HoverTile { id: Option<u64> },
+    SelectTile { id: u64 },
+    PickFolder,
+    OpenGithub,
+    Quit,
+}
+
+priv struct SpikeState {
+    locale: deslop_model.SupportedLocale = .Ru,
+    scanning: bool = false,
+    job_gen: u64 = 0u64,
+    active_ticket: Option<ui.inbox.Ticket> = .None,
+    phase: deslop_model.ScanPhase = .Completed,
+    stage: deslop_model.ScanStage = .Discovering,
+    completed_steps: u64 = 0u64,
+    total_steps: u64 = WORKER_TOTAL_STAGES,
+    reclaimable_mb: u64 = 0u64,
+    status_en: str = "Ready to scan macOS caches",
+    status_ru: str = "Готово к сканированию кэшей macOS",
+    selected_tile: Option<u64> = .Some(0u64),
+    hovered_tile: Option<u64> = .None,
+    picked_folder: Option<str> = .None,
+    desktop_note_en: str = "No folder selected yet",
+    desktop_note_ru: str = "Папка ещё не выбрана",
+    completed_jobs: u64 = 0u64,
+    cancelled_jobs: u64 = 0u64,
+    /// Pre-formatted inspector strings refreshed on state updates so `draw_spike` allocates nothing.
+    sel_size_en: str = "Size: 4820 MB",
+    sel_size_ru: str = "Размер: 4820 МБ",
+    job_stats_en: str = "Completed scans: 0 · Cancelled: 0",
+    job_stats_ru: str = "Завершено сканов: 0 · Отменено: 0",
+    folder_line_en: str = "",
+    folder_line_ru: str = "",
+    odometer: ui.kit.Odometer,
+}
+
+priv fn initial_spike_state() -> SpikeState {
+    SpikeState {
+        odometer: ui.kit.Odometer.new(0u64, 6u64, 0.35),
+    }
+}
+
+priv fn refresh_cached_labels(mut s: SpikeState) {
+    let active_id: u64 = s.selected_tile ?? 0u64
+    let tile = SAMPLE_TILES[active_id]
+    s.sel_size_en = "Size: ${tile.size_mb} MB"
+    s.sel_size_ru = "Размер: ${tile.size_mb} МБ"
+    s.job_stats_en = "Completed scans: ${s.completed_jobs} · Cancelled: ${s.cancelled_jobs}"
+    s.job_stats_ru = "Завершено сканов: ${s.completed_jobs} · Отменено: ${s.cancelled_jobs}"
+    if s.picked_folder is .Some(folder) {
+        s.folder_line_en = "Folder: $folder"
+        s.folder_line_ru = "Папка: $folder"
+    } else {
+        s.folder_line_en = ""
+        s.folder_line_ru = ""
+    }
+}
+
+priv fn tier_badge(
+    mut v: ui.View<Msg>,
+    key: str,
+    tier: deslop_model.Tier,
+    locale: deslop_model.SupportedLocale,
+) {
+    let (label, tone) = match tier {
+        .Green => (
+            if locale == .Ru { "Безопасно" } else { "Safe GREEN" },
+            ui.kit.BadgeTone.Ok,
+        ),
+        .Yellow => (
+            if locale == .Ru { "Проверить" } else { "Review YELLOW" },
+            ui.kit.BadgeTone.Warn,
+        ),
+        .Red => (
+            if locale == .Ru { "Только вручную" } else { "Manual RED" },
+            ui.kit.BadgeTone.Danger,
+        ),
+    }
+    ui.kit.badge(mut v, key, label, tone, .Dark)
+}
+
+priv fn draw_spike(s: SpikeState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let is_ru = s.locale == .Ru
+    let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border_w: 1.0,
+        border: .Some(t.border),
+        radius: 12.0,
+        pad: ui.Insets.all(16.0),
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font { size_pt: 22.0, face: ui.FACE_SEMIBOLD },
+        color: .Some(t.text),
+    })
+    let heading_st = v.style(ui.Style {
+        font: ui.Font { size_pt: 15.0, face: ui.FACE_MEDIUM },
+        color: .Some(t.text),
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font { size_pt: 13.0 },
+        color: .Some(t.muted),
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+
+        // Header bar: brand + Cyrillic/English toggle + desktop bridge buttons.
+        v.row("header", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.col("brand", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                v.text(
+                    "title",
+                    if is_ru { "Deslop — нативный интерфейс Blood" } else { "Deslop — Blood Native UI" },
+                    title_st,
+                )
+                v.text(
+                    "subtitle",
+                    if is_ru {
+                        "Волна 0: кириллица, GPU-треемап, фоновый воркер и ui.desktop"
+                    } else {
+                        "Wave 0 spike: Cyrillic, GPU treemap, background worker & ui.desktop"
+                    },
+                    muted_st,
+                )
+            }
+            v.row("actions", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.col("locale_wrap", ui.Box { w: .Fixed { pt: 136.0 } }) { mut v =>
+                    ui.kit.switch(
+                        mut v,
+                        "locale_switch",
+                        if is_ru { "RU / EN" } else { "EN / RU" },
+                        is_ru,
+                        .ToggleLocale,
+                        .Dark,
+                    )
+                }
+                ui.kit.button(
+                    mut v,
+                    "pick_folder",
+                    if is_ru { "Выбрать папку" } else { "Pick Folder" },
+                    ui.kit.ButtonStyle { kind: .Secondary },
+                    .Dark,
+                    .PickFolder,
+                )
+                ui.kit.button(
+                    mut v,
+                    "open_github",
+                    "GitHub",
+                    ui.kit.ButtonStyle { kind: .Ghost },
+                    .Dark,
+                    .OpenGithub,
+                )
+            }
+        }
+
+        // Metric strip: rolling_number odometer + background scan controls & staged progress.
+        v.row("metrics", ui.Box { gap: 16.0, style: card_st, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("counter_col", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.text(
+                    "counter_label",
+                    if is_ru { "Можно освободить (МБ)" } else { "Reclaimable Space (MB)" },
+                    muted_st,
+                )
+                v.row("counter_row", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.rolling_number(
+                        mut v,
+                        "reclaimable_odo",
+                        s.odometer,
+                        ui.kit.NumberType.from_theme(.Dark, 28.0),
+                    )
+                    v.text("unit", if is_ru { "МБ" } else { "MB" }, heading_st)
+                }
+            }
+
+            v.col("scan_col", ui.Box { gap: 8.0 }) { mut v =>
+                let progress_ratio: f32 = if s.total_steps == 0u64 {
+                    0.0
+                } else {
+                    s.completed_steps.to_f32() / s.total_steps.to_f32()
+                }
+                v.text(
+                    "status_line",
+                    if is_ru { s.status_ru } else { s.status_en },
+                    heading_st,
+                )
+                ui.kit.progress_bar(mut v, "scan_progress", progress_ratio, 320.0, .Dark)
+                v.text(
+                    "desktop_note",
+                    if is_ru { s.desktop_note_ru } else { s.desktop_note_en },
+                    muted_st,
+                )
+            }
+
+            v.row("scan_btns", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "start_scan",
+                    if is_ru { "Сканировать" } else { "Start Scan" },
+                    ui.kit.ButtonStyle { kind: .Primary, disabled: s.scanning },
+                    .Dark,
+                    .StartScan,
+                )
+                ui.kit.button(
+                    mut v,
+                    "cancel_scan",
+                    if is_ru { "Отмена" } else { "Cancel" },
+                    ui.kit.ButtonStyle { kind: .Danger, disabled: !s.scanning },
+                    .Dark,
+                    .CancelScan,
+                )
+            }
+        }
+
+        // Interactive GPU Treemap canvas + inspector sidebar (fits 920×620 and 1040×700).
+        v.row("workspace", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+            v.col("treemap_card", ui.Box { w: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text(
+                    "treemap_title",
+                    if is_ru { "Карта диска (GPU Canvas)" } else { "Disk Map (GPU Canvas)" },
+                    heading_st,
+                )
+                let sel = s.selected_tile
+                let hov = s.hovered_tile
+                v.canvas("treemap_canvas", ui.Size { w: TREEMAP_W, h: TREEMAP_H }) { mut c, _ =>
+                    paint_treemap(sel, hov, mut c)
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Move => .Send(.HoverTile { id: hit_test_tile(ev.x, ev.y) })
+                        .Leave => .Send(.HoverTile { id: .None })
+                        .Down { button: .Left, .. } => {
+                            if hit_test_tile(ev.x, ev.y) is .Some(tid) {
+                                .Send(.SelectTile { id: tid })
+                            } else {
+                                .Pass
+                            }
+                        }
+                        _ => .Pass
+                    }
+                }
+                v.text(
+                    "treemap_hint",
+                    if is_ru {
+                        "Наведите или нажмите на прямоугольник для выбора категории"
+                    } else {
+                        "Hover or click any treemap rectangle to inspect a category"
+                    },
+                    muted_st,
+                )
+            }
+
+            v.col("inspector", ui.Box { h: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                v.text(
+                    "inspector_title",
+                    if is_ru { "Выбранный блок" } else { "Selected Block" },
+                    heading_st,
+                )
+                let active_id: u64 = s.selected_tile ?? 0u64
+                let tile = SAMPLE_TILES[active_id]
+                v.text("sel_name", tile_title(tile.id, s.locale), title_st)
+                tier_badge(mut v, "sel_tier", tile.tier, s.locale)
+                v.text(
+                    "sel_size",
+                    if is_ru { s.sel_size_ru } else { s.sel_size_en },
+                    heading_st,
+                )
+                v.text(
+                    "job_stats",
+                    if is_ru { s.job_stats_ru } else { s.job_stats_en },
+                    muted_st,
+                )
+                if !s.folder_line_en.is_empty() {
+                    v.text(
+                        "folder_val",
+                        if is_ru { s.folder_line_ru } else { s.folder_line_en },
+                        muted_st,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Applies `ui.desktop` actions (reused by live `main` and headless tests).
+priv fn apply_desktop_action(
+    mut s: SpikeState,
+    msg: Msg,
+) needs { ui.desktop.Host } {
+    match msg {
+        .PickFolder => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some(if s.locale == .Ru { "Выберите папку для карты диска" } else { "Select folder for disk map" }),
+                can_choose_files: false,
+                can_choose_directories: true,
+                allows_multiple: false,
+            }
+            try {
+                match ui.desktop.open_files(opts)? {
+                    .Some(paths) => {
+                        if !paths.is_empty() {
+                            let picked = paths[0].clone()
+                            s.picked_folder = .Some(picked.clone())
+                            s.desktop_note_en = "Selected: $picked"
+                            s.desktop_note_ru = "Выбрана папка: $picked"
+                            refresh_cached_labels(mut s)
+                        }
+                    }
+                    .None => {
+                        s.desktop_note_en = "Folder picker cancelled"
+                        s.desktop_note_ru = "Выбор папки отменён"
+                    }
+                }
+            } catch {
+                ui.desktop.Error.Unsupported => {
+                    s.desktop_note_en = "Folder picker unsupported on this host"
+                    s.desktop_note_ru = "Выбор папки недоступен на этой платформе"
+                }
+                ui.desktop.Error.InvalidUrl { message }
+                | ui.desktop.Error.InvalidInput { message }
+                | ui.desktop.Error.Failed { message } => {
+                    s.desktop_note_en = "Picker error: $message"
+                    s.desktop_note_ru = "Ошибка выбора папки: $message"
+                }
+            }
+        }
+        .OpenGithub => {
+            try {
+                ui.desktop.open_url(GITHUB_REPO_URL)?
+                s.desktop_note_en = "Opened $GITHUB_REPO_URL"
+                s.desktop_note_ru = "Открыта ссылка $GITHUB_REPO_URL"
+            } catch {
+                ui.desktop.Error.Unsupported => {
+                    s.desktop_note_en = "Opening URLs unsupported on this host"
+                    s.desktop_note_ru = "Открытие ссылок недоступно"
+                }
+                ui.desktop.Error.InvalidUrl { message }
+                | ui.desktop.Error.InvalidInput { message }
+                | ui.desktop.Error.Failed { message } => {
+                    s.desktop_note_en = "Link error: $message"
+                    s.desktop_note_ru = "Ошибка ссылки: $message"
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Drains staged worker completions into `table` (`ui.inbox.TicketTable`) and refreshes UI state.
+priv fn poll_worker_inbox(
+    mut s: SpikeState,
+    mut table: ui.inbox.TicketTable,
+    done_ch: std.sync.Channel<StagedCompletion>,
+    progress: std.sync.Mutex<WorkerProgress>,
+) -> bool {
+    let snap = progress.with { mut p => p.clone() }
+    if s.scanning && snap.job_gen == s.job_gen {
+        s.phase = snap.phase
+        s.stage = snap.stage
+        s.completed_steps = snap.completed_steps
+        s.total_steps = snap.total_steps
+        s.reclaimable_mb = snap.reclaimable_mb
+        s.status_en = snap.label_en
+        s.status_ru = snap.label_ru
+        let _ = s.odometer.update(s.reclaimable_mb, 0.033, false)
+    }
+
+    loop {
+        match done_ch.try_recv() {
+            .Ok(item) => {
+                let status = table.finish(item.ticket, item.outcome)
+                if status is ui.inbox.FinishStatus.Cancelled {
+                    s.cancelled_jobs += 1u64
+                }
+            }
+            .Err(_) => break
+        }
+    }
+
+    let completed: Vec<ui.inbox.Completed> = []
+    let drained = table.drain(mut completed, 16u32)
+    for i in 0..drained.to_u64() {
+        let item = completed[i]
+        match item.outcome {
+            ui.inbox.Outcome.Ready { tag, payload_id } => {
+                if tag == TAG_SCAN_COMPLETE {
+                    s.scanning = false
+                    s.active_ticket = .None
+                    s.phase = .Completed
+                    s.completed_steps = s.total_steps
+                    s.reclaimable_mb = payload_id
+                    s.completed_jobs += 1u64
+                    s.status_en = "Scan complete: ${payload_id} MB reclaimable"
+                    s.status_ru = "Сканирование завершено: ${payload_id} МБ"
+                    let _ = s.odometer.update(payload_id, 0.05, false)
+                }
+            }
+            ui.inbox.Outcome.Cancelled => {
+                s.scanning = false
+                s.active_ticket = .None
+                s.phase = .Cancelled
+                s.cancelled_jobs += 1u64
+            }
+            ui.inbox.Outcome.Failed { code } => {
+                s.scanning = false
+                s.active_ticket = .None
+                s.phase = .Failed
+                s.status_en = "Scan failed (code $code)"
+                s.status_ru = "Ошибка сканирования (код $code)"
+            }
+        }
+    }
+    refresh_cached_labels(mut s)
+    s.scanning || s.odometer.advance(0.033)
+}
+
+/// Unified message handler for both live `ui.app.run` and headless tests.
+priv fn handle_spike_msg(
+    mut s: SpikeState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    mut table: ui.inbox.TicketTable,
+    ep: ui.inbox.Endpoint,
+    cmd_ch: std.sync.Channel<WorkerCmd>,
+    done_ch: std.sync.Channel<StagedCompletion>,
+    progress: std.sync.Mutex<WorkerProgress>,
+    cancel_gen: std.sync.Atomic<u64>,
+    step_ms: u64,
+) needs { ui.desktop.Host } {
+    match msg {
+        .ToggleLocale => {
+            s.locale = if s.locale == .Ru { .En } else { .Ru }
+        }
+        .HoverTile { id } => {
+            s.hovered_tile = id
+        }
+        .SelectTile { id } => {
+            s.selected_tile = .Some(id)
+            refresh_cached_labels(mut s)
+        }
+        .PickFolder | .OpenGithub => {
+            apply_desktop_action(mut s, msg)
+        }
+        .StartScan => {
+            if !s.scanning {
+                match table.reserve(ep) {
+                    .Ok(tk) => {
+                        s.job_gen += 1u64
+                        s.scanning = true
+                        s.active_ticket = .Some(tk)
+                        s.phase = .Running
+                        s.stage = .Discovering
+                        s.completed_steps = 0u64
+                        s.total_steps = WORKER_TOTAL_STAGES
+                        s.status_en = "Starting background scan..."
+                        s.status_ru = "Запуск фонового сканирования..."
+                        let _ = cmd_ch.try_send(.Start { ticket: tk, job_gen: s.job_gen, step_ms })
+                        cmds.after(std.time.millis(33), .PollInbox)
+                    }
+                    .Err(_) => {
+                        s.status_en = "Inbox busy"
+                        s.status_ru = "Очередь задач занята"
+                    }
+                }
+            }
+        }
+        .CancelScan => {
+            if s.scanning {
+                cancel_gen.store(s.job_gen, std.sync.Ordering.Release)
+                if s.active_ticket is .Some(tk) {
+                    let _ = table.cancel(tk)
+                }
+                s.scanning = false
+                s.active_ticket = .None
+                s.phase = .Cancelling
+                s.status_en = "Cancellation requested..."
+                s.status_ru = "Запрошена отмена сканирования..."
+                cmds.after(std.time.millis(33), .PollInbox)
+            }
+        }
+        .PollInbox => {
+            let keep_polling = poll_worker_inbox(mut s, mut table, done_ch, progress)
+            if keep_polling {
+                cmds.after(std.time.millis(33), .PollInbox)
+            }
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}
+
+priv fn write_stdout_line(line: str) -> u8 needs { std.sys.Stdio } {
+    let payload = std.bytes.of_str("$line\n")
+    try {
+        std.sys.Stdio.write_out(payload.view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+priv fn resolve_home_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn run_cli_schedule_status() -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Stdio,
+        std.sys.Clock,
+        deslop_model.PlatformFs,
+        deslop_model.DesktopBridge,
+    }
+{
+    let .Some(home) = resolve_home_dir() else {
+        std.sys.Stdio.eprintln("deslop_app: HOME environment variable is not set")
+        return 1u8
+    }
+    let platform = deslop_model.DesktopBridge.platform()
+    let status = deslop_schedule.schedule_status(home, platform)
+    let encoded = std.json.encode<deslop_schedule.ScheduleStatus>(status)
+    write_stdout_line(encoded)
+}
+
+priv fn run_cli_scheduled_cleanup(force_dry_run: bool) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Stdio,
+        std.sys.Clock,
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+    }
+{
+    let .Some(home) = resolve_home_dir() else {
+        std.sys.Stdio.eprintln("deslop_app: HOME environment variable is not set")
+        return 1u8
+    }
+    let platform = deslop_model.DesktopBridge.platform()
+    let env = deslop_rules.RuleEnv.from_host()
+    let report = deslop_schedule.run_scheduled_cleanup_with_options(
+        home,
+        env,
+        platform,
+        deslop_schedule.ScheduledRunOptions {
+            force_dry_run,
+            run_even_if_disabled: force_dry_run,
+        },
+    )
+    let encoded = std.json.encode<deslop_schedule.ScheduledRunReport>(report)
+    let write_rc = write_stdout_line(encoded)
+    if write_rc != 0u8 {
+        return write_rc
+    }
+    if report.status == .Failed { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    // Handle headless CLI flags before initializing any GUI window or worker pool.
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        deslop_platform.DarwinSys,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        deslop_platform.LivePlatform,
+    } {
+        let args = std.os.args()
+        if args.len() > 0u64 {
+            let cmd = args[0]
+            if cmd == "--check-startup" {
+                return write_stdout_line("deslop_app startup ok")
+            }
+            if cmd == "--schedule-status" {
+                return run_cli_schedule_status()
+            }
+            if cmd == "--scheduled-dry-run" {
+                return run_cli_scheduled_cleanup(true)
+            }
+            if cmd == "--scheduled-clean" {
+                return run_cli_scheduled_cleanup(false)
+            }
+        }
+    }
+
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+    } {
+        let table = ui.inbox.TicketTable.new(4u32, 32u32)
+        let .Some(ep) = table.open_endpoint() else { return 2u8 }
+        defer {
+            let dropped: Vec<ui.inbox.Completed> = []
+            let _ = table.close_endpoint(ep, mut dropped)
+        }
+
+        let cmd_ch = std.sync.Channel.new<WorkerCmd>(16u64)
+        defer std.sync.Channel.release(move cmd_ch)
+
+        let done_ch = std.sync.Channel.new<StagedCompletion>(32u64)
+        defer std.sync.Channel.release(move done_ch)
+
+        let progress = std.sync.Mutex.new<WorkerProgress>(initial_worker_progress())
+        defer { let _ = std.sync.Mutex.into_inner<WorkerProgress>(move progress) }
+
+        let cancel_gen = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let worker = fork { run_worker_loop(cmd_ch, done_ch, progress, cancel_gen) }
+            let rc = ui.app.run(
+                "Deslop — Native UI Spike",
+                WINDOW_W,
+                WINDOW_H,
+                initial_spike_state(),
+                { s, mut v => draw_spike(s, mut v) },
+                { mut s, move msg, mut cmds =>
+                    handle_spike_msg(
+                        mut s,
+                        move msg,
+                        mut cmds,
+                        mut table,
+                        ep,
+                        cmd_ch,
+                        done_ch,
+                        progress,
+                        cancel_gen,
+                        220u64,
+                    )
+                },
+            )
+            cancel_gen.store(std.u64.MAX, std.sync.Ordering.Release)
+            let _ = cmd_ch.try_send(.Shutdown)
+            std.sync.Channel.close(cmd_ch)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
+            rc
+        }
+    }
+}

@@ -1,0 +1,12 @@
+/// Scheduled automatic cleanup for Deslop (`DESLOP-8`): strictly GREEN-only background
+/// cleanup runner, `schedule.json` persistence, next-run calculator, and macOS `launchd`
+/// LaunchAgent lifecycle management.
+///
+/// Zero FFI / `unsafe` in production: all host interactions go strictly through
+/// `deslop_model.{PlatformFs, ProcessProbe, VolumeInfo, DesktopBridge}`.
+///
+/// Module layout (all in `namespace deslop_schedule`):
+/// - `config.blood`: schedule models, validation, `schedule.json` persistence, next-run math
+/// - `launchd.blood`: macOS `launchd` XML plist rendering, install/uninstall, apply lifecycle
+/// - `runner.blood`: strictly GREEN-only background cleanup runner and read-only status query
+namespace deslop_schedule

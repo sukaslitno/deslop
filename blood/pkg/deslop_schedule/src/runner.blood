@@ -1,0 +1,655 @@
+/// Strictly `GREEN`-only background cleanup runner and read-only schedule status queries (`DESLOP-8`).
+///
+/// Safety invariants enforced at every layer:
+/// 1. Empty project roots (`[]`) — scheduled runs NEVER scan project folders (`node_modules`, `target`, `.next`).
+/// 2. `select_safe_green_ids` skips `project*`, `RED`, manual categories, `Service Worker/CacheStorage`,
+///    and EVERY entry whose tier is not strictly `.Green`.
+/// 3. Full `deslop_engine.create_preflight` runs user exclusions, owner process probes, Chromium
+///    `SingletonLock`, and SQLite `lsof` probes identically to interactive mode (zero force-quit).
+/// 4. Defensive check asserts `preflight.yellow_count == 0`, `!preflight.requires_yellow_confirmation`,
+///    and every admitted entry has `tier == .Green` — failing closed if ever violated.
+/// 5. `deslop_engine.execute_clean_at(..., confirm_yellow: false, ...)` hardcodes `confirm_yellow = false`.
+namespace deslop_schedule
+
+/// Structured summary of one scheduled background cleanup (or dry-run) execution.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ScheduledRunReport {
+    pub status: ScheduledRunStatus,
+    pub mode: ScheduleMode,
+    pub started_at: u64,
+    pub completed_at: u64,
+    pub candidate_count: u64,
+    pub eligible_green_count: u64,
+    pub skipped_yellow_or_red_count: u64,
+    pub skipped_excluded_or_busy_count: u64,
+    pub estimated_reclaimable_bytes: u64,
+    pub clean_result: Option<deslop_model.CleanResult> = .None,
+    pub detail: str,
+}
+
+/// Read-only status snapshot returned by `--schedule-status`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ScheduleStatus {
+    pub config: ScheduleConfig,
+    pub launch_agent_installed: bool,
+    pub plist_path: str,
+    pub config_path: str,
+    pub next_run_at: Option<u64> = .None,
+}
+
+/// Execution options for `run_scheduled_cleanup_with_options`.
+@derive(Copy, Eq, Show)
+pub struct ScheduledRunOptions {
+    pub force_dry_run: bool = false,
+    pub run_even_if_disabled: bool = false,
+}
+
+priv fn is_disallowed_category(category: deslop_model.Category) -> bool {
+    if category.id == "project" || category.id.starts_with("project:") || category.tier == .Red {
+        return true
+    }
+    match deslop_rules.rule_for_id(category.id) {
+        .Some(rule) => {
+            if rule.id == .Project || rule.action != .Delete || rule.tier != .Green {
+                return true
+            }
+            // Known `.Delete` rules (`appcache`, `browsers`, `devcaches`) mirror `rule.restore`
+            // into `Category.manual`. If a `.Delete` rule has no `restore` hint yet `category.manual`
+            // is populated (e.g. synthetic manual category), treat it as disallowed.
+            category.manual.is_some() && rule.restore.is_none()
+        },
+        .None => category.manual.is_some(),
+    }
+}
+
+/// Selects strictly safe `GREEN` candidate IDs from `snapshot`, returning
+/// `(eligible_green_ids, skipped_yellow_or_red_count, estimated_reclaimable_bytes)`.
+///
+/// HARD INVARIANT: never selects `project` categories, manual/RED categories,
+/// `Service Worker/CacheStorage`, or any entry whose tier is not `.Green`.
+pub fn select_safe_green_ids(snapshot: deslop_model.ScanSnapshot) -> (Vec<str>, u64, u64) {
+    let green_ids: Vec<str> = []
+    let seen_ids: Set<str> = Set.new()
+    let skipped_non_green: u64 = 0u64
+    let estimated_bytes: u64 = 0u64
+
+    for category in snapshot.categories {
+        if is_disallowed_category(category) {
+            skipped_non_green = deslop_engine.saturating_add_u64(
+                skipped_non_green,
+                category.entries.len(),
+            )
+            continue
+        }
+        for entry in category.entries {
+            let safe_entry = entry.tier == .Green
+                && !entry.id.is_empty()
+                && !deslop_rules.is_service_worker_cache(entry.path)
+            if safe_entry {
+                if seen_ids.insert(entry.id.clone()) {
+                    green_ids.push(entry.id.clone())
+                    estimated_bytes = deslop_engine.saturating_add_u64(estimated_bytes, entry.size)
+                }
+            } else {
+                skipped_non_green += 1u64
+            }
+        }
+    }
+    (green_ids, skipped_non_green, estimated_bytes)
+}
+
+priv fn count_snapshot_candidates(snapshot: deslop_model.ScanSnapshot) -> u64 {
+    let total: u64 = 0u64
+    for category in snapshot.categories {
+        total = deslop_engine.saturating_add_u64(total, category.entries.len())
+    }
+    total
+}
+
+priv fn persist_run_metadata_best_effort(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    config: ScheduleConfig,
+    now_secs: u64,
+    status: ScheduledRunStatus,
+    run_id: Option<str>,
+    freed_bytes: u64,
+    last_error: Option<str>,
+    force_dry_run: bool,
+) needs { deslop_model.PlatformFs } {
+    if force_dry_run {
+        return
+    }
+    let updated = config.clone()
+    updated.last_run_at = .Some(now_secs)
+    updated.last_run_id = run_id.clone()
+    updated.last_status = .Some(status)
+    updated.last_freed_bytes = freed_bytes
+    updated.last_error = last_error.clone()
+    match try save_schedule_config(home, platform, updated) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn preflight_contains_non_green(preflight: deslop_model.Preflight) -> bool {
+    if preflight.yellow_count != 0u64 || preflight.requires_yellow_confirmation {
+        return true
+    }
+    for entry in preflight.entries {
+        if entry.tier != .Green {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs a deterministic scheduled cleanup pass at `now_secs` against `home`.
+///
+/// Always scans with empty project roots (`[]`), filters strictly to `GREEN` candidates, runs
+/// full `deslop_engine.create_preflight` safety probes, enforces `min_reclaimable_bytes`, respects
+/// `.DryRunNotify` / `force_dry_run`, and hardcodes `confirm_yellow = false` when cleaning.
+/// Updates `schedule.json` run metadata atomically when `!force_dry_run`.
+pub fn run_scheduled_cleanup_at(
+    home: str,
+    env: deslop_rules.RuleEnv,
+    platform: deslop_model.PlatformKind,
+    config: ScheduleConfig,
+    now_secs: u64,
+    force_dry_run: bool,
+) -> ScheduledRunReport
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+    }
+{
+    let effective_mode = if force_dry_run { ScheduleMode.DryRunNotify } else { config.mode }
+
+    match try validate_schedule_config(config) {
+        .Ok(_) => {},
+        .Err(err) => {
+            return ScheduledRunReport {
+                status: .Failed,
+                mode: effective_mode,
+                started_at: now_secs,
+                completed_at: now_secs,
+                candidate_count: 0u64,
+                eligible_green_count: 0u64,
+                skipped_yellow_or_red_count: 0u64,
+                skipped_excluded_or_busy_count: 0u64,
+                estimated_reclaimable_bytes: 0u64,
+                clean_result: .None,
+                detail: err.message(),
+            }
+        },
+    }
+
+    let state = deslop_engine.EngineState.with_env_and_platform(home, env, platform)
+    state.set_local_hostname(deslop_engine.detect_local_hostname())
+
+    // Fail closed if `cleanup-exclusions.json` is corrupt so user exclusions are never bypassed.
+    if state.exclusions_error is .Some(excl_err) {
+        persist_run_metadata_best_effort(
+            home,
+            platform,
+            config,
+            now_secs,
+            .Failed,
+            .None,
+            0u64,
+            .Some(excl_err.clone()),
+            force_dry_run,
+        )
+        return ScheduledRunReport {
+            status: .Failed,
+            mode: effective_mode,
+            started_at: now_secs,
+            completed_at: now_secs,
+            candidate_count: 0u64,
+            eligible_green_count: 0u64,
+            skipped_yellow_or_red_count: 0u64,
+            skipped_excluded_or_busy_count: 0u64,
+            estimated_reclaimable_bytes: 0u64,
+            clean_result: .None,
+            detail: excl_err.clone(),
+        }
+    }
+
+    let empty_roots: Vec<str> = []
+    let snapshot = match try deslop_engine.scan_snapshot_at(
+        mut state,
+        empty_roots.view_of(),
+        .None,
+        now_secs,
+    ) {
+        .Ok(snap) => snap,
+        .Err(err) => {
+            let msg = err.message()
+            persist_run_metadata_best_effort(
+                home,
+                platform,
+                config,
+                now_secs,
+                .Failed,
+                .None,
+                0u64,
+                .Some(msg.clone()),
+                force_dry_run,
+            )
+            return ScheduledRunReport {
+                status: .Failed,
+                mode: effective_mode,
+                started_at: now_secs,
+                completed_at: now_secs,
+                candidate_count: 0u64,
+                eligible_green_count: 0u64,
+                skipped_yellow_or_red_count: 0u64,
+                skipped_excluded_or_busy_count: 0u64,
+                estimated_reclaimable_bytes: 0u64,
+                clean_result: .None,
+                detail: msg,
+            }
+        },
+    }
+
+    let candidate_count = count_snapshot_candidates(snapshot)
+    let (green_ids, skipped_non_green, _) = select_safe_green_ids(snapshot)
+    let eligible_green_count = green_ids.len()
+
+    if green_ids.is_empty() {
+        let detail = "No safe GREEN cache candidates found."
+        persist_run_metadata_best_effort(
+            home,
+            platform,
+            config,
+            now_secs,
+            .NothingToClean,
+            .None,
+            0u64,
+            .None,
+            force_dry_run,
+        )
+        return ScheduledRunReport {
+            status: .NothingToClean,
+            mode: effective_mode,
+            started_at: now_secs,
+            completed_at: now_secs,
+            candidate_count,
+            eligible_green_count: 0u64,
+            skipped_yellow_or_red_count: skipped_non_green,
+            skipped_excluded_or_busy_count: 0u64,
+            estimated_reclaimable_bytes: 0u64,
+            clean_result: .None,
+            detail,
+        }
+    }
+
+    let preflight = match try deslop_engine.create_preflight(
+        mut state,
+        snapshot.id,
+        green_ids.view_of(),
+    ) {
+        .Ok(pf) => pf,
+        .Err(err) => {
+            let msg = err.message()
+            persist_run_metadata_best_effort(
+                home,
+                platform,
+                config,
+                now_secs,
+                .Failed,
+                .None,
+                0u64,
+                .Some(msg.clone()),
+                force_dry_run,
+            )
+            return ScheduledRunReport {
+                status: .Failed,
+                mode: effective_mode,
+                started_at: now_secs,
+                completed_at: now_secs,
+                candidate_count,
+                eligible_green_count,
+                skipped_yellow_or_red_count: skipped_non_green,
+                skipped_excluded_or_busy_count: 0u64,
+                estimated_reclaimable_bytes: 0u64,
+                clean_result: .None,
+                detail: msg,
+            }
+        },
+    }
+
+    let blocked_count = preflight.blocked_entries.len()
+
+    // Defensive safety gate: never allow any YELLOW/RED candidate to reach scheduled cleanup.
+    if preflight_contains_non_green(preflight) {
+        let msg = "Safety invariant violated: non-GREEN candidate reached scheduled preflight."
+        persist_run_metadata_best_effort(
+            home,
+            platform,
+            config,
+            now_secs,
+            .Failed,
+            .None,
+            0u64,
+            .Some(msg.clone()),
+            force_dry_run,
+        )
+        return ScheduledRunReport {
+            status: .Failed,
+            mode: effective_mode,
+            started_at: now_secs,
+            completed_at: now_secs,
+            candidate_count,
+            eligible_green_count,
+            skipped_yellow_or_red_count: skipped_non_green,
+            skipped_excluded_or_busy_count: blocked_count,
+            estimated_reclaimable_bytes: 0u64,
+            clean_result: .None,
+            detail: msg,
+        }
+    }
+
+    if preflight.entries.is_empty() {
+        let detail = if !preflight.running_apps.is_empty() {
+            let apps = std.text.join(preflight.running_apps, ", ")
+            "Skipped: owning apps are running ($apps); zero apps were force-quit."
+        } else {
+            "Skipped: all safe GREEN candidates are excluded, busy, or unavailable."
+        }
+        persist_run_metadata_best_effort(
+            home,
+            platform,
+            config,
+            now_secs,
+            .SkippedBusy,
+            .None,
+            0u64,
+            .None,
+            force_dry_run,
+        )
+        return ScheduledRunReport {
+            status: .SkippedBusy,
+            mode: effective_mode,
+            started_at: now_secs,
+            completed_at: now_secs,
+            candidate_count,
+            eligible_green_count,
+            skipped_yellow_or_red_count: skipped_non_green,
+            skipped_excluded_or_busy_count: blocked_count,
+            estimated_reclaimable_bytes: 0u64,
+            clean_result: .None,
+            detail,
+        }
+    }
+
+    if config.min_reclaimable_bytes > 0u64 && preflight.total < config.min_reclaimable_bytes {
+        let detail = "Skipped: reclaimable safe cache (${preflight.total} B) is below minimum threshold (${config.min_reclaimable_bytes} B)."
+        persist_run_metadata_best_effort(
+            home,
+            platform,
+            config,
+            now_secs,
+            .SkippedBelowThreshold,
+            .None,
+            0u64,
+            .None,
+            force_dry_run,
+        )
+        return ScheduledRunReport {
+            status: .SkippedBelowThreshold,
+            mode: effective_mode,
+            started_at: now_secs,
+            completed_at: now_secs,
+            candidate_count,
+            eligible_green_count,
+            skipped_yellow_or_red_count: skipped_non_green,
+            skipped_excluded_or_busy_count: blocked_count,
+            estimated_reclaimable_bytes: preflight.total,
+            clean_result: .None,
+            detail,
+        }
+    }
+
+    if effective_mode == .DryRunNotify {
+        let detail = "Dry run: ${preflight.entries.len()} safe GREEN item(s) (${preflight.total} B) eligible for cleanup."
+        persist_run_metadata_best_effort(
+            home,
+            platform,
+            config,
+            now_secs,
+            .DryRun,
+            .None,
+            0u64,
+            .None,
+            force_dry_run,
+        )
+        return ScheduledRunReport {
+            status: .DryRun,
+            mode: effective_mode,
+            started_at: now_secs,
+            completed_at: now_secs,
+            candidate_count,
+            eligible_green_count,
+            skipped_yellow_or_red_count: skipped_non_green,
+            skipped_excluded_or_busy_count: blocked_count,
+            estimated_reclaimable_bytes: preflight.total,
+            clean_result: .None,
+            detail,
+        }
+    }
+
+    // Hardcode `confirm_yellow = false` as an unbypassable second safety barrier.
+    let clean_res = match try deslop_engine.execute_clean_at(
+        mut state,
+        preflight.id,
+        false,
+        now_secs,
+    ) {
+        .Ok(res) => res,
+        .Err(err) => {
+            let msg = err.message()
+            persist_run_metadata_best_effort(
+                home,
+                platform,
+                config,
+                now_secs,
+                .Failed,
+                .None,
+                0u64,
+                .Some(msg.clone()),
+                force_dry_run,
+            )
+            return ScheduledRunReport {
+                status: .Failed,
+                mode: effective_mode,
+                started_at: now_secs,
+                completed_at: now_secs,
+                candidate_count,
+                eligible_green_count,
+                skipped_yellow_or_red_count: skipped_non_green,
+                skipped_excluded_or_busy_count: blocked_count,
+                estimated_reclaimable_bytes: preflight.total,
+                clean_result: .None,
+                detail: msg,
+            }
+        },
+    }
+
+    let final_skipped_count: u64 = 0u64
+    for outcome in clean_res.outcomes {
+        if outcome.status == .Skipped {
+            final_skipped_count += 1u64
+        }
+    }
+    let effective_skipped = if final_skipped_count > blocked_count {
+        final_skipped_count
+    } else {
+        blocked_count
+    }
+
+    let final_status: ScheduledRunStatus =
+        if clean_res.deleted.is_empty()
+            && clean_res.completed.is_empty()
+            && clean_res.freed == 0u64
+        {
+            if !clean_res.errors.is_empty() {
+                .Failed
+            } else if !clean_res.skipped.is_empty() || effective_skipped > 0u64 {
+                .SkippedBusy
+            } else {
+                .NothingToClean
+            }
+        } else {
+            .Cleaned
+        }
+
+    let last_error: Option<str> = if !clean_res.errors.is_empty() {
+        .Some(clean_res.errors[0u64].clone())
+    } else if clean_res.record_error is .Some(re) {
+        .Some(re.clone())
+    } else {
+        .None
+    }
+
+    let detail = match final_status {
+        .Cleaned =>
+            "Cleaned ${clean_res.deleted.len()} safe GREEN item(s), freed ${clean_res.freed} B.",
+        .SkippedBusy =>
+            "Skipped: safe GREEN candidates became busy or excluded before deletion.",
+        .NothingToClean =>
+            "No safe GREEN bytes remained to clean.",
+        .Failed => match last_error {
+            .Some(err_text) => err_text.clone(),
+            .None => "Scheduled cleanup failed.",
+        },
+        .DryRun => "Dry run completed.",
+        .SkippedBelowThreshold => "Below threshold.",
+    }
+
+    persist_run_metadata_best_effort(
+        home,
+        platform,
+        config,
+        now_secs,
+        final_status,
+        clean_res.run_id.clone(),
+        clean_res.freed,
+        last_error,
+        force_dry_run,
+    )
+
+    ScheduledRunReport {
+        status: final_status,
+        mode: effective_mode,
+        started_at: now_secs,
+        completed_at: now_secs,
+        candidate_count,
+        eligible_green_count,
+        skipped_yellow_or_red_count: skipped_non_green,
+        skipped_excluded_or_busy_count: effective_skipped,
+        estimated_reclaimable_bytes: preflight.total,
+        clean_result: .Some(move clean_res),
+        detail,
+    }
+}
+
+/// Clock-backed scheduled cleanup runner with explicit `ScheduledRunOptions`.
+///
+/// When `!config.enabled && !options.run_even_if_disabled`, exits cleanly with `.NothingToClean`
+/// without scanning, deleting, or mutating `schedule.json`.
+pub fn run_scheduled_cleanup_with_options(
+    home: str,
+    env: deslop_rules.RuleEnv,
+    platform: deslop_model.PlatformKind,
+    options: ScheduledRunOptions,
+) -> ScheduledRunReport
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+        std.sys.Clock,
+    }
+{
+    let now_secs = deslop_engine.current_unix_secs()
+    let config = load_schedule_config(home, platform)
+    if !config.enabled && !options.run_even_if_disabled {
+        return ScheduledRunReport {
+            status: .NothingToClean,
+            mode: if options.force_dry_run { .DryRunNotify } else { config.mode },
+            started_at: now_secs,
+            completed_at: now_secs,
+            candidate_count: 0u64,
+            eligible_green_count: 0u64,
+            skipped_yellow_or_red_count: 0u64,
+            skipped_excluded_or_busy_count: 0u64,
+            estimated_reclaimable_bytes: 0u64,
+            clean_result: .None,
+            detail: "Scheduled cleanup is disabled.",
+        }
+    }
+    run_scheduled_cleanup_at(home, env, platform, config, now_secs, options.force_dry_run)
+}
+
+/// Clock-backed convenience wrapper over `run_scheduled_cleanup_with_options`.
+///
+/// When `force_dry_run` is false, respects `config.enabled` (exiting `.NothingToClean` if disabled);
+/// when `force_dry_run` is true, evaluates a dry-run even if the schedule is disabled.
+pub fn run_scheduled_cleanup(
+    home: str,
+    env: deslop_rules.RuleEnv,
+    platform: deslop_model.PlatformKind,
+    force_dry_run: bool,
+) -> ScheduledRunReport
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+        std.sys.Clock,
+    }
+{
+    run_scheduled_cleanup_with_options(
+        home,
+        env,
+        platform,
+        ScheduledRunOptions {
+            force_dry_run,
+            run_even_if_disabled: force_dry_run,
+        },
+    )
+}
+
+/// Pure deterministic read-only schedule status snapshot at `now_secs` and `tz_offset_secs`.
+pub fn schedule_status_at(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    now_secs: u64,
+    tz_offset_secs: i64,
+) -> ScheduleStatus needs { deslop_model.PlatformFs } {
+    let config = load_schedule_config(home, platform)
+    let installed = if platform is .Macos { is_launch_agent_installed(home) } else { false }
+    let next_run = next_run_unix_with_tz_offset(config, now_secs, tz_offset_secs)
+    ScheduleStatus {
+        config,
+        launch_agent_installed: installed,
+        plist_path: launch_agent_plist_path(home),
+        config_path: schedule_config_path(home, platform),
+        next_run_at: next_run,
+    }
+}
+
+/// Clock-backed read-only schedule status snapshot (`--schedule-status`).
+pub fn schedule_status(
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> ScheduleStatus needs { deslop_model.PlatformFs, std.sys.Clock } {
+    let now_secs = deslop_engine.current_unix_secs()
+    let tz_offset = local_tz_offset_secs()
+    schedule_status_at(home, platform, now_secs, tz_offset)
+}

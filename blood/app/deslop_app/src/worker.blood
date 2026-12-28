@@ -1,0 +1,155 @@
+/// Background scan worker communicating staged progress and terminal completions to the UI
+/// through `std.sync` primitives and `ui.inbox` (`TicketTable` generational tickets).
+///
+/// Uses pure-Blood `ui.inbox` + bounded `std.sync.Channel<StagedCompletion>` instead of
+/// `ui.inbox.darwin` because Blood v0.0.25 rejects `pkg/objc` (`std.Unsafe` in an external dep)
+/// during workspace-wide `blood check`.
+namespace deslop_app
+
+priv const WORKER_TOTAL_STAGES: u64 = 5u64
+priv const TAG_SCAN_COMPLETE: u32 = 1u32
+
+/// Commands sent from the UI thread to the background scan worker over `std.sync.Channel`.
+@derive(Copy, Eq, Show)
+priv enum WorkerCmd {
+    Start { ticket: ui.inbox.Ticket, job_gen: u64, step_ms: u64 },
+    Shutdown,
+}
+
+/// POD completion staged from the background worker for the UI thread's `ui.inbox.TicketTable`.
+@derive(Copy, Eq, Show)
+priv struct StagedCompletion {
+    ticket: ui.inbox.Ticket,
+    outcome: ui.inbox.Outcome,
+}
+
+/// Shared progress snapshot written by the background worker and sampled by the UI thread.
+@derive(Eq, Show)
+priv struct WorkerProgress {
+    job_gen: u64 = 0u64,
+    phase: deslop_model.ScanPhase = .Completed,
+    stage: deslop_model.ScanStage = .Discovering,
+    completed_steps: u64 = 0u64,
+    total_steps: u64 = WORKER_TOTAL_STAGES,
+    reclaimable_mb: u64 = 0u64,
+    label_en: str = "Ready to scan",
+    label_ru: str = "Готово к сканированию",
+}
+
+priv fn initial_worker_progress() -> WorkerProgress {
+    WorkerProgress {}
+}
+
+/// Localized stage descriptor for step index `0..5`.
+priv fn stage_info(step: u64) -> (deslop_model.ScanStage, u64, str, str) {
+    if step == 0u64 {
+        (.Discovering, 1840u64, "Discovering macOS cache roots...", "Поиск каталогов кэша macOS...")
+    } else if step == 1u64 {
+        (.Tools, 3920u64, "Checking pnpm / uv / Xcode caches...", "Проверка кэшей pnpm / uv / Xcode...")
+    } else if step == 2u64 {
+        (.Projects, 6280u64, "Inspecting project build artifacts...", "Анализ артефактов проектов...")
+    } else if step == 3u64 {
+        (.Measuring, 9140u64, "Measuring allocated APFS blocks...", "Подсчёт занятых блоков APFS...")
+    } else {
+        (.Finalizing, 10770u64, "Finalizing safe cleanup snapshot...", "Сборка снимка безопасной очистки...")
+    }
+}
+
+/// Executes one staged scan job on the worker thread, checking `cancel_gen` before every stage
+/// and posting a POD `StagedCompletion` to `done_ch` on completion or cancellation.
+priv fn run_one_scan_job(
+    ticket: ui.inbox.Ticket,
+    job_gen: u64,
+    step_ms: u64,
+    progress: std.sync.Mutex<WorkerProgress>,
+    cancel_gen: std.sync.Atomic<u64>,
+    done_ch: std.sync.Channel<StagedCompletion>,
+) needs { std.tasks.Tasks } {
+    for step in 0..WORKER_TOTAL_STAGES {
+        if cancel_gen.load(std.sync.Ordering.Acquire) >= job_gen {
+            progress.with { mut p =>
+                p.job_gen = job_gen
+                p.phase = .Cancelled
+                p.label_en = "Scan cancelled"
+                p.label_ru = "Сканирование отменено"
+            }
+            let _ = done_ch.try_send(StagedCompletion { ticket, outcome: ui.inbox.Outcome.Cancelled })
+            return
+        }
+        let (stage, mb, en, ru) = stage_info(step)
+        progress.with { mut p =>
+            p.job_gen = job_gen
+            p.phase = .Running
+            p.stage = stage
+            p.completed_steps = step + 1u64
+            p.total_steps = WORKER_TOTAL_STAGES
+            p.reclaimable_mb = mb
+            p.label_en = en.clone()
+            p.label_ru = ru.clone()
+        }
+        if step_ms > 0u64 {
+            let woken = try {
+                std.tasks.sleep(std.time.millis(step_ms.to_i64()))?
+                true
+            } catch {
+                std.tasks.Cancelled {} => false
+            }
+            if !woken {
+                progress.with { mut p =>
+                    p.job_gen = job_gen
+                    p.phase = .Cancelled
+                    p.label_en = "Scan cancelled"
+                    p.label_ru = "Сканирование отменено"
+                }
+                let _ = done_ch.try_send(StagedCompletion { ticket, outcome: ui.inbox.Outcome.Cancelled })
+                return
+            }
+        }
+    }
+    if cancel_gen.load(std.sync.Ordering.Acquire) >= job_gen {
+        progress.with { mut p =>
+            p.job_gen = job_gen
+            p.phase = .Cancelled
+            p.label_en = "Scan cancelled"
+            p.label_ru = "Сканирование отменено"
+        }
+        let _ = done_ch.try_send(StagedCompletion { ticket, outcome: ui.inbox.Outcome.Cancelled })
+        return
+    }
+    progress.with { mut p =>
+        p.job_gen = job_gen
+        p.phase = .Completed
+        p.stage = .Finalizing
+        p.completed_steps = WORKER_TOTAL_STAGES
+        p.total_steps = WORKER_TOTAL_STAGES
+        p.reclaimable_mb = 10770u64
+        p.label_en = "Scan complete: 10.77 GB reclaimable"
+        p.label_ru = "Готово: можно освободить 10.77 ГБ"
+    }
+    let _ = done_ch.try_send(StagedCompletion {
+        ticket,
+        outcome: ui.inbox.Outcome.Ready { tag: TAG_SCAN_COMPLETE, payload_id: 10770u64 },
+    })
+}
+
+/// Long-lived worker loop executed inside `scope { fork { ... } }` alongside `ui.app.run`.
+priv fn run_worker_loop(
+    cmd_ch: std.sync.Channel<WorkerCmd>,
+    done_ch: std.sync.Channel<StagedCompletion>,
+    progress: std.sync.Mutex<WorkerProgress>,
+    cancel_gen: std.sync.Atomic<u64>,
+) needs { std.tasks.Tasks } {
+    loop {
+        let cmd = try {
+            cmd_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match cmd {
+            .Shutdown => break
+            .Start { ticket, job_gen, step_ms } => {
+                run_one_scan_job(ticket, job_gen, step_ms, progress, cancel_gen, done_ch)
+            }
+        }
+    }
+}

@@ -1,0 +1,216 @@
+/// Headless UI, Treemap canvas, `ui.inbox`, `ui.desktop.Host.Memory`, and allocation tests.
+namespace deslop_app
+
+priv fn test_on_pure(mut s: SpikeState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
+    needs { ui.desktop.Host }
+{
+    match msg {
+        .ToggleLocale => { s.locale = if s.locale == .Ru { .En } else { .Ru } }
+        .HoverTile { id } => { s.hovered_tile = id }
+        .SelectTile { id } => {
+            s.selected_tile = .Some(id)
+            refresh_cached_labels(mut s)
+        }
+        .PickFolder | .OpenGithub => apply_desktop_action(mut s, msg)
+        .Quit => cmds.quit()
+        _ => {}
+    }
+    move cmds
+}
+
+test "headless Window renders Cyrillic and English at 1040x700 and 920x620 with Treemap canvas and rolling_number" {
+    provide { ui.desktop.Host.Memory } {
+        let s = initial_spike_state()
+        let _ = s.odometer.update(4820u64, 0.2, true)
+
+        // 1040×700 primary window size (starts in Russian / Cyrillic).
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256u64, WINDOW_W, WINDOW_H)
+        let kind_ru = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+        assert !(kind_ru is ui.engine.FrameKind.Idle)
+        assert sh.core.fb.runs.len() >= 6u64
+        // 6 tiles * 2 tris + 2 bg tris = 14 triangles; 6 tiles * 4 borders = 24 strokes.
+        assert sh.core.fb.tris.len() >= 14u64
+        assert sh.core.fb.strokes.len() >= 24u64
+
+        // Toggle locale to English via the switch control's inner "action" button.
+        let sw_id = ui.key("root")
+            .child("header")
+            .child("actions")
+            .child("locale_wrap")
+            .child("locale_switch")
+            .child("action")
+        w.input_with(mut s, .Activate { id: sw_id }, draw_spike, test_on_pure)
+        assert s.locale == .En
+        let kind_en = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+        assert !(kind_en is ui.engine.FrameKind.Idle)
+
+        // Compact 920×620 layout remains fully laid out with valid Treemap bounds.
+        let w_compact = ui.Scene.open<Msg>(256u64, 920.0, 620.0)
+        let sh_compact = ui.Window.headless(.Dark)
+        let _ = w_compact.step_with(s, mut sh_compact, ui.OutlineText { advance: 8.0 }, draw_spike)
+        let canvas_id = ui.key("root").child("workspace").child("treemap_card").child("treemap_canvas")
+        let .Some(rect) = w_compact.rect_of(canvas_id) else {
+            assert false
+            return
+        }
+        assert rect.w == TREEMAP_W && rect.h == TREEMAP_H
+        assert rect.x + rect.w <= 920.0 && rect.y + rect.h <= 620.0
+    }
+}
+
+test "interactive FakeShell hover and click on Treemap canvas updates hovered and selected tile" {
+    provide { ui.desktop.Host.Memory } {
+        let s = initial_spike_state()
+        let w = ui.Scene.open<Msg>(256u64, WINDOW_W, WINDOW_H)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+
+        let canvas_id = ui.key("root").child("workspace").child("treemap_card").child("treemap_canvas")
+        let .Some(rect) = w.rect_of(canvas_id) else {
+            assert false
+            return
+        }
+
+        // Point inside Tile 4 (Hugging Face Cache: x=162..346, y=168..276).
+        let px = rect.x + 220.0
+        let py = rect.y + 210.0
+        w.input_with(mut s, .Move { x: px, y: py }, draw_spike, test_on_pure)
+        assert s.hovered_tile == .Some(4u64)
+
+        w.input_with(mut s, .Down { x: px, y: py }, draw_spike, test_on_pure)
+        assert s.selected_tile == .Some(4u64)
+        assert s.sel_size_en == "Size: 6400 MB"
+    }
+}
+
+test "ui.desktop.Host.Memory verifies folder picker and allowlisted GitHub link wiring" {
+    provide { ui.desktop.Host.Memory } {
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/apple/Projects"]))
+
+        let s = initial_spike_state()
+        let w = ui.Scene.open<Msg>(256u64, WINDOW_W, WINDOW_H)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+
+        let pick_id = ui.key("root").child("header").child("actions").child("pick_folder")
+        w.input_with(mut s, .Activate { id: pick_id }, draw_spike, test_on_pure)
+        assert s.picked_folder == .Some("/Users/apple/Projects")
+
+        let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert calls.len() == 1u64
+        assert !calls[0].can_choose_files && calls[0].can_choose_directories
+
+        let gh_id = ui.key("root").child("header").child("actions").child("open_github")
+        w.input_with(mut s, .Activate { id: gh_id }, draw_spike, test_on_pure)
+        let urls = ui.desktop.MemoryDesktopCtrl.opened_urls()
+        assert urls.len() == 1u64 && urls[0] == GITHUB_REPO_URL
+    }
+}
+
+test "background PoolTasks worker delivers staged progress and completion via ui.inbox + w.invalidate()" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let table = ui.inbox.TicketTable.new(4u32, 16u32)
+        let .Some(ep) = table.open_endpoint() else { assert false; return }
+        defer {
+            let dropped: Vec<ui.inbox.Completed> = []
+            let _ = table.close_endpoint(ep, mut dropped)
+        }
+
+        let cmd_ch = std.sync.Channel.new<WorkerCmd>(8u64)
+        defer std.sync.Channel.release(move cmd_ch)
+
+        let done_ch = std.sync.Channel.new<StagedCompletion>(16u64)
+        defer std.sync.Channel.release(move done_ch)
+
+        let progress = std.sync.Mutex.new<WorkerProgress>(initial_worker_progress())
+        defer { let _ = std.sync.Mutex.into_inner<WorkerProgress>(move progress) }
+
+        let cancel_gen = std.sync.Atomic.new<u64>(0u64)
+        let s = initial_spike_state()
+        let w = ui.Scene.open<Msg>(256u64, WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+
+        scope {
+            let worker = fork { run_worker_loop(cmd_ch, done_ch, progress, cancel_gen) }
+
+            // 1. Complete a full 5-stage background scan and wait deterministically on `done_ch`.
+            let cmds1 = ui.Cmds<Msg>.new()
+            handle_spike_msg(
+                mut s, .StartScan, mut cmds1, mut table, ep, cmd_ch, done_ch, progress, cancel_gen, 0u64,
+            )
+            assert s.scanning
+
+            let first_done: Option<StagedCompletion> = try {
+                .Some(done_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => .None
+            }
+            if first_done is .Some(item) {
+                let _ = done_ch.try_send(item)
+            }
+            let _ = poll_worker_inbox(mut s, mut table, done_ch, progress)
+            assert s.completed_jobs == 1u64 && s.reclaimable_mb == 10770u64
+            assert s.completed_steps == WORKER_TOTAL_STAGES
+
+            // Explicit w.invalidate() after out-of-band inbox update triggers repaint.
+            w.invalidate()
+            let repainted = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+            assert !(repainted is ui.engine.FrameKind.Idle)
+
+            // 2. Cancel a reserved job deterministically before worker completes; verify `FinishStatus.Cancelled`.
+            let cmds2 = ui.Cmds<Msg>.new()
+            cancel_gen.store(s.job_gen + 1u64, std.sync.Ordering.Release)
+            handle_spike_msg(
+                mut s, .StartScan, mut cmds2, mut table, ep, cmd_ch, done_ch, progress, cancel_gen, 0u64,
+            )
+            assert s.scanning
+            let cmds3 = ui.Cmds<Msg>.new()
+            handle_spike_msg(
+                mut s, .CancelScan, mut cmds3, mut table, ep, cmd_ch, done_ch, progress, cancel_gen, 0u64,
+            )
+
+            let second_done: Option<StagedCompletion> = try {
+                .Some(done_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => .None
+            }
+            if second_done is .Some(item) {
+                let _ = done_ch.try_send(item)
+            }
+            let _ = poll_worker_inbox(mut s, mut table, done_ch, progress)
+            assert s.cancelled_jobs >= 1u64 && !s.scanning
+
+            let _ = cmd_ch.try_send(.Shutdown)
+            std.sync.Channel.close(cmd_ch)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_hot_ops(mut odo: ui.kit.Odometer) -> bool {
+    let hit0 = hit_test_tile(40.0, 40.0) is .Some(0u64)
+    let hit4 = hit_test_tile(200.0, 200.0) is .Some(4u64)
+    let miss = hit_test_tile(999.0, 999.0) is .None
+    let _ = odo.update(10770u64, 0.016, false)
+    hit0 && hit4 && miss
+}
+
+test "zero-alloc budget on hot Treemap hit-test + Odometer and zero-alloc steady-state frame" {
+    let odo = ui.kit.Odometer.new(0u64, 6u64, 0.35)
+    assert check_zero_alloc_hot_ops(mut odo)
+
+    // Warm twice + invalidate(), then verify exact zero heap allocations on steady-state draw!
+    let s = initial_spike_state()
+    let w = ui.Scene.open<Msg>(256u64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+    w.invalidate()
+    let before = std.perf.heap_allocs()
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw_spike)
+    assert std.perf.heap_allocs() == before
+}

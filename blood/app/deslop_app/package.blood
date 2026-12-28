@@ -1,0 +1,19 @@
+/// Deslop native desktop application (Wave 0 UI spike + real headless scheduled-cleanup CLI).
+Package {
+    name: "deslop_app"
+    entry: "deslop_app.main"
+    caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "deslop_model" },
+        Dep { name: "deslop_platform", caps: [.Fs, .Process, .Env, .Clock], allow_ffi: true },
+        Dep { name: "deslop_rules", caps: [.Fs, .Env] },
+        Dep { name: "deslop_engine", caps: [.Fs, .Env, .Clock, .Random, .Scheduler] },
+        Dep { name: "deslop_schedule", caps: [.Fs, .Env, .Clock, .Random, .Scheduler] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.inbox", source: .Blood },
+    ]
+}

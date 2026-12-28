@@ -1,0 +1,16 @@
+/// Automatic scheduled cleanup (`DESLOP-8`): strictly GREEN-only background runner,
+/// `schedule.json` persistence, next-run calculation, and macOS `launchd` LaunchAgent lifecycle.
+/// Zero FFI in production deps — all host interactions go through `deslop_model` services.
+Package {
+    name: "deslop_schedule"
+    caps: [.Fs, .Env, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "deslop_model" },
+        Dep { name: "deslop_rules", caps: [.Fs, .Env] },
+        Dep { name: "deslop_engine", caps: [.Fs, .Env, .Clock, .Random, .Scheduler] },
+    ]
+    test_deps: [
+        Dep { name: "deslop_platform", caps: [.Fs, .Process, .Env, .Clock], allow_ffi: true },
+    ]
+}

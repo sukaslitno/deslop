@@ -1,0 +1,314 @@
+/// Schedule configuration models, validation, durable `schedule.json` persistence, and
+/// deterministic next-run timestamp calculation (`DESLOP-8`).
+namespace deslop_schedule
+
+/// Persisted schema version for `~/Library/Application Support/Deslop/schedule.json`.
+pub const SCHEDULE_SCHEMA_VERSION: u32 = 1u32
+
+/// macOS `launchd` LaunchAgent reverse-DNS label.
+pub const LAUNCHD_LABEL: str = "io.github.sukaslitno.deslop.schedule"
+
+/// Default minimum reclaimable safe-cache threshold (100 MiB) required before cleaning.
+pub const DEFAULT_MIN_RECLAIMABLE_BYTES: u64 = 104_857_600u64
+
+/// Minimum supported interval in hours for `ScheduleCadence.IntervalHours`.
+pub const MIN_INTERVAL_HOURS: u32 = 1u32
+
+/// Maximum supported interval in hours for `ScheduleCadence.IntervalHours` (30 days).
+pub const MAX_INTERVAL_HOURS: u32 = 720u32
+
+priv const SECS_PER_MINUTE: i64 = 60i64
+priv const SECS_PER_HOUR: i64 = 3_600i64
+priv const SECS_PER_DAY: i64 = 86_400i64
+priv const SECS_PER_WEEK: i64 = 604_800i64
+priv const MAX_TZ_OFFSET_SECS: i64 = 86_400i64
+priv const MAX_SCHEDULABLE_UNIX_SECS: u64 = 4_000_000_000_000u64
+
+/// Recurrence cadence for automatic background cleanup.
+///
+/// `Weekly.weekday` follows macOS `launchd` `StartCalendarInterval.Weekday`:
+/// `0` = Sunday, `1` = Monday, ..., `6` = Saturday.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScheduleCadence {
+    Daily { pub hour: u8, pub minute: u8 },
+    Weekly { pub weekday: u8, pub hour: u8, pub minute: u8 },
+    IntervalHours { pub hours: u32 },
+}
+
+/// Execution mode for scheduled background runs.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScheduleMode {
+    CleanSafe,
+    DryRunNotify,
+}
+
+/// Outcome recorded after one scheduled cleanup run.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScheduledRunStatus {
+    Cleaned,
+    DryRun,
+    NothingToClean,
+    SkippedBusy,
+    SkippedBelowThreshold,
+    Failed,
+}
+
+/// Persisted schedule settings and last-run metadata (`schedule.json`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ScheduleConfig {
+    pub schema_version: u32 = SCHEDULE_SCHEMA_VERSION,
+    pub enabled: bool = false,
+    pub cadence: ScheduleCadence = .Weekly { weekday: 1u8, hour: 10u8, minute: 0u8 },
+    pub mode: ScheduleMode = .CleanSafe,
+    pub min_reclaimable_bytes: u64 = DEFAULT_MIN_RECLAIMABLE_BYTES,
+    pub notify_on_complete: bool = true,
+    pub last_run_at: Option<u64> = .None,
+    pub last_run_id: Option<str> = .None,
+    pub last_status: Option<ScheduledRunStatus> = .None,
+    pub last_freed_bytes: u64 = 0u64,
+    pub last_error: Option<str> = .None,
+}
+
+/// Typed failure returned by `deslop_schedule` configuration, storage, and `launchd` operations.
+@derive(Eq, Show)
+pub enum ScheduleError {
+    InvalidConfig { pub message: str },
+    Storage { pub message: str },
+    LaunchdFailed { pub message: str },
+    Engine { pub message: str },
+    UnsupportedPlatform { pub message: str },
+}
+
+/// Extracts the human-readable message from a `ScheduleError`.
+pub fn ScheduleError.message(err: ScheduleError) -> str {
+    match err {
+        .InvalidConfig { message } => message.clone(),
+        .Storage { message } => message.clone(),
+        .LaunchdFailed { message } => message.clone(),
+        .Engine { message } => message.clone(),
+        .UnsupportedPlatform { message } => message.clone(),
+    }
+}
+
+/// Returns the default disabled weekly schedule configuration (Mondays at 10:00, 100 MiB threshold).
+pub fn default_schedule_config() -> ScheduleConfig {
+    ScheduleConfig {
+        schema_version: SCHEDULE_SCHEMA_VERSION,
+        enabled: false,
+        cadence: .Weekly { weekday: 1u8, hour: 10u8, minute: 0u8 },
+        mode: .CleanSafe,
+        min_reclaimable_bytes: DEFAULT_MIN_RECLAIMABLE_BYTES,
+        notify_on_complete: true,
+        last_run_at: .None,
+        last_run_id: .None,
+        last_status: .None,
+        last_freed_bytes: 0u64,
+        last_error: .None,
+    }
+}
+
+/// Clamps an interval hour count into the supported `[1, 720]` range.
+pub fn clamp_interval_hours(hours: u32) -> u32 {
+    if hours < MIN_INTERVAL_HOURS {
+        MIN_INTERVAL_HOURS
+    } else if hours > MAX_INTERVAL_HOURS {
+        MAX_INTERVAL_HOURS
+    } else {
+        hours
+    }
+}
+
+/// Validates schema version and cadence bounds (`hour <= 23`, `minute <= 59`, `weekday <= 6`,
+/// `hours in 1..=720`).
+pub fn validate_schedule_config(config: ScheduleConfig) fails { ScheduleError } {
+    if config.schema_version != SCHEDULE_SCHEMA_VERSION {
+        fail .InvalidConfig {
+            message: "unsupported schedule schema version ${config.schema_version}",
+        }
+    }
+    match config.cadence {
+        .Daily { hour, minute } => {
+            if hour > 23u8 {
+                fail .InvalidConfig { message: "daily schedule hour must be in 0..=23 (got $hour)" }
+            }
+            if minute > 59u8 {
+                fail .InvalidConfig {
+                    message: "daily schedule minute must be in 0..=59 (got $minute)",
+                }
+            }
+        },
+        .Weekly { weekday, hour, minute } => {
+            if weekday > 6u8 {
+                fail .InvalidConfig {
+                    message: "weekly schedule weekday must be in 0..=6 (got $weekday)",
+                }
+            }
+            if hour > 23u8 {
+                fail .InvalidConfig {
+                    message: "weekly schedule hour must be in 0..=23 (got $hour)",
+                }
+            }
+            if minute > 59u8 {
+                fail .InvalidConfig {
+                    message: "weekly schedule minute must be in 0..=59 (got $minute)",
+                }
+            }
+        },
+        .IntervalHours { hours } => {
+            if hours < MIN_INTERVAL_HOURS || hours > MAX_INTERVAL_HOURS {
+                fail .InvalidConfig {
+                    message: "interval schedule hours must be in 1..=720 (got $hours)",
+                }
+            }
+        },
+    }
+}
+
+/// Returns the persisted `schedule.json` path under `home` for `platform`.
+pub fn schedule_config_path(home: str, platform: deslop_model.PlatformKind) -> str {
+    deslop_rules.path_join(deslop_engine.app_data_dir(home, platform), "schedule.json", platform)
+}
+
+/// Loads `schedule.json` from `home`, gracefully falling back to `default_schedule_config()` when
+/// missing, unreadable, corrupt, or carrying invalid/unsupported values.
+pub fn load_schedule_config(
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> ScheduleConfig needs { deslop_model.PlatformFs } {
+    let path = schedule_config_path(home, platform)
+    let bytes = try {
+        deslop_engine.read_bounded_file(path, deslop_engine.MAX_STORAGE_JSON_BYTES)?
+    } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => return default_schedule_config(),
+    }
+    let decoded = try { std.json.decode_bytes<ScheduleConfig>(bytes.view_of())? } catch {
+        std.json.Bad { .. } => return default_schedule_config(),
+    }
+    match try validate_schedule_config(decoded) {
+        .Ok(_) => decoded,
+        .Err(_) => default_schedule_config(),
+    }
+}
+
+/// Validates and atomically persists `config` to `schedule.json` via `PlatformFs.write_atomic_fsync`.
+pub fn save_schedule_config(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    config: ScheduleConfig,
+) needs { deslop_model.PlatformFs } fails { ScheduleError } {
+    validate_schedule_config(config)?
+    let path = schedule_config_path(home, platform)
+    let encoded = std.json.encode_pretty<ScheduleConfig>(config)
+    let raw = std.bytes.of_str(encoded)
+    try { deslop_model.PlatformFs.write_atomic_fsync(path, raw.view_of())? } catch {
+        err => {
+            let detail = deslop_engine.fs_error_detail(err)
+            fail .Storage { message: "failed to save schedule config: $detail" }
+        },
+    }
+}
+
+priv fn floor_div_i64(a: i64, d: i64) -> i64 {
+    let q = a / d
+    let r = a % d
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn floor_mod_i64(a: i64, d: i64) -> i64 {
+    let r = a % d
+    if r < 0i64 { r + d } else { r }
+}
+
+/// Computes the next scheduled Unix timestamp (strictly `> now_secs`) in UTC/local-offset-aware
+/// wall-clock time (`tz_offset_secs` seconds east of UTC), or `.None` when disabled or invalid.
+pub fn next_run_unix_with_tz_offset(
+    config: ScheduleConfig,
+    now_secs: u64,
+    tz_offset_secs: i64,
+) -> Option<u64> {
+    if !config.enabled {
+        return .None
+    }
+    if (try validate_schedule_config(config)).is_err() {
+        return .None
+    }
+    if now_secs > MAX_SCHEDULABLE_UNIX_SECS {
+        return .None
+    }
+    let clamped_offset = if tz_offset_secs < -MAX_TZ_OFFSET_SECS {
+        -MAX_TZ_OFFSET_SECS
+    } else if tz_offset_secs > MAX_TZ_OFFSET_SECS {
+        MAX_TZ_OFFSET_SECS
+    } else {
+        tz_offset_secs
+    }
+
+    match config.cadence {
+        .IntervalHours { hours } => {
+            let interval_secs = hours.to_u64() * 3_600u64
+            if config.last_run_at is .Some(last) && last <= now_secs {
+                if last <= std.u64.MAX - interval_secs {
+                    let from_last = last + interval_secs
+                    if from_last > now_secs {
+                        return .Some(from_last)
+                    }
+                }
+            }
+            if now_secs > std.u64.MAX - interval_secs {
+                .None
+            } else {
+                .Some(now_secs + interval_secs)
+            }
+        },
+        .Daily { hour, minute } => {
+            let now_i64 = now_secs.to_i64()
+            let local_now = now_i64 + clamped_offset
+            let local_day = floor_div_i64(local_now, SECS_PER_DAY)
+            let target_tod = hour.to_i64() * SECS_PER_HOUR + minute.to_i64() * SECS_PER_MINUTE
+            let candidate_local = local_day * SECS_PER_DAY + target_tod
+            if candidate_local <= local_now {
+                candidate_local += SECS_PER_DAY
+            }
+            let candidate_utc = candidate_local - clamped_offset
+            if candidate_utc < 0i64 { .None } else { .Some(candidate_utc.to_u64()) }
+        },
+        .Weekly { weekday, hour, minute } => {
+            let now_i64 = now_secs.to_i64()
+            let local_now = now_i64 + clamped_offset
+            let local_day = floor_div_i64(local_now, SECS_PER_DAY)
+            // Unix epoch 1970-01-01 (day 0) was Thursday (4 in 0=Sun..6=Sat).
+            let current_weekday = floor_mod_i64(local_day + 4i64, 7i64)
+            let days_ahead = floor_mod_i64(weekday.to_i64() - current_weekday, 7i64)
+            let target_tod = hour.to_i64() * SECS_PER_HOUR + minute.to_i64() * SECS_PER_MINUTE
+            let candidate_local = (local_day + days_ahead) * SECS_PER_DAY + target_tod
+            if candidate_local <= local_now {
+                candidate_local += SECS_PER_WEEK
+            }
+            let candidate_utc = candidate_local - clamped_offset
+            if candidate_utc < 0i64 { .None } else { .Some(candidate_utc.to_u64()) }
+        },
+    }
+}
+
+/// Computes the next scheduled Unix timestamp (strictly `> now_secs`) in UTC (`tz_offset_secs = 0`),
+/// or `.None` when `!config.enabled` or invalid.
+pub fn next_run_unix(config: ScheduleConfig, now_secs: u64) -> Option<u64> {
+    next_run_unix_with_tz_offset(config, now_secs, 0i64)
+}
+
+/// Returns the host's current local timezone offset in seconds east of UTC (`0` if unavailable).
+pub fn local_tz_offset_secs() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    try { std.sys.Clock.zone_offset(ts)? } catch {
+        std.sys.IoError { .. } => 0i64,
+    }
+}

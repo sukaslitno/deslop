@@ -1,0 +1,347 @@
+/// macOS `launchd` LaunchAgent plist rendering, installation, uninstallation, and atomic
+/// `apply_schedule_config` lifecycle management (`DESLOP-8`).
+///
+/// Zero FFI / `unsafe`: all file I/O and `/bin/launchctl` invocations go strictly through
+/// `deslop_model.{PlatformFs, ProcessProbe}`.
+namespace deslop_schedule
+
+/// Absolute path to macOS `launchctl`.
+pub const LAUNCHCTL_PROGRAM: str = "/bin/launchctl"
+
+/// Wall-clock timeout in milliseconds for `/bin/launchctl` subcommands.
+pub const LAUNCHCTL_TIMEOUT_MS: u64 = 10_000u64
+
+/// Returns the macOS LaunchAgent plist path under `home`.
+pub fn launch_agent_plist_path(home: str) -> str {
+    deslop_rules.path_join(home, "Library/LaunchAgents/$LAUNCHD_LABEL.plist", .Macos)
+}
+
+/// Returns the scheduled background cleanup log file path under `home`.
+pub fn schedule_log_path(home: str) -> str {
+    deslop_rules.path_join(
+        home,
+        "Library/Application Support/Deslop/logs/schedule.log",
+        .Macos,
+    )
+}
+
+/// Returns the per-user GUI `launchd` domain target (`gui/<uid>`).
+pub fn launchd_domain_target(uid: u32) -> str {
+    "gui/$uid"
+}
+
+/// Returns the per-user GUI `launchd` service target (`gui/<uid>/<label>`).
+pub fn launchd_service_target(uid: u32) -> str {
+    "gui/$uid/$LAUNCHD_LABEL"
+}
+
+priv fn has_control_chars(value: str) -> bool {
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_non_empty_clean_str(value: str, field_name: str) fails { ScheduleError } {
+    if value.trim().is_empty() {
+        fail .InvalidConfig { message: "$field_name must not be empty" }
+    }
+    if has_control_chars(value) {
+        fail .InvalidConfig { message: "$field_name must not contain control characters" }
+    }
+}
+
+/// Escapes `&`, `<`, `>`, `"`, and `'` for safe embedding in XML text nodes.
+pub fn xml_escape(value: str) -> str {
+    let out = ""
+    let start: u64 = 0u64
+    let n = value.len()
+    for i in 0u64..n {
+        let b = value.byte(i)
+        let replacement = if b == '&' {
+            "&amp;"
+        } else if b == '<' {
+            "&lt;"
+        } else if b == '>' {
+            "&gt;"
+        } else if b == '"' {
+            "&quot;"
+        } else if b == '\'' {
+            "&apos;"
+        } else {
+            ""
+        }
+        if !replacement.is_empty() {
+            if i > start {
+                out.push(value[start..i])
+            }
+            out.push(replacement)
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        out.push(value[start..n])
+    }
+    out
+}
+
+/// Renders a valid Apple XML 1.0 `launchd` LaunchAgent plist for `config`.
+///
+/// Enforces background scheduling hygiene (`LowPriorityIO`, `LowPriorityBackgroundIO`,
+/// `ProcessType = Background`, `Nice = 10`, `RunAtLoad = false`) and XML-escapes every string.
+pub fn render_launch_agent_plist(
+    executable_path: str,
+    home: str,
+    config: ScheduleConfig,
+) -> str fails { ScheduleError } {
+    validate_schedule_config(config)?
+    validate_non_empty_clean_str(executable_path, "executable_path")?
+    validate_non_empty_clean_str(home, "home")?
+
+    let cli_flag = match config.mode {
+        .CleanSafe => "--scheduled-clean",
+        .DryRunNotify => "--scheduled-dry-run",
+    }
+    let log_path = schedule_log_path(home)
+    let esc_label = xml_escape(LAUNCHD_LABEL)
+    let esc_exe = xml_escape(executable_path)
+    let esc_flag = xml_escape(cli_flag)
+    let esc_log = xml_escape(log_path)
+
+    let cadence_xml = match config.cadence {
+        .Daily { hour, minute } =>
+            "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Hour</key>\n        <integer>$hour</integer>\n        <key>Minute</key>\n        <integer>$minute</integer>\n    </dict>\n",
+        .Weekly { weekday, hour, minute } =>
+            "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Weekday</key>\n        <integer>$weekday</integer>\n        <key>Hour</key>\n        <integer>$hour</integer>\n        <key>Minute</key>\n        <integer>$minute</integer>\n    </dict>\n",
+        .IntervalHours { hours } => {
+            let interval_secs = hours.to_u64() * 3_600u64
+            "    <key>StartInterval</key>\n    <integer>$interval_secs</integer>\n"
+        },
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str(
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+    )
+    out.push_str("<plist version=\"1.0\">\n")
+    out.push_str("<dict>\n")
+    out.push_str("    <key>Label</key>\n")
+    out.push_str("    <string>$esc_label</string>\n")
+    out.push_str("    <key>ProgramArguments</key>\n")
+    out.push_str("    <array>\n")
+    out.push_str("        <string>$esc_exe</string>\n")
+    out.push_str("        <string>$esc_flag</string>\n")
+    out.push_str("    </array>\n")
+    out.push_str(cadence_xml)
+    out.push_str("    <key>LowPriorityIO</key>\n")
+    out.push_str("    <true/>\n")
+    out.push_str("    <key>LowPriorityBackgroundIO</key>\n")
+    out.push_str("    <true/>\n")
+    out.push_str("    <key>ProcessType</key>\n")
+    out.push_str("    <string>Background</string>\n")
+    out.push_str("    <key>Nice</key>\n")
+    out.push_str("    <integer>10</integer>\n")
+    out.push_str("    <key>RunAtLoad</key>\n")
+    out.push_str("    <false/>\n")
+    out.push_str("    <key>StandardOutPath</key>\n")
+    out.push_str("    <string>$esc_log</string>\n")
+    out.push_str("    <key>StandardErrorPath</key>\n")
+    out.push_str("    <string>$esc_log</string>\n")
+    out.push_str("</dict>\n")
+    out.push_str("</plist>\n")
+    try { out.to_str()? } catch {
+        std.Malformed => fail .InvalidConfig { message: "generated plist is not valid UTF-8" },
+    }
+}
+
+priv fn process_error_detail(err: deslop_model.ProcessError) -> str {
+    match err {
+        .Unavailable { detail } => detail.clone(),
+        .Timeout { program, timeout_ms } => "$program timed out after $timeout_ms ms",
+        .Unsupported { detail } => detail.clone(),
+        .Failed { program, detail } => "$program failed: $detail",
+    }
+}
+
+priv fn bootout_existing_best_effort(uid: u32) needs { deslop_model.ProcessProbe } {
+    let target = launchd_service_target(uid)
+    let args: [str; 2] = ["bootout", target]
+    match try deslop_model.ProcessProbe.run_command(
+        LAUNCHCTL_PROGRAM,
+        args,
+        LAUNCHCTL_TIMEOUT_MS,
+        .None,
+    ) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Checks whether the LaunchAgent plist exists as a regular file (never returning true for a
+/// symlink or directory).
+pub fn is_launch_agent_installed(home: str) -> bool needs { deslop_model.PlatformFs } {
+    if home.trim().is_empty() || has_control_chars(home) {
+        return false
+    }
+    let plist_path = launch_agent_plist_path(home)
+    match try deslop_model.PlatformFs.lstat(plist_path) {
+        .Ok(stat) => stat.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Atomically writes the LaunchAgent plist, boots out any prior registration, and bootstraps the
+/// fresh LaunchAgent into the current user's GUI `launchd` domain (`gui/<uid>`).
+pub fn install_launch_agent(
+    home: str,
+    executable_path: str,
+    config: ScheduleConfig,
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { ScheduleError } {
+    let plist_xml = render_launch_agent_plist(executable_path, home, config)?
+    let plist_path = launch_agent_plist_path(home)
+
+    // Refuse to overwrite a symlink or directory at the plist location.
+    match try deslop_model.PlatformFs.lstat(plist_path) {
+        .Ok(stat) => {
+            if stat.kind == .Symlink {
+                fail .Storage {
+                    message: "refusing to overwrite launch agent plist symlink at $plist_path",
+                }
+            }
+            if stat.kind != .File {
+                fail .Storage {
+                    message: "launch agent plist path is not a regular file: $plist_path",
+                }
+            }
+        },
+        .Err(.NotFound { .. }) => {},
+        .Err(err) => {
+            let detail = deslop_engine.fs_error_detail(err)
+            fail .Storage { message: "cannot inspect launch agent plist: $detail" }
+        },
+    }
+
+    let payload = std.bytes.of_str(plist_xml)
+    try { deslop_model.PlatformFs.write_atomic_fsync(plist_path, payload.view_of())? } catch {
+        err => {
+            let detail = deslop_engine.fs_error_detail(err)
+            fail .Storage { message: "cannot write launch agent plist: $detail" }
+        },
+    }
+
+    let uid = deslop_model.ProcessProbe.current_uid()
+    bootout_existing_best_effort(uid)
+
+    let domain = launchd_domain_target(uid)
+    let bootstrap_args: [str; 3] = ["bootstrap", domain, plist_path.clone()]
+    let output = try {
+        deslop_model.ProcessProbe.run_command(
+            LAUNCHCTL_PROGRAM,
+            bootstrap_args,
+            LAUNCHCTL_TIMEOUT_MS,
+            .None,
+        )?
+    } catch {
+        err => {
+            let detail = process_error_detail(err)
+            fail .LaunchdFailed { message: "launchctl bootstrap failed: $detail" }
+        },
+    }
+    if output.exit_code != 0i32 {
+        let stderr_trim = output.stderr.trim()
+        if stderr_trim.is_empty() {
+            fail .LaunchdFailed {
+                message: "launchctl bootstrap failed with exit code ${output.exit_code}",
+            }
+        } else {
+            fail .LaunchdFailed {
+                message: "launchctl bootstrap failed (exit ${output.exit_code}): $stderr_trim",
+            }
+        }
+    }
+}
+
+/// Unloads the LaunchAgent from `launchd` (tolerating not-loaded) and removes its plist file
+/// without following symlinks (tolerating `NotFound`, failing on symlink or permission errors)
+/// so zero orphan agent or plist remains.
+pub fn uninstall_launch_agent(
+    home: str,
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { ScheduleError } {
+    validate_non_empty_clean_str(home, "home")?
+    let uid = deslop_model.ProcessProbe.current_uid()
+    bootout_existing_best_effort(uid)
+
+    let plist_path = launch_agent_plist_path(home)
+    match try deslop_model.PlatformFs.lstat(plist_path) {
+        .Ok(stat) => {
+            if stat.kind == .Symlink {
+                fail .Storage {
+                    message: "refusing to unlink launch agent plist symlink at $plist_path",
+                }
+            }
+            if stat.kind != .File {
+                fail .Storage {
+                    message: "launch agent plist path is not a regular file: $plist_path",
+                }
+            }
+        },
+        .Err(.NotFound { .. }) => return,
+        .Err(err) => {
+            let detail = deslop_engine.fs_error_detail(err)
+            fail .Storage { message: "cannot inspect launch agent plist: $detail" }
+        },
+    }
+
+    match try deslop_model.PlatformFs.unlink_nofollow(plist_path) {
+        .Ok(_) => {},
+        .Err(.NotFound { .. }) => {},
+        .Err(err) => {
+            let detail = deslop_engine.fs_error_detail(err)
+            fail .Storage { message: "cannot remove launch agent plist: $detail" }
+        },
+    }
+}
+
+/// Validates and applies `config`: persists `schedule.json`, installs the macOS LaunchAgent when
+/// `config.enabled` is true (failing `UnsupportedPlatform` off macOS), and uninstalls any existing
+/// LaunchAgent when `config.enabled` is false so zero orphan agents remain.
+pub fn apply_schedule_config(
+    home: str,
+    executable_path: str,
+    config: ScheduleConfig,
+    platform: deslop_model.PlatformKind,
+) -> ScheduleConfig
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { ScheduleError }
+{
+    validate_schedule_config(config)?
+    if config.enabled {
+        if !(platform is .Macos) {
+            fail .UnsupportedPlatform {
+                message: "scheduled automatic cleanup via launchd is only supported on macOS",
+            }
+        }
+        install_launch_agent(home, executable_path, config)?
+        match try save_schedule_config(home, platform, config) {
+            .Ok(_) => {},
+            .Err(err) => {
+                // Roll back LaunchAgent on config persistence failure so no orphan agent stays active.
+                match try uninstall_launch_agent(home) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+                fail err
+            },
+        }
+    } else {
+        if platform is .Macos {
+            uninstall_launch_agent(home)?
+        }
+        save_schedule_config(home, platform, config)?
+    }
+    config.clone()
+}

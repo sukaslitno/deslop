@@ -1,0 +1,676 @@
+/// Unit tests for `deslop_schedule` (`DESLOP-8`) on deterministic `MockPlatform`.
+namespace deslop_schedule
+
+priv const MOCK_HOME: str = "/Users/sched_tester"
+priv const MOCK_EXE: str = "/Applications/Deslop.app/Contents/MacOS/Deslop"
+// 2026-12-28T09:00:00Z — Monday (`weekday == 1`).
+priv const MON_2026_12_28_0900_UTC: u64 = 1_798_448_400u64
+
+priv fn ok_cmd(stdout: str) -> Result<deslop_model.CommandOutput, deslop_model.ProcessError> {
+    .Ok(deslop_model.CommandOutput {
+        exit_code: 0i32,
+        stdout: stdout.clone(),
+        stderr: "",
+        timed_out: false,
+    })
+}
+
+priv fn err_cmd(
+    code: i32,
+    stderr: str,
+) -> Result<deslop_model.CommandOutput, deslop_model.ProcessError> {
+    .Ok(deslop_model.CommandOutput {
+        exit_code: code,
+        stdout: "",
+        stderr: stderr.clone(),
+        timed_out: false,
+    })
+}
+
+// ============================================================================
+// 1. Config Validation & `schedule.json` Persistence
+// ============================================================================
+
+test "schedule config defaults, validation bounds, and JSON persistence round-trip" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(MOCK_HOME, 0x1EDu32)
+
+        // Missing file gracefully falls back to defaults.
+        let missing = load_schedule_config(MOCK_HOME, .Macos)
+        assert missing == default_schedule_config()
+        assert missing.schema_version == SCHEDULE_SCHEMA_VERSION
+        assert !missing.enabled
+        assert missing.cadence == .Weekly { weekday: 1u8, hour: 10u8, minute: 0u8 }
+        assert missing.mode == .CleanSafe
+        assert missing.min_reclaimable_bytes == DEFAULT_MIN_RECLAIMABLE_BYTES
+        assert missing.notify_on_complete
+
+        // Clamp interval helper bounds.
+        assert clamp_interval_hours(0u32) == 1u32
+        assert clamp_interval_hours(12u32) == 12u32
+        assert clamp_interval_hours(999u32) == 720u32
+
+        // Validation accepts boundaries and rejects out-of-range values.
+        let valid_daily = default_schedule_config()
+        valid_daily.cadence = .Daily { hour: 23u8, minute: 59u8 }
+        validate_schedule_config(valid_daily)?
+
+        let bad_hour = default_schedule_config()
+        bad_hour.cadence = .Daily { hour: 24u8, minute: 0u8 }
+        assert (try validate_schedule_config(bad_hour)) is .Err(.InvalidConfig { .. })
+
+        let bad_min = default_schedule_config()
+        bad_min.cadence = .Daily { hour: 12u8, minute: 60u8 }
+        assert (try validate_schedule_config(bad_min)) is .Err(.InvalidConfig { .. })
+
+        let bad_weekday = default_schedule_config()
+        bad_weekday.cadence = .Weekly { weekday: 7u8, hour: 10u8, minute: 0u8 }
+        assert (try validate_schedule_config(bad_weekday)) is .Err(.InvalidConfig { .. })
+
+        let bad_interval_zero = default_schedule_config()
+        bad_interval_zero.cadence = .IntervalHours { hours: 0u32 }
+        assert (try validate_schedule_config(bad_interval_zero)) is .Err(.InvalidConfig { .. })
+
+        let bad_interval_high = default_schedule_config()
+        bad_interval_high.cadence = .IntervalHours { hours: 721u32 }
+        assert (try validate_schedule_config(bad_interval_high)) is .Err(.InvalidConfig { .. })
+
+        let bad_schema = default_schedule_config()
+        bad_schema.schema_version = 99u32
+        assert (try validate_schedule_config(bad_schema)) is .Err(.InvalidConfig { .. })
+
+        // Save + reload exact round-trip.
+        let cfg = ScheduleConfig {
+            schema_version: SCHEDULE_SCHEMA_VERSION,
+            enabled: true,
+            cadence: .IntervalHours { hours: 24u32 },
+            mode: .DryRunNotify,
+            min_reclaimable_bytes: 50_000_000u64,
+            notify_on_complete: false,
+            last_run_at: .Some(1_798_448_400u64),
+            last_run_id: .Some("run-123"),
+            last_status: .Some(.DryRun),
+            last_freed_bytes: 0u64,
+            last_error: .None,
+        }
+        save_schedule_config(MOCK_HOME, .Macos, cfg)?
+        let expected_path = "$MOCK_HOME/Library/Application Support/Deslop/schedule.json"
+        assert schedule_config_path(MOCK_HOME, .Macos) == expected_path
+        assert deslop_platform.MockFsCtrl.exists(expected_path)
+
+        let loaded = load_schedule_config(MOCK_HOME, .Macos)
+        assert loaded == cfg
+
+        // Corrupt JSON gracefully falls back to defaults.
+        deslop_platform.MockFsCtrl.add_file(expected_path, b"{not valid json", 4096u64)
+        assert load_schedule_config(MOCK_HOME, .Macos) == default_schedule_config()
+
+        // Valid JSON with out-of-range hour gracefully falls back to defaults.
+        let bad_json = "{\"schemaVersion\":1,\"enabled\":true,\"cadence\":{\"Daily\":{\"hour\":99,\"minute\":0}},\"mode\":\"clean_safe\",\"minReclaimableBytes\":0,\"notifyOnComplete\":true,\"lastFreedBytes\":0}"
+        deslop_platform.MockFsCtrl.add_file(
+            expected_path,
+            std.bytes.of_str(bad_json).view_of(),
+            4096u64,
+        )
+        assert load_schedule_config(MOCK_HOME, .Macos) == default_schedule_config()
+    }
+}
+
+// ============================================================================
+// 2. Next-Run Unix Math (Daily, Weekly, IntervalHours, TZ Offset)
+// ============================================================================
+
+test "next_run_unix math across Daily, Weekly, IntervalHours, disabled, and tz offsets" {
+    // Disabled schedule always returns .None.
+    let disabled = default_schedule_config()
+    assert next_run_unix(disabled, MON_2026_12_28_0900_UTC) == .None
+
+    // Daily: same day before target (09:00 -> 10:30 = +5400s).
+    let daily = default_schedule_config()
+    daily.enabled = true
+    daily.cadence = .Daily { hour: 10u8, minute: 30u8 }
+    assert next_run_unix(daily, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 5_400u64)
+
+    // Daily: exact match at 09:00 -> strictly greater, advances +86400s.
+    daily.cadence = .Daily { hour: 9u8, minute: 0u8 }
+    assert next_run_unix(daily, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 86_400u64)
+
+    // Daily: already passed today (08:30 vs 09:00) -> tomorrow 08:30 (+84600s).
+    daily.cadence = .Daily { hour: 8u8, minute: 30u8 }
+    assert next_run_unix(daily, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 84_600u64)
+
+    // Daily with UTC+3 offset: 09:00 UTC is 12:00 local; target 13:00 local -> 10:00 UTC (+3600s).
+    daily.cadence = .Daily { hour: 13u8, minute: 0u8 }
+    assert next_run_unix_with_tz_offset(daily, MON_2026_12_28_0900_UTC, 10_800i64)
+        == .Some(MON_2026_12_28_0900_UTC + 3_600u64)
+
+    // Daily with UTC-5 offset: 02:00 UTC Mon is 21:00 Sun local; target 22:00 local -> 03:00 UTC Mon.
+    let mon_0200_utc = MON_2026_12_28_0900_UTC - 7u64 * 3_600u64
+    daily.cadence = .Daily { hour: 22u8, minute: 0u8 }
+    assert next_run_unix_with_tz_offset(daily, mon_0200_utc, -18_000i64)
+        == .Some(mon_0200_utc + 3_600u64)
+
+    // Weekly: same weekday (Monday = 1), before target (09:00 -> 10:00 = +3600s).
+    let weekly = default_schedule_config()
+    weekly.enabled = true
+    weekly.cadence = .Weekly { weekday: 1u8, hour: 10u8, minute: 0u8 }
+    assert next_run_unix(weekly, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 3_600u64)
+
+    // Weekly: same weekday at exact time (09:00 == 09:00) -> wraps +7 days (+604800s).
+    weekly.cadence = .Weekly { weekday: 1u8, hour: 9u8, minute: 0u8 }
+    assert next_run_unix(weekly, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 604_800u64)
+
+    // Weekly: same weekday after target (08:00 < 09:00) -> wraps +7 days - 1h.
+    weekly.cadence = .Weekly { weekday: 1u8, hour: 8u8, minute: 0u8 }
+    assert next_run_unix(weekly, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 604_800u64 - 3_600u64)
+
+    // Weekly: Sunday (0) from Monday 09:00 -> +6 days at 09:00.
+    weekly.cadence = .Weekly { weekday: 0u8, hour: 9u8, minute: 0u8 }
+    assert next_run_unix(weekly, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 6u64 * 86_400u64)
+
+    // Weekly: Wednesday (3) from Monday 09:00 -> +2 days + 1h at 10:00.
+    weekly.cadence = .Weekly { weekday: 3u8, hour: 10u8, minute: 0u8 }
+    assert next_run_unix(weekly, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 2u64 * 86_400u64 + 3_600u64)
+
+    // IntervalHours: no prior run -> now + hours * 3600.
+    let interval = default_schedule_config()
+    interval.enabled = true
+    interval.cadence = .IntervalHours { hours: 6u32 }
+    assert next_run_unix(interval, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 21_600u64)
+
+    // IntervalHours: recent prior run 1h ago -> last_run_at + 6h (5h from now).
+    interval.last_run_at = .Some(MON_2026_12_28_0900_UTC - 3_600u64)
+    assert next_run_unix(interval, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 18_000u64)
+
+    // IntervalHours: overdue prior run -> strictly > now (now + 6h).
+    interval.last_run_at = .Some(MON_2026_12_28_0900_UTC - 50_000u64)
+    assert next_run_unix(interval, MON_2026_12_28_0900_UTC)
+        == .Some(MON_2026_12_28_0900_UTC + 21_600u64)
+}
+
+// ============================================================================
+// 3. XML Plist Rendering & Escaping
+// ============================================================================
+
+test "render_launch_agent_plist emits valid XML, hygiene keys, cadences, and escapes special chars" {
+    let cfg = default_schedule_config()
+    cfg.enabled = true
+    cfg.cadence = .Weekly { weekday: 1u8, hour: 10u8, minute: 15u8 }
+    cfg.mode = .CleanSafe
+
+    let plist_weekly = render_launch_agent_plist(MOCK_EXE, MOCK_HOME, cfg)?
+    assert plist_weekly.contains("<string>$LAUNCHD_LABEL</string>")
+    assert plist_weekly.contains("<string>$MOCK_EXE</string>")
+    assert plist_weekly.contains("<string>--scheduled-clean</string>")
+    assert plist_weekly.contains("<key>StartCalendarInterval</key>")
+    assert plist_weekly.contains("<key>Weekday</key>\n        <integer>1</integer>")
+    assert plist_weekly.contains("<key>Hour</key>\n        <integer>10</integer>")
+    assert plist_weekly.contains("<key>Minute</key>\n        <integer>15</integer>")
+    assert plist_weekly.contains("<key>LowPriorityIO</key>\n    <true/>")
+    assert plist_weekly.contains("<key>LowPriorityBackgroundIO</key>\n    <true/>")
+    assert plist_weekly.contains("<key>ProcessType</key>\n    <string>Background</string>")
+    assert plist_weekly.contains("<key>Nice</key>\n    <integer>10</integer>")
+    assert plist_weekly.contains("<key>RunAtLoad</key>\n    <false/>")
+    assert plist_weekly.contains(schedule_log_path(MOCK_HOME))
+
+    // Daily omits Weekday and DryRunNotify uses --scheduled-dry-run.
+    cfg.cadence = .Daily { hour: 3u8, minute: 45u8 }
+    cfg.mode = .DryRunNotify
+    let plist_daily = render_launch_agent_plist(MOCK_EXE, MOCK_HOME, cfg)?
+    assert plist_daily.contains("<string>--scheduled-dry-run</string>")
+    assert plist_daily.contains("<key>StartCalendarInterval</key>")
+    assert !plist_daily.contains("<key>Weekday</key>")
+    assert plist_daily.contains("<key>Hour</key>\n        <integer>3</integer>")
+    assert plist_daily.contains("<key>Minute</key>\n        <integer>45</integer>")
+
+    // IntervalHours uses StartInterval = hours * 3600.
+    cfg.cadence = .IntervalHours { hours: 12u32 }
+    let plist_interval = render_launch_agent_plist(MOCK_EXE, MOCK_HOME, cfg)?
+    assert plist_interval.contains("<key>StartInterval</key>\n    <integer>43200</integer>")
+    assert !plist_interval.contains("<key>StartCalendarInterval</key>")
+
+    // XML special characters in executable_path and home are properly escaped.
+    let weird_exe = "/Applications/Deslop & <Beta> \"1\" '2'/Deslop"
+    let weird_home = "/Users/a&b<c>"
+    let plist_esc = render_launch_agent_plist(weird_exe, weird_home, cfg)?
+    assert plist_esc.contains(
+        "/Applications/Deslop &amp; &lt;Beta&gt; &quot;1&quot; &apos;2&apos;/Deslop",
+    )
+    assert plist_esc.contains("/Users/a&amp;b&lt;c&gt;/Library/Application Support/Deslop/logs/schedule.log")
+
+    // Empty path and control chars are rejected.
+    assert (try render_launch_agent_plist("", MOCK_HOME, cfg)) is .Err(.InvalidConfig { .. })
+    assert (try render_launch_agent_plist("   ", MOCK_HOME, cfg)) is .Err(.InvalidConfig { .. })
+    assert (try render_launch_agent_plist("/bin/deslop\n--evil", MOCK_HOME, cfg))
+        is .Err(.InvalidConfig { .. })
+    assert (try render_launch_agent_plist(MOCK_EXE, "/Users/bad\tname", cfg))
+        is .Err(.InvalidConfig { .. })
+}
+
+// ============================================================================
+// 4. LaunchAgent Install / Uninstall / Apply Lifecycle (Zero Orphans!)
+// ============================================================================
+
+test "launchd install, uninstall, apply_schedule_config, rollback, and symlink guards" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(MOCK_HOME, 0x1EDu32)
+        deslop_platform.MockProcessCtrl.set_uid(501u32)
+
+        // First bootout returns exit 3 (not previously loaded), bootstrap returns 0.
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            LAUNCHCTL_PROGRAM,
+            err_cmd(3i32, "No such process"),
+        )
+        deslop_platform.MockProcessCtrl.push_command_reply(LAUNCHCTL_PROGRAM, ok_cmd(""))
+
+        let cfg = default_schedule_config()
+        cfg.enabled = true
+        cfg.cadence = .Daily { hour: 9u8, minute: 30u8 }
+
+        let applied = apply_schedule_config(MOCK_HOME, MOCK_EXE, cfg, .Macos)?
+        assert applied == cfg
+        assert is_launch_agent_installed(MOCK_HOME)
+        assert load_schedule_config(MOCK_HOME, .Macos) == cfg
+
+        let cmds = deslop_platform.MockProcessCtrl.recorded_commands()
+        assert cmds.len() == 2u64
+        assert cmds[0u64].program == "/bin/launchctl"
+        assert cmds[0u64].args == ["bootout", "gui/501/$LAUNCHD_LABEL"]
+        assert cmds[1u64].program == "/bin/launchctl"
+        assert cmds[1u64].args == ["bootstrap", "gui/501", launch_agent_plist_path(MOCK_HOME)]
+
+        // Non-macOS rejects enabling with UnsupportedPlatform without touching launchctl.
+        let non_mac_res = try apply_schedule_config(MOCK_HOME, MOCK_EXE, cfg, .Linux)
+        assert non_mac_res is .Err(.UnsupportedPlatform { .. })
+
+        // Disable removes plist and runs bootout so ZERO orphan agent or plist remains.
+        deslop_platform.MockProcessCtrl.push_command_reply(LAUNCHCTL_PROGRAM, ok_cmd(""))
+        let off_cfg = cfg.clone()
+        off_cfg.enabled = false
+        let disabled = apply_schedule_config(MOCK_HOME, MOCK_EXE, off_cfg, .Macos)?
+        assert !disabled.enabled
+        assert !is_launch_agent_installed(MOCK_HOME)
+        assert !deslop_platform.MockFsCtrl.exists(launch_agent_plist_path(MOCK_HOME))
+        assert !load_schedule_config(MOCK_HOME, .Macos).enabled
+
+        // Uninstalling again when plist is already gone succeeds cleanly (tolerates NotFound).
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            LAUNCHCTL_PROGRAM,
+            err_cmd(5i32, "Could not find service"),
+        )
+        uninstall_launch_agent(MOCK_HOME)?
+
+        // Bootstrap failure returns LaunchdFailed and does NOT save enabled=true to schedule.json.
+        deslop_platform.MockProcessCtrl.push_command_reply(LAUNCHCTL_PROGRAM, err_cmd(3i32, ""))
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            LAUNCHCTL_PROGRAM,
+            err_cmd(5i32, "Bootstrap failed: 5: Input/output error"),
+        )
+        let fail_res = try apply_schedule_config(MOCK_HOME, MOCK_EXE, cfg, .Macos)
+        assert fail_res is .Err(.LaunchdFailed { .. })
+        assert !load_schedule_config(MOCK_HOME, .Macos).enabled
+
+        // Storage failure while saving schedule.json rolls back LaunchAgent (zero orphan!).
+        deslop_platform.MockFsCtrl.reset()
+        deslop_platform.MockFsCtrl.add_dir(MOCK_HOME, 0x1EDu32)
+        deslop_platform.MockProcessCtrl.reset()
+        deslop_platform.MockProcessCtrl.set_uid(501u32)
+        deslop_platform.MockProcessCtrl.set_command_result(LAUNCHCTL_PROGRAM, ok_cmd(""))
+        deslop_platform.MockFsCtrl.inject_error(
+            schedule_config_path(MOCK_HOME, .Macos),
+            .WriteAtomicFsync,
+            .StorageFull { path: schedule_config_path(MOCK_HOME, .Macos) },
+        )
+        let rollback_res = try apply_schedule_config(MOCK_HOME, MOCK_EXE, cfg, .Macos)
+        assert rollback_res is .Err(.Storage { .. })
+        assert !is_launch_agent_installed(MOCK_HOME)
+        assert !deslop_platform.MockFsCtrl.exists(launch_agent_plist_path(MOCK_HOME))
+
+        // Symlink at plist path is NEVER treated as installed and fails closed on install/uninstall.
+        deslop_platform.MockFsCtrl.clear_errors()
+        deslop_platform.MockFsCtrl.add_file("/tmp/outside_target", b"keep", 4096u64)
+        deslop_platform.MockFsCtrl.add_symlink(
+            launch_agent_plist_path(MOCK_HOME),
+            "/tmp/outside_target",
+        )
+        assert !is_launch_agent_installed(MOCK_HOME)
+        assert (try install_launch_agent(MOCK_HOME, MOCK_EXE, cfg)) is .Err(.Storage { .. })
+        assert (try uninstall_launch_agent(MOCK_HOME)) is .Err(.Storage { .. })
+        assert deslop_platform.MockFsCtrl.exists("/tmp/outside_target")
+    }
+}
+
+// ============================================================================
+// 5. Strictly GREEN-Only Background Runner (`run_scheduled_cleanup_at`)
+// ============================================================================
+
+test "run_scheduled_cleanup_at cleans only GREEN, preserves YELLOW/RED/excluded/project, enforces threshold & dry-run" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(MOCK_HOME, 0x1EDu32)
+        deslop_platform.MockProcessCtrl.set_uid(501u32)
+        deslop_platform.MockProcessCtrl.set_command_result("/bin/hostname", ok_cmd("test-mac.local\n"))
+        deslop_platform.MockProcessCtrl.set_command_result("/usr/sbin/lsof", ok_cmd(""))
+
+        // Volume stats: before clean = 100 GB free, after clean = 100 GB + 24 KB free.
+        deslop_platform.MockVolumeCtrl.set_volume_stats(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 500_000_000_000u64,
+            free: 100_000_000_000u64,
+        })
+
+        // 1. GREEN candidates (safe to delete)
+        let claude_snaps = "$MOCK_HOME/.claude/shell-snapshots"
+        let figma_cache = "$MOCK_HOME/Library/Caches/com.figma.Desktop"
+        let npm_cache = "$MOCK_HOME/.npm/_cacache"
+        deslop_platform.MockFsCtrl.add_file_sized("$claude_snaps/s1.sh", 8_192u64, 8_192u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$figma_cache/gpu.bin", 16_384u64, 16_384u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$npm_cache/pkg.tgz", 12_288u64, 12_288u64)
+
+        // 2. YELLOW candidates (MUST NEVER be deleted by schedule!)
+        let playwright_dir = "$MOCK_HOME/Library/Caches/ms-playwright"
+        let pnpm_store = "$MOCK_HOME/Library/pnpm/store/v3"
+        let sw_cache = "$MOCK_HOME/Library/Application Support/Slack/Service Worker/CacheStorage"
+        let derived_data = "$MOCK_HOME/Library/Developer/Xcode/DerivedData"
+        deslop_platform.MockFsCtrl.add_file_sized("$playwright_dir/chromium", 50_000u64, 50_000u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$pnpm_store/blob", 50_000u64, 50_000u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$sw_cache/sw.dat", 50_000u64, 50_000u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$derived_data/app.o", 50_000u64, 50_000u64)
+
+        // 3. RED manual candidates (MUST NEVER be deleted!)
+        let ollama_models = "$MOCK_HOME/.ollama/models"
+        let xcode_archives = "$MOCK_HOME/Library/Developer/Xcode/Archives"
+        deslop_platform.MockFsCtrl.add_file_sized("$ollama_models/llama.gguf", 500_000u64, 500_000u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$xcode_archives/app.xcarchive", 200_000u64, 200_000u64)
+
+        // 4. Project artifact (MUST NEVER be scanned or deleted!)
+        let node_modules = "$MOCK_HOME/Projects/demo/node_modules"
+        deslop_platform.MockFsCtrl.add_file(
+            "$MOCK_HOME/Projects/demo/package.json",
+            b"{\"name\":\"demo\"}",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized("$node_modules/a/index.js", 30_000u64, 30_000u64)
+
+        // 5. Protected user files (MUST NEVER be touched!)
+        let claude_settings = "$MOCK_HOME/.claude/settings.json"
+        let codex_auth = "$MOCK_HOME/.codex/auth.json"
+        let ssh_key = "$MOCK_HOME/.ssh/id_ed25519"
+        deslop_platform.MockFsCtrl.add_file(claude_settings, b"{}", 4_096u64)
+        deslop_platform.MockFsCtrl.add_file(codex_auth, b"{}", 4_096u64)
+        deslop_platform.MockFsCtrl.add_file(ssh_key, b"KEY", 4_096u64)
+
+        // Exclude `~/.npm` via persisted `cleanup-exclusions.json`.
+        let excl_doc = deslop_model.ExclusionsDocument {
+            schema_version: deslop_model.EXCLUSIONS_SCHEMA_VERSION,
+            revision: 1u64,
+            entries: [
+                deslop_model.CleanupExclusion {
+                    id: "excl-npm",
+                    rule_id: "pkg",
+                    owner: "npm",
+                    path: npm_cache.clone(),
+                    created_at: MON_2026_12_28_0900_UTC,
+                },
+            ],
+        }
+        deslop_engine.persist_exclusions(MOCK_HOME, .Macos, excl_doc)?
+
+        let env = deslop_rules.RuleEnv.empty()
+
+        // A. Threshold check: eligible unblocked GREEN total is 8192 + 16384 = 24576 B < 100 MiB.
+        let cfg_thresh = default_schedule_config()
+        cfg_thresh.enabled = true
+        cfg_thresh.min_reclaimable_bytes = DEFAULT_MIN_RECLAIMABLE_BYTES
+        let rep_thresh = run_scheduled_cleanup_at(
+            MOCK_HOME,
+            env,
+            .Macos,
+            cfg_thresh,
+            MON_2026_12_28_0900_UTC,
+            false,
+        )
+        assert rep_thresh.status == .SkippedBelowThreshold
+        assert rep_thresh.estimated_reclaimable_bytes == 24_576u64
+        assert rep_thresh.skipped_yellow_or_red_count >= 6u64
+        assert rep_thresh.skipped_excluded_or_busy_count == 1u64
+        assert rep_thresh.clean_result == .None
+        assert deslop_platform.MockFsCtrl.exists(claude_snaps)
+        assert deslop_platform.MockFsCtrl.exists(figma_cache)
+        assert load_schedule_config(MOCK_HOME, .Macos).last_status == .Some(.SkippedBelowThreshold)
+
+        // B. DryRunNotify mode reports exact reclaimable bytes, deletes NOTHING, updates metadata.
+        let cfg_dry = default_schedule_config()
+        cfg_dry.enabled = true
+        cfg_dry.mode = .DryRunNotify
+        cfg_dry.min_reclaimable_bytes = 0u64
+        let rep_dry = run_scheduled_cleanup_at(
+            MOCK_HOME,
+            env,
+            .Macos,
+            cfg_dry,
+            MON_2026_12_28_0900_UTC + 60u64,
+            false,
+        )
+        assert rep_dry.status == .DryRun
+        assert rep_dry.mode == .DryRunNotify
+        assert rep_dry.estimated_reclaimable_bytes == 24_576u64
+        assert rep_dry.clean_result == .None
+        assert deslop_platform.MockFsCtrl.exists(claude_snaps)
+        assert deslop_platform.MockFsCtrl.exists(figma_cache)
+        assert load_schedule_config(MOCK_HOME, .Macos).last_status == .Some(.DryRun)
+
+        // C. CleanSafe mode deletes ONLY non-excluded GREEN items, records RunRecord v3 & metadata.
+        let cfg_clean = default_schedule_config()
+        cfg_clean.enabled = true
+        cfg_clean.mode = .CleanSafe
+        cfg_clean.min_reclaimable_bytes = 16_384u64
+        let rep_clean = run_scheduled_cleanup_at(
+            MOCK_HOME,
+            env,
+            .Macos,
+            cfg_clean,
+            MON_2026_12_28_0900_UTC + 120u64,
+            false,
+        )
+        assert rep_clean.status == .Cleaned
+        assert rep_clean.mode == .CleanSafe
+        let .Some(clean_res) = rep_clean.clean_result else {
+            assert false
+            return
+        }
+        assert clean_res.freed == 24_576u64
+        assert clean_res.deleted.contains(claude_snaps)
+        assert clean_res.deleted.contains(figma_cache)
+        assert clean_res.deleted.len() == 2u64
+        assert clean_res.record_error == .None
+        let .Some(run_id) = clean_res.run_id else {
+            assert false
+            return
+        }
+
+        // Verify exact disk state: ONLY non-excluded GREEN deleted.
+        assert !deslop_platform.MockFsCtrl.exists(claude_snaps)
+        assert !deslop_platform.MockFsCtrl.exists(figma_cache)
+        // Excluded GREEN preserved:
+        assert deslop_platform.MockFsCtrl.exists("$npm_cache/pkg.tgz")
+        // ALL YELLOW preserved:
+        assert deslop_platform.MockFsCtrl.exists("$playwright_dir/chromium")
+        assert deslop_platform.MockFsCtrl.exists("$pnpm_store/blob")
+        assert deslop_platform.MockFsCtrl.exists("$sw_cache/sw.dat")
+        assert deslop_platform.MockFsCtrl.exists("$derived_data/app.o")
+        // ALL RED preserved:
+        assert deslop_platform.MockFsCtrl.exists("$ollama_models/llama.gguf")
+        assert deslop_platform.MockFsCtrl.exists("$xcode_archives/app.xcarchive")
+        // Project artifacts preserved:
+        assert deslop_platform.MockFsCtrl.exists("$node_modules/a/index.js")
+        // Protected user files preserved:
+        assert deslop_platform.MockFsCtrl.exists(claude_settings)
+        assert deslop_platform.MockFsCtrl.exists(codex_auth)
+        assert deslop_platform.MockFsCtrl.exists(ssh_key)
+
+        // Verify RunRecord v3 persisted in `runs/`.
+        let history = deslop_engine.load_run_history(MOCK_HOME, .Macos)
+        assert history.len() == 1u64
+        assert history[0u64].id == run_id
+        assert history[0u64].schema_version == deslop_model.RUN_SCHEMA_VERSION
+        assert history[0u64].freed == 24_576u64
+
+        // Verify `schedule.json` updated with last run metadata.
+        let persisted = load_schedule_config(MOCK_HOME, .Macos)
+        assert persisted.last_run_at == .Some(MON_2026_12_28_0900_UTC + 120u64)
+        assert persisted.last_run_id == .Some(run_id)
+        assert persisted.last_status == .Some(.Cleaned)
+        assert persisted.last_freed_bytes == 24_576u64
+        assert persisted.last_error == .None
+
+        // D. Only the excluded GREEN item + YELLOW/RED/project remain -> SkippedBusy.
+        let rep_only_excl = run_scheduled_cleanup_at(
+            MOCK_HOME,
+            env,
+            .Macos,
+            cfg_clean,
+            MON_2026_12_28_0900_UTC + 180u64,
+            false,
+        )
+        assert rep_only_excl.status == .SkippedBusy
+        assert deslop_platform.MockFsCtrl.exists("$npm_cache/pkg.tgz")
+
+        // E. Remove excluded npm cache directly; only YELLOW/RED/project remain -> NothingToClean.
+        deslop_platform.MockFsCtrl.reset()
+        deslop_platform.MockFsCtrl.add_dir(MOCK_HOME, 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_file_sized("$playwright_dir/chromium", 50_000u64, 50_000u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$ollama_models/llama.gguf", 500_000u64, 500_000u64)
+        let rep_empty = run_scheduled_cleanup_at(
+            MOCK_HOME,
+            env,
+            .Macos,
+            cfg_clean,
+            MON_2026_12_28_0900_UTC + 240u64,
+            false,
+        )
+        assert rep_empty.status == .NothingToClean
+        assert rep_empty.eligible_green_count == 0u64
+        assert rep_empty.skipped_yellow_or_red_count == 2u64
+        assert load_schedule_config(MOCK_HOME, .Macos).last_status == .Some(.NothingToClean)
+        assert deslop_platform.MockFsCtrl.exists("$playwright_dir/chromium")
+        assert deslop_platform.MockFsCtrl.exists("$ollama_models/llama.gguf")
+    }
+}
+
+// ============================================================================
+// 6. Busy Apps (`SkippedBusy`), Corrupt Exclusions, Disabled Guard, Status
+// ============================================================================
+
+test "run_scheduled_cleanup skips busy apps without force-quit, fails closed on corrupt exclusions, respects disabled" {
+    provide { std.sys.Clock.Fixed, deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(MOCK_HOME, 0x1EDu32)
+        deslop_platform.MockProcessCtrl.set_uid(501u32)
+        deslop_platform.MockProcessCtrl.set_command_result("/bin/hostname", ok_cmd("test-mac.local\n"))
+        deslop_platform.MockProcessCtrl.set_command_result("/usr/sbin/lsof", ok_cmd(""))
+
+        let figma_cache = "$MOCK_HOME/Library/Caches/com.figma.Desktop"
+        deslop_platform.MockFsCtrl.add_file_sized("$figma_cache/gpu.bin", 32_768u64, 32_768u64)
+
+        // Figma is actively running -> MUST skip (`SkippedBusy`) without force-quit!
+        deslop_platform.MockProcessCtrl.add_process(deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 7777u32,
+            comm_path: "/Applications/Figma.app/Contents/MacOS/Figma",
+            comm_name: "Figma",
+        })
+
+        let cfg = default_schedule_config()
+        cfg.enabled = true
+        cfg.min_reclaimable_bytes = 0u64
+        let rep_busy = run_scheduled_cleanup_at(
+            MOCK_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            cfg,
+            MON_2026_12_28_0900_UTC,
+            false,
+        )
+        assert rep_busy.status == .SkippedBusy
+        assert rep_busy.skipped_excluded_or_busy_count == 1u64
+        assert rep_busy.clean_result == .None
+        assert deslop_platform.MockFsCtrl.exists("$figma_cache/gpu.bin")
+        assert load_schedule_config(MOCK_HOME, .Macos).last_status == .Some(.SkippedBusy)
+
+        // Verify NO kill/pkill/osascript command was ever executed!
+        for cmd in deslop_platform.MockProcessCtrl.recorded_commands() {
+            assert cmd.program != "kill"
+            assert cmd.program != "/bin/kill"
+            assert cmd.program != "pkill"
+            assert cmd.program != "osascript"
+        }
+
+        // Disabled schedule exits NothingToClean via `run_scheduled_cleanup(..., force_dry_run: false)`.
+        deslop_platform.MockProcessCtrl.set_processes([])
+        let disabled_cfg = default_schedule_config()
+        disabled_cfg.enabled = false
+        disabled_cfg.min_reclaimable_bytes = 0u64
+        save_schedule_config(MOCK_HOME, .Macos, disabled_cfg)?
+
+        let rep_disabled = run_scheduled_cleanup(
+            MOCK_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            false,
+        )
+        assert rep_disabled.status == .NothingToClean
+        assert deslop_platform.MockFsCtrl.exists("$figma_cache/gpu.bin")
+
+        // Manual forced dry-run runs even when disabled without deleting or mutating schedule.json.
+        let rep_forced_dry = run_scheduled_cleanup(
+            MOCK_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            true,
+        )
+        assert rep_forced_dry.status == .DryRun
+        assert rep_forced_dry.estimated_reclaimable_bytes == 32_768u64
+        assert deslop_platform.MockFsCtrl.exists("$figma_cache/gpu.bin")
+        assert load_schedule_config(MOCK_HOME, .Macos).last_status == .None
+
+        // Corrupt `cleanup-exclusions.json` fails closed without deleting anything.
+        let excl_path = deslop_engine.exclusions_path(MOCK_HOME, .Macos)
+        deslop_platform.MockFsCtrl.add_file(excl_path, b"corrupt{{{", 4096u64)
+        let rep_corrupt = run_scheduled_cleanup_at(
+            MOCK_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            cfg,
+            MON_2026_12_28_0900_UTC,
+            false,
+        )
+        assert rep_corrupt.status == .Failed
+        assert deslop_platform.MockFsCtrl.exists("$figma_cache/gpu.bin")
+        assert load_schedule_config(MOCK_HOME, .Macos).last_status == .Some(.Failed)
+
+        // Read-only `schedule_status_at` reflects config, plist presence, and next_run_at.
+        save_schedule_config(MOCK_HOME, .Macos, disabled_cfg)?
+        let status_off = schedule_status_at(MOCK_HOME, .Macos, MON_2026_12_28_0900_UTC, 0i64)
+        assert !status_off.launch_agent_installed
+        assert !status_off.config.enabled
+        assert status_off.next_run_at == .None
+
+        deslop_platform.MockProcessCtrl.set_command_result(LAUNCHCTL_PROGRAM, ok_cmd(""))
+        let on_cfg = default_schedule_config()
+        on_cfg.enabled = true
+        let _ = apply_schedule_config(MOCK_HOME, MOCK_EXE, on_cfg, .Macos)?
+        let status_on = schedule_status_at(MOCK_HOME, .Macos, MON_2026_12_28_0900_UTC, 0i64)
+        assert status_on.launch_agent_installed
+        assert status_on.config.enabled
+        assert status_on.next_run_at == .Some(MON_2026_12_28_0900_UTC + 3_600u64)
+    }
+}
