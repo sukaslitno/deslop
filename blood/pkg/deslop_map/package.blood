@@ -1,0 +1,14 @@
+/// Parallel cancellable O(N) disk-map scanner, map-snapshot.json cache + revalidation,
+/// and pure squarified treemap layout geometry. Zero FFI in production deps.
+Package {
+    name: "deslop_map"
+    caps: [.Fs, .Env, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "deslop_model" },
+        Dep { name: "deslop_rules", caps: [.Fs, .Env] },
+    ]
+    test_deps: [
+        Dep { name: "deslop_platform", caps: [.Fs, .Process, .Env, .Clock], allow_ffi: true },
+    ]
+}

@@ -1,0 +1,15 @@
+/// Pure cleanup engine: scanning (caches, native tools, project artifacts), safety probes
+/// (process/SingletonLock/SQLite), two-phase Preflight -> Recheck -> TOCTOU-safe Clean,
+/// crash-safe RunJournal, exclusions, and preferences. Zero FFI in production deps.
+Package {
+    name: "deslop_engine"
+    caps: [.Fs, .Env, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "deslop_model" },
+        Dep { name: "deslop_rules", caps: [.Fs, .Env] },
+    ]
+    test_deps: [
+        Dep { name: "deslop_platform", caps: [.Fs, .Process, .Env, .Clock], allow_ffi: true },
+    ]
+}

@@ -1,0 +1,1270 @@
+/// Comprehensive unit and invariant tests for `deslop_map`:
+/// - `resolve_map_root` & `validated_map_folder` security boundaries
+/// - Hardlink `(volume, inode)` deduplication across directories (multi-GB via `add_file_sized`)
+/// - Cross-volume mount boundary skips, `SF_DATALESS` = 0 bytes, symlink & non-dir safety
+/// - `max_depth`, `min_size`, `max_children_per_dir` cap, aggregate nodes & exact total conservation
+/// - `O(N)` `cleanup_rule_id` tagging via deterministic `ExactRuleIndex`
+/// - Live progress, parallel `PoolTasks` traversal, permission-denied partial scans, cancellation
+/// - `map-snapshot.json` save/load/revalidation/pruning/unique IDs/corrupt & symlink rejection
+/// - `resolve_map_node` & `MapSnapshotStore` TOCTOU identity & eviction invariants
+/// - Pure squarified treemap geometry parity (`treemap-layout.test.mjs`) + 1000-item stress tests
+namespace deslop_map
+
+priv const TEST_HOME: str = "/Users/tester"
+priv const TEST_NOW_SECS: i64 = 1_797_712_500i64
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ])
+}
+
+priv fn find_child_by_name(
+    parent: deslop_model.MapNode,
+    name: str,
+) -> Option<deslop_model.MapNode> {
+    for i in 0u64..parent.children.len() {
+        if parent.children[i].name == name {
+            return .Some(parent.children[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_aggregate_child(parent: deslop_model.MapNode) -> Option<deslop_model.MapNode> {
+    for i in 0u64..parent.children.len() {
+        if parent.children[i].is_aggregate {
+            return .Some(parent.children[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn sum_children_size(parent: deslop_model.MapNode) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..parent.children.len() {
+        total = std.u64.saturating_add(total, parent.children[i].size)
+    }
+    total
+}
+
+/// Shareable test recorder for `MapProgressSink` so parallel `PoolTasks` tests can assert live
+/// progress callbacks deterministically.
+priv shareable service ProgressRecorderCtrl {
+    fn recorded() -> Vec<MapScanProgress>
+    fn reset()
+}
+
+priv layer RecordingProgressSink: MapProgressSink, ProgressRecorderCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<MapScanProgress>>> =
+        std.sync.Shared.new_mutex<Vec<MapScanProgress>>([])
+
+    fn on_progress(progress: MapScanProgress) {
+        std.sync.Shared.with_mutex<Vec<MapScanProgress>, ()>(
+            state,
+            |mut log: Vec<MapScanProgress>| {
+                log.push(progress.clone())
+            },
+        )
+    }
+
+    fn recorded() -> Vec<MapScanProgress> {
+        std.sync.Shared.with_mutex<Vec<MapScanProgress>, Vec<MapScanProgress>>(
+            state,
+            |mut log: Vec<MapScanProgress>| -> Vec<MapScanProgress> { log.clone() },
+        )
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<Vec<MapScanProgress>, ()>(
+            state,
+            |mut log: Vec<MapScanProgress>| { log.clear() },
+        )
+    }
+}
+
+// ============================================================================
+// 1. Root Resolution & Folder Validation
+// ============================================================================
+
+test "resolve_map_root and validated_map_folder enforce HOME bounds, dirs, and symlink rejection" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/Projects", 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_dir("/tmp/outside", 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/plain.txt", 128u64, 4096u64)
+        deslop_platform.MockFsCtrl.add_symlink("$TEST_HOME/link_in", "$TEST_HOME/Projects")
+        deslop_platform.MockFsCtrl.add_symlink("$TEST_HOME/link_out", "/tmp/outside")
+
+        assert resolve_map_root(TEST_HOME, TEST_HOME, .Macos)? == TEST_HOME
+        assert resolve_map_root("~", TEST_HOME, .Macos)? == TEST_HOME
+        assert resolve_map_root("~/Projects", TEST_HOME, .Macos)? == "$TEST_HOME/Projects"
+        assert validated_map_folder("$TEST_HOME/Projects", TEST_HOME, .Macos)?
+            == "$TEST_HOME/Projects"
+
+        assert (try resolve_map_root("/tmp/outside", TEST_HOME, .Macos))
+            is .Err(MapError.OutsideHome { .. })
+        assert (try validated_map_folder("/tmp/outside", TEST_HOME, .Macos))
+            is .Err(MapError.OutsideHome { .. })
+        assert (try resolve_map_root("$TEST_HOME/plain.txt", TEST_HOME, .Macos))
+            is .Err(MapError.NotDirectory { .. })
+        assert (try resolve_map_root("$TEST_HOME/link_in", TEST_HOME, .Macos))
+            is .Err(MapError.IsSymlink { .. })
+        assert (try resolve_map_root("$TEST_HOME/link_out", TEST_HOME, .Macos))
+            is .Err(MapError.IsSymlink { .. })
+        assert (try resolve_map_root("   ", TEST_HOME, .Macos))
+            is .Err(MapError.InvalidPath { .. })
+    }
+}
+
+// ============================================================================
+// 2. Hardlink Deduplication & Multi-GB Virtual Disk Trees
+// ============================================================================
+
+test "hardlinks across directories and beyond max_depth are counted strictly once in seq and parallel modes" {
+    provide { deslop_platform.MockPlatform, std.tasks.PoolTasks, RecordingProgressSink } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+
+        // 5 GiB hardlinked across 3 directories (including deep > max_depth).
+        let five_gb: u64 = 5u64 * 1024u64 * 1024u64 * 1024u64
+        let three_gb: u64 = 3u64 * 1024u64 * 1024u64 * 1024u64
+        let two_gb: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64
+
+        deslop_platform.MockFsCtrl.put_entry(
+            "$TEST_HOME/dir_a/shared.bin",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(five_gb),
+                allocated_bytes: .Some(five_gb),
+                nlink: 3u64,
+                volume: 1u64,
+                inode: .Some(777u64),
+            },
+        )
+        deslop_platform.MockFsCtrl.put_entry(
+            "$TEST_HOME/dir_b/shared_copy.bin",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(five_gb),
+                allocated_bytes: .Some(five_gb),
+                nlink: 3u64,
+                volume: 1u64,
+                inode: .Some(777u64),
+            },
+        )
+        deslop_platform.MockFsCtrl.put_entry(
+            "$TEST_HOME/dir_c/l1/l2/l3/shared_deep.bin",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(five_gb),
+                allocated_bytes: .Some(five_gb),
+                nlink: 3u64,
+                volume: 1u64,
+                inode: .Some(777u64),
+            },
+        )
+        // Unique multi-GB files via zero-RAM `add_file_sized`.
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/dir_a/unique_a.bin", three_gb, three_gb)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/dir_b/unique_b.bin", two_gb, two_gb)
+
+        let expected_total = five_gb + three_gb + two_gb
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let opts = MapScanOptions { max_depth: 2u64, min_size: 0u64, max_children_per_dir: 64u64 }
+
+        let cancel_seq = std.sync.Atomic.new<bool>(false)
+        let seq_bundle = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index,
+            .Macos,
+            opts,
+            "snap-hl-seq",
+            1797712500u64,
+            cancel_seq,
+            |_p| {},
+        )?
+        assert seq_bundle.snapshot.root.size == expected_total
+        assert !seq_bundle.snapshot.is_partial
+        assert seq_bundle.snapshot.skipped_nodes == 0u64
+
+        // In deterministic order, `dir_a` comes before `dir_b` and `dir_c` so `dir_a` receives
+        // the shared 5 GiB inode and `dir_c` has 0 bytes.
+        let .Some(dir_a) = find_child_by_name(seq_bundle.snapshot.root, "dir_a") else {
+            assert false
+            return
+        }
+        let .Some(dir_b) = find_child_by_name(seq_bundle.snapshot.root, "dir_b") else {
+            assert false
+            return
+        }
+        let .Some(dir_c) = find_child_by_name(seq_bundle.snapshot.root, "dir_c") else {
+            assert false
+            return
+        }
+        assert dir_a.size == five_gb + three_gb
+        assert dir_b.size == two_gb
+        assert dir_c.size == 0u64
+
+        // Parallel `PoolTasks` scan over the exact same multi-GB hardlinked tree must also count
+        // the shared inode strictly once!
+        let rule_index_par = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel_par = std.sync.Atomic.new<bool>(false)
+        let par_bundle = create_map_snapshot_parallel_with_index(
+            TEST_HOME,
+            rule_index_par,
+            .Macos,
+            opts,
+            "snap-hl-par",
+            1797712500u64,
+            cancel_par,
+        )?
+        assert par_bundle.snapshot.root.size == expected_total
+        assert sum_children_size(par_bundle.snapshot.root) == expected_total
+        assert !par_bundle.snapshot.is_partial
+        let par_progress = ProgressRecorderCtrl.recorded()
+        assert !par_progress.is_empty()
+        let last_par = par_progress[par_progress.len() - 1u64]
+        assert last_par.scanned_bytes == expected_total
+        assert last_par.current_folder is .None
+    }
+}
+
+// ============================================================================
+// 3. Cross-Volume Guard, SF_DATALESS, Symlinks, and Non-Regular Entries
+// ============================================================================
+
+test "cross-volume mounts are skipped, SF_DATALESS is 0 bytes, symlinks never traversed, non-dirs safe" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+
+        // Regular local file (allocated 8192 bytes, logical 5000).
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/local.bin", 5_000u64, 8_192u64)
+
+        // iCloud SF_DATALESS stub (logical 20 GiB, allocated 0).
+        deslop_platform.MockFsCtrl.add_dataless_file(
+            "$TEST_HOME/iCloud/evicted.mov",
+            20u64 * 1024u64 * 1024u64 * 1024u64,
+        )
+
+        // Mounted external volume (`volume: 2 != root volume 1`) with 50 GiB payload.
+        deslop_platform.MockFsCtrl.put_entry(
+            "$TEST_HOME/Volumes/External",
+            deslop_platform.MockFsEntry { kind: .Dir, mode: 0x1EDu32, volume: 2u64 },
+        )
+        deslop_platform.MockFsCtrl.put_entry(
+            "$TEST_HOME/Volumes/External/huge.dmg",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(50u64 * 1024u64 * 1024u64 * 1024u64),
+                allocated_bytes: .Some(50u64 * 1024u64 * 1024u64 * 1024u64),
+                volume: 2u64,
+            },
+        )
+
+        // External target outside HOME + symlinks (including cycle) inside HOME.
+        deslop_platform.MockFsCtrl.add_file_sized("/outside/secret.bin", 999_999u64, 999_999u64)
+        deslop_platform.MockFsCtrl.add_symlink("$TEST_HOME/link_outside", "/outside")
+        deslop_platform.MockFsCtrl.add_symlink("$TEST_HOME/loop_link", TEST_HOME)
+
+        // Non-regular entry (FIFO / socket -> `.Other`).
+        deslop_platform.MockFsCtrl.put_entry(
+            "$TEST_HOME/named_pipe",
+            deslop_platform.MockFsEntry { kind: .Other, allocated_bytes: .Some(4096u64) },
+        )
+
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let bundle = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index,
+            .Macos,
+            MapScanOptions { max_depth: 4u64, min_size: 0u64, max_children_per_dir: 64u64 },
+            "snap-boundaries",
+            1797712500u64,
+            cancel,
+            |_p| {},
+        )?
+
+        // Only `local.bin`'s 8,192 allocated bytes should be counted!
+        assert bundle.snapshot.root.size == 8_192u64
+        assert !bundle.snapshot.is_partial
+
+        // Cross-volume directory must not appear inside `Volumes`.
+        let .Some(vols) = find_child_by_name(bundle.snapshot.root, "Volumes") else {
+            assert false
+            return
+        }
+        assert vols.size == 0u64
+        assert vols.children.is_empty()
+
+        // iCloud dataless file must report 0 bytes.
+        let .Some(icloud) = find_child_by_name(bundle.snapshot.root, "iCloud") else {
+            assert false
+            return
+        }
+        assert icloud.size == 0u64
+
+        // Symlinks must have size 0 and `can_reveal == false`, and never be listed in `list_dir`.
+        let .Some(link_out) = find_child_by_name(bundle.snapshot.root, "link_outside") else {
+            assert false
+            return
+        }
+        assert link_out.size == 0u64
+        assert !link_out.can_reveal
+        assert (try resolve_map_node(bundle.snapshot, link_out.id, .Macos))
+            is .Err(MapError.NotRevealable { .. })
+        // Verify `/outside` was never listed.
+        for rec in deslop_platform.MockFsCtrl.recorded_ops() {
+            assert rec.path != "/outside"
+        }
+    }
+}
+
+// ============================================================================
+// 4. max_depth, min_size, max_children_per_dir & Aggregate Nodes
+// ============================================================================
+
+test "max_depth sums deep subtrees iteratively and min_size + max_children_per_dir preserve exact totals" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+
+        // Deep subtree under `deep/` (5 levels below root).
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/deep/a/b/c/d/leaf1.bin", 10_000u64, 12_288u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/deep/a/b/c/d/leaf2.bin", 10_000u64, 8_192u64)
+        // Small files folded by `min_size`.
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/s1.bin", 1_000u64, 4_096u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/s2.bin", 1_000u64, 4_096u64)
+        // Real file whose name starts with `…` (must NOT be misclassified as aggregate).
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/…notes.txt", 16_000u64, 16_384u64)
+
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let bundle = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index,
+            .Macos,
+            MapScanOptions { max_depth: 1u64, min_size: 10_000u64, max_children_per_dir: 64u64 },
+            "snap-agg",
+            1797712500u64,
+            cancel,
+            |_p| {},
+        )?
+
+        let expected_total = 12_288u64 + 8_192u64 + 4_096u64 + 4_096u64 + 16_384u64
+        assert bundle.snapshot.root.size == expected_total
+        assert sum_children_size(bundle.snapshot.root) == expected_total
+
+        // `deep` is at depth 1 == max_depth -> empty `children`, exact full recursive size!
+        let .Some(deep) = find_child_by_name(bundle.snapshot.root, "deep") else {
+            assert false
+            return
+        }
+        assert deep.is_dir
+        assert deep.children.is_empty()
+        assert deep.size == 12_288u64 + 8_192u64
+
+        // `…notes.txt` stays non-aggregate and revealable!
+        let .Some(ellipsis_file) = find_child_by_name(bundle.snapshot.root, "…notes.txt") else {
+            assert false
+            return
+        }
+        assert !ellipsis_file.is_aggregate
+        assert ellipsis_file.can_reveal
+        assert resolve_map_node(bundle.snapshot, ellipsis_file.id, .Macos)?
+            == "$TEST_HOME/…notes.txt"
+
+        // Aggregate node holds `s1.bin` + `s2.bin`, has unique non-empty id, `can_reveal == false`.
+        let .Some(agg) = find_aggregate_child(bundle.snapshot.root) else {
+            assert false
+            return
+        }
+        assert !agg.id.is_empty()
+        assert agg.is_aggregate
+        assert agg.aggregate_count == .Some(2u64)
+        assert agg.size == 8_192u64
+        assert !agg.can_reveal
+        assert agg.cleanup_rule_id is .None
+        assert aggregate_item_count(agg.name) == .Some(2u64)
+        assert (try resolve_map_node(bundle.snapshot, agg.id, .Macos))
+            is .Err(MapError.NotRevealable { .. })
+        assert (try resolve_map_node_verified(bundle.index, agg.id, .Macos))
+            is .Err(MapError.NodeNotFound { .. })
+    }
+}
+
+test "max_children_per_dir caps visible children at 64 (Wave 3 canvas budget) and preserves exact total" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+        let expected_total: u64 = 0u64
+        for i in 1u64..=100u64 {
+            let sz = i * 4_096u64
+            expected_total += sz
+            deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/file_$i.bin", sz, sz)
+        }
+
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let bundle = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index,
+            .Macos,
+            MapScanOptions {
+                max_depth: 2u64,
+                min_size: 0u64,
+                max_children_per_dir: DEFAULT_MAX_CHILDREN_PER_DIR,
+            },
+            "snap-cap64",
+            1797712500u64,
+            cancel,
+            |_p| {},
+        )?
+
+        assert bundle.snapshot.root.size == expected_total
+        assert bundle.snapshot.root.children.len() == 64u64
+        assert sum_children_size(bundle.snapshot.root) == expected_total
+
+        // Top 63 largest items in strict descending order + 1 aggregate of 37 smaller items.
+        assert bundle.snapshot.root.children[0u64].size == 100u64 * 4_096u64
+        assert bundle.snapshot.root.children[62u64].size == 38u64 * 4_096u64
+        let tail = bundle.snapshot.root.children[63u64]
+        assert tail.is_aggregate
+        assert tail.aggregate_count == .Some(37u64)
+        assert !tail.can_reveal
+    }
+}
+
+test "materialize_map_node is iterative and handles 256-deep trees without stack overflow" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/leaf.bin", 64u64, 4096u64)
+
+        let deep = deslop_model.MapNode {
+            id: "",
+            name: "leaf.bin",
+            path: "$TEST_HOME/leaf.bin",
+            size: 4096u64,
+            is_dir: false,
+            can_reveal: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+            children: [],
+        }
+        for d in 0u64..256u64 {
+            deep = deslop_model.MapNode {
+                id: "",
+                name: "d$d",
+                path: "$TEST_HOME/d$d",
+                size: 4096u64,
+                is_dir: true,
+                can_reveal: false,
+                is_aggregate: false,
+                aggregate_count: .None,
+                cleanup_rule_id: .None,
+                children: [move deep],
+            }
+        }
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let next_node: u64 = 1u64
+        let nodes: Map<str, MapNodeRecord> = Map.new()
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let mat = materialize_map_node(
+            move deep,
+            rule_index,
+            TEST_HOME,
+            "deep",
+            .Macos,
+            mut next_node,
+            mut nodes,
+            cancel,
+            false,
+        )?
+        assert next_node == 258u64
+        assert !mat.id.is_empty()
+        assert nodes.len() == 1u64
+    }
+}
+
+// ============================================================================
+// 5. O(N) ExactRuleIndex Tagging
+// ============================================================================
+
+test "O(N) ExactRuleIndex tags exact cache roots and never tags protected or non-rule paths" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/.cache/uv/wheel.whl", 4_096u64, 8_192u64)
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.cache/huggingface/hub/model.bin",
+            4_096u64,
+            16_384u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/Library/Caches/com.spotify.client/audio.bin",
+            4_096u64,
+            12_288u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/.claude/projects/chat.json", 512u64, 4_096u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/Documents/report.md", 512u64, 4_096u64)
+
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let bundle = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index,
+            .Macos,
+            MapScanOptions { max_depth: 5u64, min_size: 0u64, max_children_per_dir: 64u64 },
+            "snap-rules",
+            1797712500u64,
+            cancel,
+            |_p| {},
+        )?
+
+        let .Some(dot_cache) = find_child_by_name(bundle.snapshot.root, ".cache") else {
+            assert false
+            return
+        }
+        assert dot_cache.cleanup_rule_id is .None
+        let .Some(uv) = find_child_by_name(dot_cache, "uv") else {
+            assert false
+            return
+        }
+        assert uv.cleanup_rule_id == .Some("pkg")
+        let .Some(hf) = find_child_by_name(dot_cache, "huggingface") else {
+            assert false
+            return
+        }
+        // Only exact owned cache root `.cache/huggingface/hub` is tagged, never its parent.
+        assert hf.cleanup_rule_id is .None
+        let .Some(hf_hub) = find_child_by_name(hf, "hub") else {
+            assert false
+            return
+        }
+        assert hf_hub.cleanup_rule_id == .Some("hf")
+
+        let .Some(lib) = find_child_by_name(bundle.snapshot.root, "Library") else {
+            assert false
+            return
+        }
+        let .Some(caches) = find_child_by_name(lib, "Caches") else {
+            assert false
+            return
+        }
+        let .Some(spotify) = find_child_by_name(caches, "com.spotify.client") else {
+            assert false
+            return
+        }
+        assert spotify.cleanup_rule_id == .Some("appcache")
+
+        // Protected `.claude/projects` and ordinary `Documents` must NEVER receive a rule ID.
+        let .Some(claude) = find_child_by_name(bundle.snapshot.root, ".claude") else {
+            assert false
+            return
+        }
+        assert claude.cleanup_rule_id is .None
+        let .Some(docs) = find_child_by_name(bundle.snapshot.root, "Documents") else {
+            assert false
+            return
+        }
+        assert docs.cleanup_rule_id is .None
+    }
+}
+
+// ============================================================================
+// 6. Live Progress, Permission-Denied Partial Scans, and Immediate Cancellation
+// ============================================================================
+
+test "live progress reports folders, permission-denied sets is_partial, and cancellation stops immediately" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/alpha/a.bin", 4_096u64, 4_096u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/beta/b.bin", 4_096u64, 8_192u64)
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/locked", 0x000u32)
+
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let updates: Vec<MapScanProgress> = []
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let bundle = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index,
+            .Macos,
+            MapScanOptions { max_depth: 3u64, min_size: 0u64, max_children_per_dir: 64u64 },
+            "snap-prog",
+            1797712500u64,
+            cancel,
+            |u| { updates.push(u.clone()) },
+        )?
+
+        assert bundle.snapshot.is_partial
+        assert bundle.snapshot.skipped_nodes >= 1u64
+        assert bundle.snapshot.root.size == 12_288u64
+
+        let saw_alpha = false
+        let saw_beta = false
+        for u in updates {
+            if u.current_folder == .Some("alpha") {
+                saw_alpha = true
+            }
+            if u.current_folder == .Some("beta") {
+                saw_beta = true
+            }
+        }
+        assert saw_alpha && saw_beta
+        let last = updates[updates.len() - 1u64]
+        assert last.current_folder is .None
+        assert last.scanned_bytes == bundle.snapshot.root.size
+        assert last.visited_nodes >= 5u64
+
+        // Mid-scan cancellation (default mode): triggers `MapError.Cancelled` immediately after
+        // the first folder flush without scanning `gamma`!
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/gamma/c.bin", 4_096u64, 16_384u64)
+        let rule_index_2 = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel_mid = std.sync.Atomic.new<bool>(false)
+        let cancel_res = try create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index_2,
+            .Macos,
+            MapScanOptions { max_depth: 3u64, min_size: 0u64, max_children_per_dir: 64u64 },
+            "snap-cancel-fail",
+            1797712500u64,
+            cancel_mid,
+            |u| {
+                if u.current_folder == .Some("alpha") {
+                    cancel_mid.store(true, std.sync.Ordering.Release)
+                }
+            },
+        )
+        assert cancel_res is .Err(MapError.Cancelled)
+
+        // Mid-scan cancellation with `partial_on_cancel: true`: returns immediately with
+        // `is_partial: true` and stops before scanning later folders (`gamma`).
+        let rule_index_3 = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel_partial = std.sync.Atomic.new<bool>(false)
+        let partial_bundle = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index_3,
+            .Macos,
+            MapScanOptions {
+                max_depth: 3u64,
+                min_size: 0u64,
+                max_children_per_dir: 64u64,
+                partial_on_cancel: true,
+            },
+            "snap-cancel-partial",
+            1797712500u64,
+            cancel_partial,
+            |u| {
+                if u.current_folder == .Some("alpha") {
+                    cancel_partial.store(true, std.sync.Ordering.Release)
+                }
+            },
+        )?
+        assert partial_bundle.snapshot.is_partial
+        assert partial_bundle.snapshot.skipped_nodes >= 1u64
+        assert find_child_by_name(partial_bundle.snapshot.root, "alpha") is .Some(_)
+        assert find_child_by_name(partial_bundle.snapshot.root, "gamma") is .None
+    }
+}
+
+// ============================================================================
+// 7. map-snapshot.json Cache, Revalidation, Pruning, Unique IDs & Normalization
+// ============================================================================
+
+test "map-snapshot.json save, delete/swap revalidation, pruning, fresh unique IDs, and corrupt handling" {
+    provide {
+        deslop_platform.MockPlatform,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+    } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/Library/Application Support/Deslop", 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/keep.bin", 4_096u64, 8_192u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/gone.bin", 4_096u64, 12_288u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/swap.bin", 4_096u64, 16_384u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/small1.bin", 512u64, 2_048u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/small2.bin", 512u64, 2_048u64)
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/other", 0x1EDu32)
+
+        assert map_cache_path(TEST_HOME)
+            == "$TEST_HOME/Library/Application Support/Deslop/map-snapshot.json"
+
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let initial = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index,
+            .Macos,
+            MapScanOptions { max_depth: 2u64, min_size: 4_096u64, max_children_per_dir: 64u64 },
+            "map-snapshot-tree-job-1",
+            1797712500u64,
+            cancel,
+            |_p| {},
+        )?
+        let initial_total = initial.snapshot.root.size
+        assert initial_total == 8_192u64 + 12_288u64 + 16_384u64 + 4_096u64
+
+        save_cached_map_snapshot(TEST_HOME, TEST_HOME, initial.snapshot, .Macos)?
+        assert deslop_platform.MockFsCtrl.exists(map_cache_path(TEST_HOME))
+
+        // Delete `gone.bin` and replace `swap.bin` (file -> directory).
+        deslop_model.PlatformFs.unlink_nofollow("$TEST_HOME/gone.bin")?
+        deslop_model.PlatformFs.unlink_nofollow("$TEST_HOME/swap.bin")?
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/swap.bin", 0x1EDu32)
+
+        let .Some(reloaded_bundle) = load_cached_map_snapshot(TEST_HOME, .None, .Macos) else {
+            assert false
+            return
+        }
+        assert deslop_platform.MockFsCtrl.open_handle_count() == 0u64
+
+        // Fresh unique snapshot ID minted on load (never collides with saved ID or repeat loads).
+        assert reloaded_bundle.snapshot.id.starts_with("map-snapshot-cached-")
+        assert reloaded_bundle.snapshot.id != "map-snapshot-tree-job-1"
+
+        let .Some(reloaded_again) = load_cached_map_snapshot(TEST_HOME, .None, .Macos) else {
+            assert false
+            return
+        }
+        assert reloaded_again.snapshot.id != reloaded_bundle.snapshot.id
+        assert reloaded_again.snapshot.id != "map-snapshot-tree-job-1"
+
+        // Deleted child `gone.bin` is PRUNED and its size subtracted cleanly from root total!
+        assert find_child_by_name(reloaded_bundle.snapshot.root, "gone.bin") is .None
+        assert reloaded_bundle.snapshot.root.size == initial_total - 12_288u64
+
+        // `keep.bin` stays revealable; `swap.bin` (kind swapped) becomes `can_reveal == false`;
+        // aggregate node remains intact and non-revealable!
+        let .Some(keep_node) = find_child_by_name(reloaded_bundle.snapshot.root, "keep.bin") else {
+            assert false
+            return
+        }
+        let .Some(swap_node) = find_child_by_name(reloaded_bundle.snapshot.root, "swap.bin") else {
+            assert false
+            return
+        }
+        let .Some(agg_node) = find_aggregate_child(reloaded_bundle.snapshot.root) else {
+            assert false
+            return
+        }
+        assert keep_node.can_reveal
+        assert !swap_node.can_reveal
+        assert !agg_node.can_reveal
+        assert agg_node.is_aggregate
+        // 4 items under min_size (4096): small1.bin (2048), small2.bin (2048), Library (0), other (0).
+        assert agg_node.aggregate_count == .Some(4u64)
+        assert agg_node.size == 4_096u64
+
+        let store = MapSnapshotStore.new()
+        let reloaded_snap = store.insert_bundle(move reloaded_bundle)
+        assert store.resolve_node(reloaded_snap.id, keep_node.id, .Macos)?
+            == "$TEST_HOME/keep.bin"
+        assert resolve_map_node(reloaded_snap, keep_node.id, .Macos)? == "$TEST_HOME/keep.bin"
+
+        assert (try store.resolve_node("map-snapshot-tree-job-1", keep_node.id, .Macos))
+            is .Err(MapError.SnapshotNotFound { .. })
+        assert (try store.resolve_node(reloaded_snap.id, swap_node.id, .Macos))
+            is .Err(MapError.NodeNotFound { .. })
+        assert (try resolve_map_node(reloaded_snap, swap_node.id, .Macos))
+            is .Err(MapError.NotRevealable { .. })
+        assert (try resolve_map_node(reloaded_snap, agg_node.id, .Macos))
+            is .Err(MapError.NotRevealable { .. })
+
+        // Wrong requested root returns `.None`.
+        assert load_cached_map_snapshot(TEST_HOME, .Some("$TEST_HOME/other"), .Macos) is .None
+
+        // Wrong schema version returns `.None`.
+        let bad_schema = std.bytes.of_str(
+            r#"{"schema_version":999,"root_path":"/Users/tester","snapshot":{"id":"x","created_at":0,"is_partial":false,"skipped_nodes":0,"root":{"id":"r","name":"tester","path":"/Users/tester","size":0,"is_dir":true,"can_reveal":true,"is_aggregate":false,"cleanup_rule_id":null,"children":[]}}}"#,
+        )
+        deslop_model.PlatformFs.write_atomic_fsync(map_cache_path(TEST_HOME), bad_schema.view_of())?
+        assert load_cached_map_snapshot(TEST_HOME, .Some(TEST_HOME), .Macos) is .None
+
+        // Corrupt JSON returns `.None`.
+        let corrupt = std.bytes.of_str("{not valid json")
+        deslop_model.PlatformFs.write_atomic_fsync(map_cache_path(TEST_HOME), corrupt.view_of())?
+        assert load_cached_map_snapshot(TEST_HOME, .Some(TEST_HOME), .Macos) is .None
+
+        // Cache file replaced with a symlink returns `.None` and leaks 0 handles.
+        deslop_model.PlatformFs.unlink_nofollow(map_cache_path(TEST_HOME))?
+        deslop_platform.MockFsCtrl.add_symlink(map_cache_path(TEST_HOME), "$TEST_HOME/keep.bin")
+        assert load_cached_map_snapshot(TEST_HOME, .Some(TEST_HOME), .Macos) is .None
+        assert deslop_platform.MockFsCtrl.open_handle_count() == 0u64
+    }
+}
+
+test "normalize_map_tree and aggregate helpers match map-snapshot.test.mjs parity" {
+    let raw_root = deslop_model.MapNode {
+        id: "root",
+        name: "home",
+        path: TEST_HOME,
+        size: 100u64,
+        is_dir: true,
+        can_reveal: true,
+        children: [
+            deslop_model.MapNode {
+                id: "a",
+                name: "A",
+                path: "$TEST_HOME/A",
+                size: 40u64,
+                is_dir: true,
+                can_reveal: true,
+                children: [
+                    deslop_model.MapNode {
+                        id: "",
+                        name: "… 3 smaller items",
+                        path: "$TEST_HOME/A",
+                        size: 10u64,
+                        is_dir: true,
+                        can_reveal: true,
+                    },
+                ],
+            },
+            deslop_model.MapNode {
+                id: "b",
+                name: "B",
+                path: "$TEST_HOME/B",
+                size: 40u64,
+                is_dir: true,
+                can_reveal: true,
+                children: [
+                    deslop_model.MapNode {
+                        id: "",
+                        name: "… 7 smaller items",
+                        path: "$TEST_HOME/B",
+                        size: 15u64,
+                        is_dir: true,
+                        can_reveal: false,
+                    },
+                ],
+            },
+            deslop_model.MapNode {
+                id: "map-node-1-2",
+                name: "…notes.txt",
+                path: "$TEST_HOME/…notes.txt",
+                size: 20u64,
+                is_dir: false,
+                can_reveal: true,
+                is_aggregate: false,
+            },
+        ],
+    }
+
+    let norm = normalize_map_tree(move raw_root)
+    let agg_a = norm.children[0u64].children[0u64]
+    let agg_b = norm.children[1u64].children[0u64]
+    let real_ellipsis = norm.children[2u64]
+
+    assert !agg_a.id.is_empty() && !agg_b.id.is_empty()
+    assert agg_a.id != agg_b.id
+    assert is_aggregate_node(agg_a) && !agg_a.can_reveal
+    assert agg_a.aggregate_count == .Some(3u64)
+    assert is_aggregate_node(agg_b) && !agg_b.can_reveal
+    assert agg_b.aggregate_count == .Some(7u64)
+    assert !is_aggregate_node(real_ellipsis) && real_ellipsis.can_reveal
+    assert aggregate_item_count("… 12 smaller items") == .Some(12u64)
+    assert aggregate_item_count("Library") is .None
+}
+
+// ============================================================================
+// 8. TOCTOU Identity Revalidation, Root Escape, and MapSnapshotStore Eviction
+// ============================================================================
+
+test "resolve_map_node_verified rejects TOCTOU inode swaps, symlinks, root escapes, and evicts old snapshots" {
+    provide { deslop_platform.MockPlatform } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_dir("/outside", 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/cache.bin", 1024u64, 4096u64)
+
+        let rule_index = deslop_rules.exact_rule_index_with_key(
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            TEST_NOW_SECS,
+            test_sip_key(),
+        )
+        let cancel = std.sync.Atomic.new<bool>(false)
+        let bundle = create_map_snapshot_deterministic(
+            TEST_HOME,
+            TEST_HOME,
+            rule_index,
+            .Macos,
+            MapScanOptions { max_depth: 2u64, min_size: 0u64, max_children_per_dir: 64u64 },
+            "snap-toctou",
+            1797712500u64,
+            cancel,
+            |_p| {},
+        )?
+
+        let .Some(cache_node) = find_child_by_name(bundle.snapshot.root, "cache.bin") else {
+            assert false
+            return
+        }
+        let store = MapSnapshotStore.with_capacity(2u64)
+        let snap = store.insert_bundle(move bundle)
+
+        assert store.resolve_node(snap.id, cache_node.id, .Macos)? == "$TEST_HOME/cache.bin"
+        assert (try store.resolve_node(snap.id, "renderer-path", .Macos))
+            is .Err(MapError.NodeNotFound { .. })
+
+        // Simulate TOCTOU inode swap at the same path -> `resolve_node` must reject!
+        deslop_platform.MockFsCtrl.swap_identity("$TEST_HOME/cache.bin", 1u64, 999_999u64)
+        assert (try store.resolve_node(snap.id, cache_node.id, .Macos))
+            is .Err(MapError.IdentityChanged { .. })
+
+        // Manually crafted index entries targeting outside root or a symlink must be rejected.
+        deslop_platform.MockFsCtrl.add_symlink("$TEST_HOME/escape_link", "/outside")
+        let outside_stat = deslop_model.PlatformFs.lstat("/outside")?
+        let forged_nodes: Map<str, MapNodeRecord> = Map.new()
+        forged_nodes.insert(
+            "escaped",
+            MapNodeRecord { canonical_path: "/outside", identity: outside_stat.identity },
+        )
+        forged_nodes.insert(
+            "symlink",
+            MapNodeRecord {
+                canonical_path: "$TEST_HOME/escape_link",
+                identity: outside_stat.identity,
+            },
+        )
+        let forged = MapSnapshotIndex {
+            snapshot_id: "forged",
+            root_path: TEST_HOME,
+            nodes: move forged_nodes,
+            seq: 0u64,
+        }
+        assert (try resolve_map_node_verified(forged, "escaped", .Macos))
+            is .Err(MapError.RootEscaped { .. })
+        assert (try resolve_map_node_verified(forged, "symlink", .Macos))
+            is .Err(MapError.IsSymlink { .. })
+
+        // Eviction: capacity is 2; inserting 2 more snapshots evicts `snap-toctou`.
+        store.insert(MapSnapshotIndex {
+            snapshot_id: "snap-2",
+            root_path: TEST_HOME,
+            nodes: Map.new(),
+            seq: 0u64,
+        })
+        store.insert(MapSnapshotIndex {
+            snapshot_id: "snap-3",
+            root_path: TEST_HOME,
+            nodes: Map.new(),
+            seq: 0u64,
+        })
+        assert store.len() == 2u64
+        assert !store.contains("snap-toctou")
+        assert store.contains("snap-2")
+        assert store.contains("snap-3")
+    }
+}
+
+// ============================================================================
+// 9. Pure Squarified Treemap Layout Geometry (`treemap.blood`)
+// ============================================================================
+
+test "squarify_sizes matches treemap-layout.test.mjs proportionality, bounds, and non-overlap" {
+    let sizes: Vec<u64> = [1u64, 61u64, 3u64, 21u64, 14u64]
+    let rects = squarify_sizes(sizes.view_of(), 928.0, 396.0)
+    assert rects.len() == 5u64
+    // Deterministic descending order by size.
+    assert rects[0u64].size == 61u64
+    assert rects[1u64].size == 21u64
+    assert rects[2u64].size == 14u64
+    assert rects[3u64].size == 3u64
+    assert rects[4u64].size == 1u64
+
+    let eps = 1e-8
+    for i in 0u64..rects.len() {
+        let r = rects[i]
+        assert std.f64.is_finite(r.x) && std.f64.is_finite(r.y)
+        assert std.f64.is_finite(r.w) && std.f64.is_finite(r.h)
+        let ratio = (r.w * r.h) / (928.0 * 396.0)
+        let expected_share = r.size.to_f64() / 100.0
+        assert std.f64.abs(ratio - expected_share) < eps
+        assert std.f64.abs(r.share - expected_share) < eps
+        assert r.x >= 0.0 && r.y >= 0.0
+        assert r.x + r.w <= 928.0 + eps && r.y + r.h <= 396.0 + eps
+        for j in (i + 1u64)..rects.len() {
+            let o = rects[j]
+            let overlap_w = std.f64.min(r.x + r.w, o.x + o.w) - std.f64.max(r.x, o.x)
+            let overlap_h = std.f64.min(r.y + r.h, o.y + o.h) - std.f64.max(r.y, o.y)
+            assert overlap_w <= eps || overlap_h <= eps
+        }
+    }
+    // Original input slice is never mutated.
+    assert sizes[0u64] == 1u64 && sizes[1u64] == 61u64
+}
+
+test "layout_treemap_f64 Figma gutters and invalid/empty inputs match treemap-layout.test.mjs" {
+    let viewports: Vec<(f64, f64)> = [
+        (1.0, 1.0),
+        (56.0, 40.0),
+        (808.0, 316.0),
+        (928.0, 396.0),
+        (1600.0, 900.0),
+    ]
+    let sample: Vec<f64> = [1000.0, 300.0, 150.0, 0.001]
+    for vp in viewports {
+        let (w, h) = vp
+        let rects = layout_treemap_f64(sample.view_of(), w, h, 4.0)
+        for r in rects {
+            assert std.f64.is_finite(r.x) && std.f64.is_finite(r.y)
+            assert std.f64.is_finite(r.w) && std.f64.is_finite(r.h)
+            assert r.w > 0.0 && r.h > 0.0
+            assert r.x >= 0.0 && r.y >= 0.0
+            assert r.x + r.w <= w + 1e-8 && r.y + r.h <= h + 1e-8
+        }
+    }
+
+    let empty_u64: Vec<u64> = []
+    assert layout_treemap_sizes(empty_u64.view_of(), 100.0, 100.0, 4.0).is_empty()
+    let bad_f64: Vec<f64> = [0.0, -1.0, std.f64.NAN, std.f64.INFINITY]
+    assert layout_treemap_f64(bad_f64.view_of(), 100.0, 100.0, 4.0).is_empty()
+    let one: Vec<u64> = [20u64]
+    assert layout_treemap_sizes(one.view_of(), 0.0, 100.0, 4.0).is_empty()
+    assert layout_treemap_sizes(one.view_of(), 100.0, 0.0, 4.0).is_empty()
+    assert layout_treemap_sizes(one.view_of(), -10.0, 100.0, 4.0).is_empty()
+    assert layout_treemap_sizes(one.view_of(), std.f64.NAN, 100.0, 4.0).is_empty()
+
+    // Single positive item fills the full viewport cleanly.
+    let single = squarify_sizes(one.view_of(), 640.0, 360.0)
+    assert single.len() == 1u64
+    assert single[0u64].x == 0.0 && single[0u64].y == 0.0
+    assert std.f64.abs(single[0u64].w - 640.0) < 1e-9
+    assert std.f64.abs(single[0u64].h - 360.0) < 1e-9
+    assert std.f64.abs(single[0u64].share - 1.0) < 1e-9
+}
+
+test "treemap handles 1000 items, narrow strips, and MapNode metadata with zero-alloc hit testing" {
+    // 1000 items with mixed heavy-tail + small sizes.
+    let many: Vec<u64> = Vec.with_capacity<u64>(1_000u64)
+    for i in 1u64..=1_000u64 {
+        let sz = if i <= 5u64 { i * 1_000_000u64 } else { (1_001u64 - i) * 100u64 }
+        many.push(sz)
+    }
+    let rects_1000 = squarify_sizes(many.view_of(), 1024.0, 600.0)
+    assert rects_1000.len() == 1_000u64
+    let area_sum: f64 = 0.0
+    let prev_size: u64 = std.u64.MAX
+    for r in rects_1000 {
+        assert std.f64.is_finite(r.x) && std.f64.is_finite(r.y)
+        assert std.f64.is_finite(r.w) && std.f64.is_finite(r.h)
+        assert r.x >= 0.0 && r.y >= 0.0 && r.w >= 0.0 && r.h >= 0.0
+        assert r.x + r.w <= 1024.0 + 1e-8 && r.y + r.h <= 600.0 + 1e-8
+        assert r.size <= prev_size
+        prev_size = r.size
+        area_sum += r.w * r.h
+    }
+    assert std.f64.abs(area_sum - 1024.0 * 600.0) < 1e-3
+
+    // Ultra-narrow vertical and horizontal strips (`10 x 1000` and `1000 x 10`).
+    let strip_sizes: Vec<u64> = [500u64, 300u64, 150u64, 49u64, 1u64]
+    let tall = squarify_sizes(strip_sizes.view_of(), 10.0, 1000.0)
+    let wide = squarify_sizes(strip_sizes.view_of(), 1000.0, 10.0)
+    assert tall.len() == 5u64 && wide.len() == 5u64
+    let tall_area: f64 = 0.0
+    let wide_area: f64 = 0.0
+    for r in tall {
+        assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 10.0 + 1e-8 && r.y + r.h <= 1000.0 + 1e-8
+        tall_area += r.w * r.h
+    }
+    for r in wide {
+        assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 1000.0 + 1e-8 && r.y + r.h <= 10.0 + 1e-8
+        wide_area += r.w * r.h
+    }
+    assert std.f64.abs(tall_area - 10_000.0) < 1e-6
+    assert std.f64.abs(wide_area - 10_000.0) < 1e-6
+
+    // `layout_treemap_nodes` preserves `MapNode` metadata and `hit_test_treemap` hits every tile.
+    let nodes: Vec<deslop_model.MapNode> = [
+        deslop_model.MapNode {
+            id: "n1",
+            name: "uv",
+            path: "$TEST_HOME/.cache/uv",
+            size: 600u64,
+            is_dir: true,
+            can_reveal: true,
+            cleanup_rule_id: .Some("pkg"),
+        },
+        deslop_model.MapNode {
+            id: "n2",
+            name: "… 4 smaller items",
+            path: TEST_HOME,
+            size: 400u64,
+            is_dir: true,
+            can_reveal: false,
+            is_aggregate: true,
+            aggregate_count: .Some(4u64),
+        },
+    ]
+    let laid = layout_treemap_nodes(nodes.view_of(), 500.0, 300.0, 4.0)
+    assert laid.len() == 2u64
+    assert laid[0u64].id == "n1" && laid[0u64].cleanup_rule_id == .Some("pkg")
+    assert laid[1u64].id == "n2" && laid[1u64].is_aggregate && laid[1u64].aggregate_count == .Some(4u64)
+
+    let cx0 = laid[0u64].x + laid[0u64].w * 0.5
+    let cy0 = laid[0u64].y + laid[0u64].h * 0.5
+    let cx1 = laid[1u64].x + laid[1u64].w * 0.5
+    let cy1 = laid[1u64].y + laid[1u64].h * 0.5
+    assert hit_test_treemap(laid.view_of(), cx0, cy0) == .Some(0u64)
+    assert hit_test_treemap(laid.view_of(), cx1, cy1) == .Some(1u64)
+    assert hit_test_treemap(laid.view_of(), -1.0, -1.0) is .None
+}
+
+test "create_map_snapshot_with_options runs end-to-end with PoolTasks, ExactRuleIndex, and unique IDs" {
+    provide {
+        deslop_platform.MockPlatform,
+        std.tasks.PoolTasks,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        RecordingProgressSink,
+    } {
+        deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/.cache/uv/a.whl", 4_096u64, 8_192u64)
+        deslop_platform.MockFsCtrl.add_file_sized("$TEST_HOME/Projects/app/out.bin", 4_096u64, 16_384u64)
+
+        let cancel1 = std.sync.Atomic.new<bool>(false)
+        let b1 = create_map_snapshot_with_options(
+            "~",
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            MapScanOptions { max_depth: 4u64, min_size: 0u64, max_children_per_dir: 64u64 },
+            cancel1,
+        )?
+        let cancel2 = std.sync.Atomic.new<bool>(false)
+        let b2 = create_map_snapshot_with_options(
+            TEST_HOME,
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            MapScanOptions { max_depth: 4u64, min_size: 0u64, max_children_per_dir: 64u64 },
+            cancel2,
+        )?
+
+        assert b1.snapshot.id.starts_with("map-snapshot-scan-")
+        assert b2.snapshot.id.starts_with("map-snapshot-scan-")
+        assert b1.snapshot.id != b2.snapshot.id
+        assert b1.snapshot.root.size == 24_576u64
+        assert b2.snapshot.root.size == 24_576u64
+        let .Some(dot_cache) = find_child_by_name(b1.snapshot.root, ".cache") else {
+            assert false
+            return
+        }
+        let .Some(uv) = find_child_by_name(dot_cache, "uv") else {
+            assert false
+            return
+        }
+        assert uv.cleanup_rule_id == .Some("pkg")
+        assert !ProgressRecorderCtrl.recorded().is_empty()
+
+        // Also test parallel cancellation with `partial_on_cancel: true` and `false` across
+        // multiple top-level directories.
+        let pre_cancelled = std.sync.Atomic.new<bool>(true)
+        assert (try create_map_snapshot_with_options(
+            TEST_HOME,
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            MapScanOptions.default(),
+            pre_cancelled,
+        )) is .Err(MapError.Cancelled)
+
+        let par_partial = create_map_snapshot_with_options(
+            TEST_HOME,
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Macos,
+            MapScanOptions { max_depth: 2u64, min_size: 0u64, max_children_per_dir: 64u64, partial_on_cancel: true },
+            pre_cancelled,
+        )?
+        assert par_partial.snapshot.is_partial
+        assert par_partial.snapshot.skipped_nodes >= 1u64
+
+        // Test `squarify_items` / `layout_treemap_items` / `hit_test_boxes`.
+        let items: Vec<TreemapItem> = [
+            TreemapItem { id: "big", size: 750u64 },
+            TreemapItem { id: "small", size: 250u64 },
+        ]
+        let sq = squarify_items(items.view_of(), 400.0, 200.0)
+        assert sq.len() == 2u64 && sq[0u64].id == "big" && sq[1u64].id == "small"
+        let gapped = layout_treemap_items(items.view_of(), 400.0, 200.0, 4.0)
+        assert gapped.len() == 2u64 && gapped[0u64].w > 0.0 && gapped[1u64].w > 0.0
+        let raw_boxes = squarify_sizes([750u64, 250u64], 400.0, 200.0)
+        assert hit_test_boxes(raw_boxes.view_of(), 10.0, 10.0) == .Some(0u64)
+        assert hit_test_boxes(raw_boxes.view_of(), 999.0, 999.0) is .None
+    }
+}

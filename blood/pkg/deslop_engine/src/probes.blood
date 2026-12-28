@@ -1,0 +1,1209 @@
+/// Process, Chromium/Electron `SingletonLock`, and SQLite open-file safety probes with
+/// per-pass caching (100% parity with Rust safety probes in `app/src-tauri/src/lib.rs`).
+namespace deslop_engine
+
+/// Result of a live owner, profile-lock, or SQLite open-file safety probe.
+/// Probe failures always return `.Unknown` (fail-closed) and never `.Idle`.
+@derive(Eq, Show)
+pub enum ProbeState {
+    Idle,
+    Busy { pub holders: Vec<str> },
+    Unknown { pub reason_code: deslop_model.AdmissionReasonCode, pub detail: str },
+}
+
+/// Literal process-matching predicate (never regex; generic runtimes like `node`/`python`/`ruby`
+/// are deliberately excluded to avoid false blocks).
+@derive(Eq, Show)
+pub enum OwnerMatcher {
+    ExactName { pub name: str },
+    PathContains { pub fragment: str },
+    NamePrefix { pub prefix: str },
+}
+
+/// Parsed state of a Chromium/Electron `SingletonLock` symlink.
+@derive(Eq, Show)
+pub enum SingletonLock {
+    Absent,
+    Target { pub host: str, pub pid: u32 },
+    Unreadable { pub detail: str },
+}
+
+/// Parsed output of `/usr/sbin/lsof -Fpc`.
+@derive(Eq, Show)
+pub struct LsofHolders {
+    pub holders: Vec<str>,
+    pub saw_any_entry: bool,
+}
+
+/// Result of bounded SQLite family discovery (`<= 2` depth) inside a candidate directory.
+@derive(Eq, Show)
+pub enum SqliteDiscovery {
+    Complete { pub families: Vec<Vec<str>> },
+    Incomplete { pub detail: str },
+}
+
+/// Per-pass probe cache shared across all candidates during a single Preflight or Clean pass
+/// so `/bin/ps` is captured once instead of once per candidate.
+pub struct ProbeCache {
+    priv snapshot: Option<Result<Vec<deslop_model.ProcessEntry>, (deslop_model.AdmissionReasonCode, str)>>,
+    priv owners: Map<str, ProbeState>,
+    priv locks: Map<str, ProbeState>,
+    pub local_hostname: Option<str>,
+}
+
+/// Creates a fresh empty `ProbeCache`.
+pub fn ProbeCache.new(local_hostname: Option<str>) -> ProbeCache {
+    ProbeCache {
+        snapshot: .None,
+        owners: Map.new(),
+        locks: Map.new(),
+        local_hostname: local_hostname.clone(),
+    }
+}
+
+/// Clears cached process snapshots, owner verdicts, and lock states before final revalidation.
+pub fn ProbeCache.invalidate(mut cache: ProbeCache) {
+    cache.snapshot = .None
+    cache.owners.clear()
+    cache.locks.clear()
+}
+
+/// Read-only OS indexers and backup daemons ignored when checking SQLite caches after the owning
+/// application itself has already been verified idle.
+pub fn ignored_sqlite_indexers() -> Vec<str> {
+    [
+        "mds",
+        "mds_stores",
+        "mdworker",
+        "mdworker_shared",
+        "backupd",
+        "backupd-helper",
+        "fseventsd",
+        "revisiond",
+        "fileproviderd",
+    ]
+}
+
+/// Returns whether `name` is an ignored read-only OS indexer/backup daemon.
+pub fn is_ignored_sqlite_indexer(name: str) -> bool {
+    for ignored in ignored_sqlite_indexers() {
+        if ignored == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds the exact `/usr/sbin/lsof` argument prefix for SQLite open-file checks:
+/// `-n -P` (skip DNS/service lookups), `-a` (AND `-u <uid>` with paths), `+c 0` (prevent
+/// 9-char command-name truncation), `-w` (suppress mount warnings), `-Fpc` (machine-readable).
+pub fn lsof_sqlite_args(uid: u32) -> Vec<str> {
+    ["-n", "-P", "-a", "+c", "0", "-u", "$uid", "-w", "-Fpc", "--"]
+}
+
+/// Returns exact literal process matchers for `owner` (1:1 parity with Rust
+/// `process_matchers_for_owner`). Generic runtimes (`node`, `python`, `ruby`) and standalone
+/// `Google Chrome for Testing` are deliberately absent.
+pub fn process_matchers_for_owner(owner: str) -> Vec<OwnerMatcher> {
+    match owner {
+        "Cursor" => [
+            .ExactName { name: "Cursor" },
+            .ExactName { name: "Cursor Helper" },
+            .ExactName { name: "Cursor Helper (Renderer)" },
+            .ExactName { name: "Cursor Helper (GPU)" },
+            .ExactName { name: "Cursor Helper (Plugin)" },
+        ],
+        "Code" => [
+            .ExactName { name: "Code" },
+            .ExactName { name: "Code Helper" },
+            .ExactName { name: "Code Helper (Renderer)" },
+            .ExactName { name: "Code Helper (GPU)" },
+            .ExactName { name: "Code Helper (Plugin)" },
+        ],
+        "Code - Insiders" => [
+            .ExactName { name: "Code - Insiders" },
+            .ExactName { name: "Code - Insiders Helper" },
+            .ExactName { name: "Code - Insiders Helper (Renderer)" },
+            .ExactName { name: "Code - Insiders Helper (GPU)" },
+        ],
+        "Windsurf" => [
+            .ExactName { name: "Windsurf" },
+            .ExactName { name: "Windsurf Helper" },
+            .ExactName { name: "Windsurf Helper (Renderer)" },
+            .ExactName { name: "Windsurf Helper (GPU)" },
+        ],
+        "Antigravity" => [
+            .ExactName { name: "Antigravity" },
+            .ExactName { name: "Antigravity Helper" },
+            .ExactName { name: "Antigravity Helper (Renderer)" },
+            .ExactName { name: "Antigravity Helper (GPU)" },
+        ],
+        "Zed" => [.ExactName { name: "zed" }, .ExactName { name: "Zed" }],
+        "Slack" => [
+            .ExactName { name: "Slack" },
+            .ExactName { name: "Slack Helper" },
+            .ExactName { name: "Slack Helper (Renderer)" },
+            .ExactName { name: "Slack Helper (GPU)" },
+        ],
+        "Figma" => [
+            .ExactName { name: "Figma" },
+            .ExactName { name: "Figma Helper" },
+            .ExactName { name: "Figma Helper (Renderer)" },
+            .ExactName { name: "Figma Helper (GPU)" },
+        ],
+        "Dia" => [
+            .ExactName { name: "Dia" },
+            .PathContains { fragment: "/Dia.app/Contents/" },
+        ],
+        "Arc" => [
+            .ExactName { name: "Arc" },
+            .ExactName { name: "Arc Helper" },
+            .ExactName { name: "Arc Helper (Renderer)" },
+            .ExactName { name: "Arc Helper (GPU)" },
+            .PathContains { fragment: "/Arc.app/Contents/" },
+        ],
+        "Claude Desktop" => [
+            .ExactName { name: "Claude" },
+            .ExactName { name: "Claude Helper" },
+            .ExactName { name: "Claude Helper (Renderer)" },
+            .ExactName { name: "Claude Helper (GPU)" },
+            .PathContains { fragment: "/Claude.app/Contents/" },
+        ],
+        "Claude Code" => [.ExactName { name: "claude" }],
+        "Codex Desktop" => [
+            .ExactName { name: "Codex" },
+            .ExactName { name: "Codex Helper" },
+            .ExactName { name: "Codex Helper (Renderer)" },
+            .ExactName { name: "Codex Helper (GPU)" },
+            .PathContains { fragment: "/Codex.app/Contents/" },
+        ],
+        "Codex CLI" => [.ExactName { name: "codex" }],
+        "ChatGPT" => [
+            .ExactName { name: "ChatGPT" },
+            .ExactName { name: "ChatGPT Helper" },
+        ],
+        "Lark" => [
+            .ExactName { name: "Lark" },
+            .ExactName { name: "Lark Helper" },
+            .ExactName { name: "Lark Helper (Renderer)" },
+        ],
+        "Xcode" => [
+            .ExactName { name: "Xcode" },
+            .ExactName { name: "xcodebuild" },
+            .ExactName { name: "xctest" },
+            .ExactName { name: "XCTRunner" },
+            .ExactName { name: "XCBBuildService" },
+            .ExactName { name: "swift-frontend" },
+        ],
+        "CoreSimulator" => [
+            .ExactName { name: "Simulator" },
+            .ExactName { name: "CoreSimulatorService" },
+            .ExactName { name: "simctl" },
+        ],
+        "Xcode DeviceSupport" => [
+            .ExactName { name: "Xcode" },
+            .ExactName { name: "devicectl" },
+        ],
+        "Discord" => [
+            .ExactName { name: "Discord" },
+            .ExactName { name: "Discord Helper" },
+            .ExactName { name: "Discord Helper (Renderer)" },
+            .ExactName { name: "Discord Helper (GPU)" },
+        ],
+        "Zoom" => [.ExactName { name: "zoom.us" }],
+        "Telegram" => [
+            .ExactName { name: "Telegram" },
+            .ExactName { name: "Telegram Desktop" },
+        ],
+        "Notion" => [
+            .ExactName { name: "Notion" },
+            .ExactName { name: "Notion Helper" },
+            .ExactName { name: "Notion Helper (Renderer)" },
+            .ExactName { name: "Notion Helper (GPU)" },
+        ],
+        "Obsidian" => [
+            .ExactName { name: "Obsidian" },
+            .ExactName { name: "Obsidian Helper" },
+            .ExactName { name: "Obsidian Helper (Renderer)" },
+            .ExactName { name: "Obsidian Helper (GPU)" },
+        ],
+        "Spotify" => [
+            .ExactName { name: "Spotify" },
+            .ExactName { name: "Spotify Helper" },
+            .ExactName { name: "Spotify Helper (Renderer)" },
+            .ExactName { name: "Spotify Helper (GPU)" },
+        ],
+        "Linear" => [
+            .ExactName { name: "Linear" },
+            .ExactName { name: "Linear Helper" },
+            .ExactName { name: "Linear Helper (Renderer)" },
+            .ExactName { name: "Linear Helper (GPU)" },
+        ],
+        "Raycast" => [.ExactName { name: "Raycast" }],
+        "Steam" => [
+            .ExactName { name: "steam_osx" },
+            .ExactName { name: "Steam Helper" },
+        ],
+        "Microsoft Teams" => [
+            .ExactName { name: "MSTeams" },
+            .ExactName { name: "Microsoft Teams" },
+        ],
+        "Adobe" => [
+            .NamePrefix { prefix: "Adobe " },
+            .PathContains { fragment: "/Adobe " },
+        ],
+        "Dropbox" => [.ExactName { name: "Dropbox" }],
+        "Google Drive" => [.ExactName { name: "Google Drive" }],
+        "OneDrive" => [.ExactName { name: "OneDrive" }],
+        "Google Chrome" => [
+            .ExactName { name: "Google Chrome" },
+            .ExactName { name: "Google Chrome Helper" },
+            .ExactName { name: "Google Chrome Helper (Renderer)" },
+            .ExactName { name: "Google Chrome Helper (GPU)" },
+        ],
+        "Google Chrome Beta" => [
+            .ExactName { name: "Google Chrome Beta" },
+            .ExactName { name: "Google Chrome Beta Helper" },
+            .PathContains { fragment: "/Google Chrome Beta.app/Contents/" },
+        ],
+        "Google Chrome Canary" => [
+            .ExactName { name: "Google Chrome Canary" },
+            .ExactName { name: "Google Chrome Canary Helper" },
+            .PathContains { fragment: "/Google Chrome Canary.app/Contents/" },
+        ],
+        "Google Chrome Dev" => [
+            .ExactName { name: "Google Chrome Dev" },
+            .ExactName { name: "Google Chrome Dev Helper" },
+            .PathContains { fragment: "/Google Chrome Dev.app/Contents/" },
+        ],
+        "Brave Browser" => [
+            .ExactName { name: "Brave Browser" },
+            .ExactName { name: "Brave Browser Helper" },
+            .ExactName { name: "Brave Browser Helper (Renderer)" },
+            .ExactName { name: "Brave Browser Helper (GPU)" },
+        ],
+        "Brave Browser Beta" => [
+            .ExactName { name: "Brave Browser Beta" },
+            .PathContains { fragment: "/Brave Browser Beta.app/Contents/" },
+        ],
+        "Brave Browser Nightly" => [
+            .ExactName { name: "Brave Browser Nightly" },
+            .PathContains { fragment: "/Brave Browser Nightly.app/Contents/" },
+        ],
+        "Microsoft Edge" => [
+            .ExactName { name: "Microsoft Edge" },
+            .ExactName { name: "Microsoft Edge Helper" },
+            .ExactName { name: "Microsoft Edge Helper (Renderer)" },
+            .ExactName { name: "Microsoft Edge Helper (GPU)" },
+        ],
+        "Microsoft Edge Beta" => [
+            .ExactName { name: "Microsoft Edge Beta" },
+            .PathContains { fragment: "/Microsoft Edge Beta.app/Contents/" },
+        ],
+        "Microsoft Edge Canary" => [
+            .ExactName { name: "Microsoft Edge Canary" },
+            .PathContains { fragment: "/Microsoft Edge Canary.app/Contents/" },
+        ],
+        "Microsoft Edge Dev" => [
+            .ExactName { name: "Microsoft Edge Dev" },
+            .PathContains { fragment: "/Microsoft Edge Dev.app/Contents/" },
+        ],
+        "Chromium" => [
+            .ExactName { name: "Chromium" },
+            .ExactName { name: "Chromium Helper" },
+        ],
+        "Vivaldi" => [
+            .ExactName { name: "Vivaldi" },
+            .ExactName { name: "Vivaldi Helper" },
+        ],
+        "Opera" => [
+            .ExactName { name: "Opera" },
+            .ExactName { name: "Opera Helper" },
+            .PathContains { fragment: "/Opera.app/Contents/" },
+        ],
+        "Firefox" => [
+            .ExactName { name: "firefox" },
+            .PathContains { fragment: "/Firefox.app/Contents/" },
+        ],
+        "Zen" => [
+            .ExactName { name: "zen" },
+            .ExactName { name: "Zen" },
+            .PathContains { fragment: "/Zen.app/Contents/" },
+            .PathContains { fragment: "/Zen Browser.app/Contents/" },
+        ],
+        "Orion" => [.ExactName { name: "Orion" }],
+        "Safari" => [
+            .ExactName { name: "Safari" },
+            .PathContains { fragment: "/Safari.app/Contents/" },
+        ],
+        "JetBrains" => [
+            .ExactName { name: "idea" },
+            .ExactName { name: "pycharm" },
+            .ExactName { name: "webstorm" },
+            .ExactName { name: "goland" },
+            .ExactName { name: "clion" },
+            .ExactName { name: "rustrover" },
+            .ExactName { name: "rubymine" },
+            .ExactName { name: "phpstorm" },
+            .ExactName { name: "datagrip" },
+            .ExactName { name: "rider" },
+            .ExactName { name: "fleet" },
+            .ExactName { name: "jetbrains-toolbox" },
+        ],
+        "Playwright" => [
+            .ExactName { name: "playwright" },
+            .PathContains { fragment: "/ms-playwright/" },
+        ],
+        "TypeScript" => [
+            .ExactName { name: "tsc" },
+            .ExactName { name: "tsserver" },
+        ],
+        "node-gyp" => [.ExactName { name: "node-gyp" }],
+        "Vite" => [.ExactName { name: "vite" }],
+        "webpack" => [.ExactName { name: "webpack" }],
+        "ESLint" => [
+            .ExactName { name: "eslint" },
+            .ExactName { name: "eslint_d" },
+        ],
+        "Prettier" => [.ExactName { name: "prettier" }],
+        "Turborepo" => [.ExactName { name: "turbo" }],
+        "Parcel" => [.ExactName { name: "parcel" }],
+        "Ruff" => [.ExactName { name: "ruff" }],
+        "mypy" => [
+            .ExactName { name: "mypy" },
+            .ExactName { name: "dmypy" },
+        ],
+        "Yarn" => [.ExactName { name: "yarn" }],
+        "Cargo" => [
+            .ExactName { name: "cargo" },
+            .ExactName { name: "rustc" },
+        ],
+        "Rustup" => [.ExactName { name: "rustup" }],
+        "Go" => [.ExactName { name: "go" }],
+        "CocoaPods" => [.ExactName { name: "pod" }],
+        "Poetry" => [.ExactName { name: "poetry" }],
+        "SwiftPM" => [
+            .ExactName { name: "swift-package" },
+            .ExactName { name: "swift-build" },
+        ],
+        "Gradle" => [.ExactName { name: "gradle" }],
+        "Android SDK" => [
+            .ExactName { name: "emulator" },
+            .ExactName { name: "studio" },
+        ],
+        "Android Studio" => [.ExactName { name: "studio" }],
+        "pnpm" => [.ExactName { name: "pnpm" }],
+        "npm" => [.ExactName { name: "npm" }],
+        "Bun" => [.ExactName { name: "bun" }],
+        "uv" => [.ExactName { name: "uv" }],
+        "pip" => [
+            .ExactName { name: "pip" },
+            .ExactName { name: "pip3" },
+        ],
+        "Homebrew" => [.ExactName { name: "brew" }],
+        "Hugging Face" => [
+            .ExactName { name: "huggingface-cli" },
+            .ExactName { name: "hf" },
+        ],
+        "Project Node build" => [
+            .ExactName { name: "pnpm" },
+            .ExactName { name: "npm" },
+            .ExactName { name: "npx" },
+            .ExactName { name: "yarn" },
+            .ExactName { name: "bun" },
+        ],
+        "Project Rust build" => [
+            .ExactName { name: "cargo" },
+            .ExactName { name: "rustc" },
+            .ExactName { name: "build-script-build" },
+        ],
+        _ => [],
+    }
+}
+
+priv fn has_bundle_segment(trimmed: str, segment: str) -> bool {
+    if trimmed.starts_with(segment) {
+        return true
+    }
+    let needle = "/$segment"
+    trimmed.contains(needle)
+}
+
+/// Returns true when a bundle-relative path (strictly the suffix after `.app/Contents/`) points
+/// to a macOS background app extension, XPC service, login item, Spotlight/QuickLook plugin,
+/// crash handler, or ShipIt updater that can stay running after the owning app has quit.
+pub fn is_background_bundle_service(relative: str) -> bool {
+    let start: u64 = 0u64
+    while start < relative.len() && relative.byte(start) == '/' {
+        start += 1u64
+    }
+    let trimmed: view str = relative[start..relative.len()]
+    let trimmed_str = trimmed.to_owned()
+    trimmed_str.contains(".appex/")
+        || trimmed_str.ends_with(".appex")
+        || has_bundle_segment(trimmed_str, "PlugIns/")
+        || has_bundle_segment(trimmed_str, "Extensions/")
+        || has_bundle_segment(trimmed_str, "XPCServices/")
+        || has_bundle_segment(trimmed_str, "Library/LoginItems/")
+        || has_bundle_segment(trimmed_str, "Library/Spotlight/")
+        || has_bundle_segment(trimmed_str, "Library/QuickLook/")
+        || trimmed_str.contains("crashpad_handler")
+        || trimmed_str.contains("ShipIt")
+}
+
+/// Evaluates whether a running process entry matches `owner` using default rules (no custom env).
+pub fn process_matches_owner(entry: deslop_model.ProcessEntry, owner: str) -> bool {
+    process_matches_owner_with_env(entry, owner, "/", deslop_rules.RuleEnv.empty())
+}
+
+/// Evaluates whether a running process entry matches `owner`, including custom
+/// `PLAYWRIGHT_BROWSERS_PATH` when `owner == "Playwright"`.
+pub fn process_matches_owner_with_env(
+    entry: deslop_model.ProcessEntry,
+    owner: str,
+    home: str,
+    env: deslop_rules.RuleEnv,
+) -> bool {
+    let matchers = process_matchers_for_owner(owner)
+    for matcher in matchers {
+        let matched = match matcher {
+            .ExactName { name } => entry.comm_name == name,
+            .PathContains { fragment } => {
+                let found: Option<u64> = try { .Some(entry.comm_path.find(fragment)?) } catch {
+                    NotFound => .None,
+                }
+                match found {
+                    .Some(pos) => {
+                        let after = pos + fragment.len()
+                        let suffix_view: view str = entry.comm_path[after..entry.comm_path.len()]
+                        let suffix = suffix_view.to_owned()
+                        !(fragment.contains(".app/Contents/")
+                            && is_background_bundle_service(suffix))
+                    },
+                    .None => false,
+                }
+            },
+            .NamePrefix { prefix } => entry.comm_name.starts_with(prefix),
+        }
+        if matched {
+            return true
+        }
+    }
+    if owner == "Playwright" {
+        if env.get("PLAYWRIGHT_BROWSERS_PATH") is .Some(raw) {
+            if raw != "0" {
+                if env.get_path("PLAYWRIGHT_BROWSERS_PATH", home, .Macos) is .Some(pw_root) {
+                    if deslop_rules.path_starts_with_for(entry.comm_path, pw_root, .Macos) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates `owner` liveness against a captured process snapshot for `euid`.
+pub fn owner_state_from_snapshot(
+    owner: str,
+    entries: [deslop_model.ProcessEntry],
+    euid: u32,
+) -> ProbeState {
+    owner_state_from_snapshot_with_env(owner, entries, euid, "/", deslop_rules.RuleEnv.empty())
+}
+
+/// Environment-aware variant of `owner_state_from_snapshot` (supports custom
+/// `PLAYWRIGHT_BROWSERS_PATH`).
+pub fn owner_state_from_snapshot_with_env(
+    owner: str,
+    entries: [deslop_model.ProcessEntry],
+    euid: u32,
+    home: str,
+    env: deslop_rules.RuleEnv,
+) -> ProbeState {
+    if process_matchers_for_owner(owner).is_empty() {
+        return .Idle
+    }
+    let seen: Set<str> = Set.new()
+    let busy: Vec<str> = []
+    for entry in entries {
+        if entry.uid == euid && process_matches_owner_with_env(entry, owner, home, env) {
+            if seen.insert(entry.comm_name.clone()) {
+                busy.push(entry.comm_name.clone())
+            }
+        }
+    }
+    if busy.is_empty() {
+        .Idle
+    } else {
+        busy.sort_by { a, b => a.cmp(b) }
+        .Busy { holders: busy }
+    }
+}
+
+priv fn normalize_host(value: str) -> str {
+    let lower = std.text.ascii_lower_str(value.trim())
+    try { lower.strip_suffix(".local")? } catch {
+        NotFound => lower,
+    }
+}
+
+/// Compares a `SingletonLock` hostname against the local machine hostname (case-insensitive,
+/// ignoring an optional `.local` mDNS suffix).
+pub fn hosts_match(lock_host: str, local_host: str) -> bool {
+    let a = normalize_host(lock_host)
+    let b = normalize_host(local_host)
+    !a.is_empty() && a == b
+}
+
+/// Parses a Chromium `SingletonLock` symlink target (`<hostname>-<pid>`), splitting on the
+/// final `-` because hostnames may contain dashes.
+pub fn parse_singleton_lock_host_and_pid(target: str) -> Option<(str, u32)> {
+    let dash_pos: u64 = try { std.text.rfind(target, "-")? } catch {
+        NotFound => return .None,
+    }
+    let host_view: view str = target[0u64..dash_pos]
+    let pid_view: view str = target[(dash_pos + 1u64)..target.len()]
+    let host = host_view.to_owned().trim()
+    if host.is_empty() {
+        return .None
+    }
+    let pid_str = pid_view.to_owned()
+    if pid_str.is_empty() {
+        return .None
+    }
+    let pid_u64 = try { std.num.parse_u64(pid_str)? } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if pid_u64 == 0u64 || pid_u64 > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some((host, pid_u64.to_u32()))
+}
+
+/// Returns Chromium/Electron profile directories whose `SingletonLock` proves a live instance
+/// of `owner`. When `candidate` lives inside one of them, only those enclosing directories are
+/// checked so unrelated sandbox installs are never consulted.
+pub fn singleton_lock_dirs(
+    owner: str,
+    candidate: str,
+    home: str,
+) -> Vec<str> needs { deslop_model.PlatformFs } {
+    let max_profile_dirs: u64 = 32u64
+    let support = deslop_rules.path_join(home, "Library/Application Support", .Macos)
+    let dirs: Vec<str> = match owner {
+        "Cursor" => [deslop_rules.path_join(support, "Cursor", .Macos)],
+        "Code" => [deslop_rules.path_join(support, "Code", .Macos)],
+        "Code - Insiders" => [deslop_rules.path_join(support, "Code - Insiders", .Macos)],
+        "Windsurf" => [deslop_rules.path_join(support, "Windsurf", .Macos)],
+        "Antigravity" => [deslop_rules.path_join(support, "Antigravity", .Macos)],
+        "Slack" => [
+            deslop_rules.path_join(support, "Slack", .Macos),
+            deslop_rules.path_join(
+                home,
+                "Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack",
+                .Macos,
+            ),
+        ],
+        "Figma" => [deslop_rules.path_join(support, "Figma", .Macos)],
+        "Dia" => [
+            deslop_rules.path_join(support, "Dia/User Data", .Macos),
+            deslop_rules.path_join(support, "Dia", .Macos),
+        ],
+        "Arc" => [
+            deslop_rules.path_join(support, "Arc/User Data", .Macos),
+            deslop_rules.path_join(support, "Arc", .Macos),
+        ],
+        "Claude Desktop" | "Claude" => [deslop_rules.path_join(support, "Claude", .Macos)],
+        "Codex Desktop" | "Codex" => [deslop_rules.path_join(support, "Codex", .Macos)],
+        "ChatGPT" => [
+            deslop_rules.path_join(support, "ChatGPT", .Macos),
+            deslop_rules.path_join(support, "com.openai.chat", .Macos),
+        ],
+        "Lark" => [
+            deslop_rules.path_join(support, "LarkInternational", .Macos),
+            deslop_rules.path_join(support, "Lark", .Macos),
+        ],
+        "Discord" => [deslop_rules.path_join(support, "discord", .Macos)],
+        "Notion" => [deslop_rules.path_join(support, "Notion", .Macos)],
+        "Obsidian" => [deslop_rules.path_join(support, "obsidian", .Macos)],
+        "Spotify" => [deslop_rules.path_join(support, "Spotify", .Macos)],
+        "Linear" => [deslop_rules.path_join(support, "Linear", .Macos)],
+        "Google Chrome" => [deslop_rules.path_join(support, "Google/Chrome", .Macos)],
+        "Google Chrome Beta" => [deslop_rules.path_join(support, "Google/Chrome Beta", .Macos)],
+        "Google Chrome Canary" => [deslop_rules.path_join(support, "Google/Chrome Canary", .Macos)],
+        "Google Chrome Dev" => [deslop_rules.path_join(support, "Google/Chrome Dev", .Macos)],
+        "Brave Browser" => [deslop_rules.path_join(support, "BraveSoftware/Brave-Browser", .Macos)],
+        "Brave Browser Beta" => [deslop_rules.path_join(support, "BraveSoftware/Brave-Browser-Beta", .Macos)],
+        "Brave Browser Nightly" => [deslop_rules.path_join(support, "BraveSoftware/Brave-Browser-Nightly", .Macos)],
+        "Microsoft Edge" => [deslop_rules.path_join(support, "Microsoft Edge", .Macos)],
+        "Microsoft Edge Beta" => [deslop_rules.path_join(support, "Microsoft Edge Beta", .Macos)],
+        "Microsoft Edge Canary" => [deslop_rules.path_join(support, "Microsoft Edge Canary", .Macos)],
+        "Microsoft Edge Dev" => [deslop_rules.path_join(support, "Microsoft Edge Dev", .Macos)],
+        "Chromium" => [deslop_rules.path_join(support, "Chromium", .Macos)],
+        "Vivaldi" => [deslop_rules.path_join(support, "Vivaldi", .Macos)],
+        "Opera" => [deslop_rules.path_join(support, "com.operasoftware.Opera", .Macos)],
+        _ => [],
+    }
+    if owner == "Figma" {
+        let profiles_dir = deslop_rules.path_join(support, "Figma/DesktopProfile", .Macos)
+        let listed = try { deslop_model.PlatformFs.list_dir(profiles_dir)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => [],
+        }
+        let count: u64 = 0u64
+        for item in listed {
+            if count >= max_profile_dirs {
+                break
+            }
+            if item.name.starts_with("v") && item.kind == .Dir {
+                dirs.push(deslop_rules.path_join(profiles_dir, item.name, .Macos))
+                count += 1u64
+            }
+        }
+    }
+    let related: Vec<str> = []
+    for dir in dirs {
+        if deslop_rules.path_starts_with_for(candidate, dir, .Macos) {
+            related.push(dir.clone())
+        }
+    }
+    if related.is_empty() {
+        dirs
+    } else {
+        related
+    }
+}
+
+/// Reads and parses `<dir>/SingletonLock` without following symlinks.
+pub fn read_singleton_lock(dir: str) -> SingletonLock needs { deslop_model.PlatformFs } {
+    let lock_path = deslop_rules.path_join(dir, "SingletonLock", .Macos)
+    let stat_res = try deslop_model.PlatformFs.lstat(lock_path)
+    match stat_res {
+        .Err(.NotFound { .. }) => .Absent,
+        .Err(err) => {
+            let msg = fs_error_detail(err)
+            .Unreadable { detail: "$lock_path could not be read: $msg" }
+        },
+        .Ok(_) => {
+            match try deslop_model.PlatformFs.read_link(lock_path) {
+                .Ok(target) => {
+                    match parse_singleton_lock_host_and_pid(target) {
+                        .Some((host, pid)) => .Target { host, pid },
+                        .None => .Unreadable {
+                            detail: "$lock_path does not name an owner process",
+                        },
+                    }
+                },
+                .Err(err) => {
+                    let msg = fs_error_detail(err)
+                    .Unreadable { detail: "$lock_path is not a readable lock: $msg" }
+                },
+            }
+        },
+    }
+}
+
+/// Detects the current machine's hostname via `/bin/hostname` (pure over `ProcessProbe`).
+pub fn detect_local_hostname() -> Option<str> needs { deslop_model.ProcessProbe } {
+    let empty_args: Vec<str> = []
+    let out = try {
+        deslop_model.ProcessProbe.run_command(
+            "/bin/hostname",
+            empty_args.view_of(),
+            EXTERNAL_PROBE_TIMEOUT_MS,
+            .None,
+        )?
+    } catch {
+        deslop_model.ProcessError.Unavailable { .. }
+        | deslop_model.ProcessError.Timeout { .. }
+        | deslop_model.ProcessError.Unsupported { .. }
+        | deslop_model.ProcessError.Failed { .. } => return .None,
+    }
+    if out.exit_code != 0i32 {
+        return .None
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn process_error_to_probe_unknown(
+    err: deslop_model.ProcessError,
+) -> (deslop_model.AdmissionReasonCode, str) {
+    match err {
+        .Timeout { program, .. } => (.ProcessProbeTimeout, "$program timed out"),
+        .Unsupported { detail } => (.ProcessProbeUnsupported, detail.clone()),
+        .Unavailable { detail } => (.ProcessProbeUnavailable, detail.clone()),
+        .Failed { detail, .. } => (.ProcessProbeUnavailable, detail.clone()),
+    }
+}
+
+/// Validates a parsed `SingletonLock` target (`host`, `pid`) against local hostname, effective
+/// UID, and live PID ownership via `ProcessProbe.lookup_pid`.
+pub fn evaluate_singleton_lock_target(
+    owner: str,
+    lock_host: str,
+    pid: u32,
+    local_host: Option<str>,
+    euid: u32,
+    home: str,
+    env: deslop_rules.RuleEnv,
+) -> ProbeState needs { deslop_model.ProcessProbe } {
+    if local_host is .Some(local) {
+        if !hosts_match(lock_host, local) {
+            return .Idle
+        }
+    }
+    let lookup_res = try deslop_model.ProcessProbe.lookup_pid(pid)
+    match lookup_res {
+        .Ok(.Some(entry)) => {
+            if entry.uid != euid {
+                return .Idle
+            }
+            let has_matchers = !process_matchers_for_owner(owner).is_empty()
+            let matches_owner = if has_matchers {
+                process_matches_owner_with_env(entry, owner, home, env)
+            } else {
+                std.text.ascii_lower_str(entry.comm_path)
+                    .contains(std.text.ascii_lower_str(owner))
+            }
+            if matches_owner {
+                .Busy { holders: ["$owner profile lock held by pid $pid"] }
+            } else {
+                .Idle
+            }
+        },
+        .Ok(.None) => .Idle,
+        .Err(err) => {
+            let (reason_code, detail) = process_error_to_probe_unknown(err)
+            .Unknown { reason_code, detail }
+        },
+    }
+}
+
+/// Evaluates `SingletonLock` liveness inside a single profile directory `dir`.
+pub fn singleton_lock_state_for_dir(
+    owner: str,
+    dir: str,
+    local_host: Option<str>,
+    euid: u32,
+    home: str,
+    env: deslop_rules.RuleEnv,
+) -> ProbeState needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } {
+    match read_singleton_lock(dir) {
+        .Absent => .Idle,
+        .Unreadable { detail } => .Unknown { reason_code: .LockUnreadable, detail },
+        .Target { host, pid } => {
+            evaluate_singleton_lock_target(owner, host, pid, local_host, euid, home, env)
+        },
+    }
+}
+
+/// Evaluates `SingletonLock` liveness across all matching profile directories for `owner`.
+pub fn system_singleton_lock_state(
+    owner: str,
+    candidate: str,
+    home: str,
+    env: deslop_rules.RuleEnv,
+    local_host: Option<str>,
+) -> ProbeState needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } {
+    let dirs = singleton_lock_dirs(owner, candidate, home)
+    let euid = deslop_model.ProcessProbe.current_uid()
+    let unknown: Option<(deslop_model.AdmissionReasonCode, str)> = .None
+    for dir in dirs {
+        match singleton_lock_state_for_dir(owner, dir, local_host, euid, home, env) {
+            .Busy { holders } => return .Busy { holders },
+            .Unknown { reason_code, detail } => {
+                unknown = .Some((reason_code, detail))
+            },
+            .Idle => {},
+        }
+    }
+    match unknown {
+        .Some((reason_code, detail)) => .Unknown { reason_code, detail },
+        .None => .Idle,
+    }
+}
+
+priv fn flush_lsof_entry(
+    pid: Option<str>,
+    cmd: Option<str>,
+    mut seen: Set<str>,
+    mut out: Vec<str>,
+) {
+    match cmd {
+        .Some(name) => {
+            if !is_ignored_sqlite_indexer(name) && seen.insert(name.clone()) {
+                out.push(name.clone())
+            }
+        },
+        .None => {
+            if pid is .Some(p) {
+                let label = "pid $p"
+                if seen.insert(label.clone()) {
+                    out.push(move label)
+                }
+            }
+        },
+    }
+}
+
+/// Parses `/usr/sbin/lsof -Fpc` stdout into deduplicated sorted holder process names (falling
+/// back to `pid <n>`), filtering out `ignored_sqlite_indexers()`.
+pub fn parse_lsof_holders(stdout: str) -> LsofHolders {
+    let seen: Set<str> = Set.new()
+    let holders: Vec<str> = []
+    let saw_any_entry = false
+    let current_pid: Option<str> = .None
+    let current_cmd: Option<str> = .None
+    for line in stdout.lines() {
+        if line.starts_with("p") && line.len() > 1u64 {
+            flush_lsof_entry(current_pid, current_cmd, mut seen, mut holders)
+            saw_any_entry = true
+            let pid_view: view str = line[1u64..line.len()]
+            current_pid = .Some(pid_view.to_owned())
+            current_cmd = .None
+        } else if line.starts_with("c") && line.len() > 1u64 {
+            saw_any_entry = true
+            let cmd_view: view str = line[1u64..line.len()]
+            current_cmd = .Some(cmd_view.to_owned())
+        }
+    }
+    flush_lsof_entry(current_pid, current_cmd, mut seen, mut holders)
+    holders.sort_by { a, b => a.cmp(b) }
+    LsofHolders { holders, saw_any_entry }
+}
+
+priv fn is_sqlite_base_name(lower: str) -> bool {
+    lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3")
+}
+
+priv fn sqlite_companion_base_path(path: str, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    let suffixes: [str; 3] = ["-wal", "-shm", "-journal"]
+    for suffix in suffixes {
+        if lower.ends_with(suffix) && name.len() > suffix.len() {
+            let base_name_view: view str = name[0u64..(name.len() - suffix.len())]
+            let base_lower = std.text.ascii_lower_str(base_name_view.to_owned())
+            if is_sqlite_base_name(base_lower) && path.len() > suffix.len() {
+                let base_path_view: view str = path[0u64..(path.len() - suffix.len())]
+                return .Some(base_path_view.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+/// Discovers SQLite database families (`.db` / `.sqlite` / `.sqlite3` plus `-wal`, `-shm`,
+/// `-journal` companions) at BFS depth `<= 2` below `candidate`, verifying family completeness.
+pub fn discover_sqlite_families(
+    candidate: str,
+) -> SqliteDiscovery needs { deslop_model.PlatformFs } {
+    let max_depth: u64 = 2u64
+    let max_entries: u64 = 2_048u64
+    let queue_paths: Vec<str> = [candidate.clone()]
+    let queue_depths: Vec<u64> = [0u64]
+    let head: u64 = 0u64
+    let visited: u64 = 0u64
+    let base_set: Set<str> = Set.new()
+    let bases: Vec<str> = []
+    let companion_bases: Vec<(str, str)> = []
+
+    while head < queue_paths.len() {
+        let current = queue_paths[head].clone()
+        let depth = queue_depths[head]
+        head += 1u64
+        visited += 1u64
+        if visited > max_entries {
+            break
+        }
+        let meta = try { deslop_model.PlatformFs.lstat(current)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => continue,
+        }
+        if meta.kind == .Symlink {
+            continue
+        }
+        if meta.kind == .Dir {
+            if depth >= max_depth {
+                continue
+            }
+            let entries = try { deslop_model.PlatformFs.list_dir(current)? } catch {
+                deslop_model.FsError.NotFound { .. }
+                | deslop_model.FsError.PermissionDenied { .. }
+                | deslop_model.FsError.IsSymlink { .. }
+                | deslop_model.FsError.NotEmpty { .. }
+                | deslop_model.FsError.StorageFull { .. }
+                | deslop_model.FsError.InvalidPath { .. }
+                | deslop_model.FsError.Io { .. } => continue,
+            }
+            let queued = queue_paths.len() - head
+            let used = visited + queued
+            let room = saturating_sub_u64(max_entries, used)
+            let pushed: u64 = 0u64
+            for item in entries {
+                if pushed >= room {
+                    break
+                }
+                queue_paths.push(deslop_rules.path_join(current, item.name, .Macos))
+                queue_depths.push(depth + 1u64)
+                pushed += 1u64
+            }
+            continue
+        }
+        let .Some(name) = deslop_rules.path_file_name(current, .Macos) else {
+            continue
+        }
+        let lower = std.text.ascii_lower_str(name)
+        if is_sqlite_base_name(lower) {
+            if base_set.insert(current.clone()) {
+                bases.push(current.clone())
+            }
+        } else if sqlite_companion_base_path(current, name) is .Some(expected_base) {
+            companion_bases.push((current.clone(), expected_base))
+        }
+    }
+
+    // Fail closed if an orphan `-wal`/`-shm`/`-journal` exists without its base DB file.
+    for pair in companion_bases {
+        let (comp_path, expected_base) = pair
+        if !base_set.contains(expected_base) {
+            return .Incomplete {
+                detail: "SQLite sidecar $comp_path is missing its base database $expected_base",
+            }
+        }
+    }
+
+    bases.sort_by { a, b => a.cmp(b) }
+    let families: Vec<Vec<str>> = []
+    let comp_suffixes: [str; 3] = ["-wal", "-shm", "-journal"]
+    for base in bases {
+        let family: Vec<str> = [base.clone()]
+        for suffix in comp_suffixes {
+            let companion = "$base$suffix"
+            let comp_res = try deslop_model.PlatformFs.lstat(companion)
+            match comp_res {
+                .Ok(m) => {
+                    if m.kind == .File {
+                        family.push(move companion)
+                    } else {
+                        return .Incomplete {
+                            detail: "SQLite sidecar $companion is not a regular file",
+                        }
+                    }
+                },
+                .Err(.NotFound { .. }) => {},
+                .Err(err) => {
+                    let msg = fs_error_detail(err)
+                    return .Incomplete {
+                        detail: "SQLite sidecar $companion could not be inspected: $msg",
+                    }
+                },
+            }
+        }
+        families.push(move family)
+    }
+    .Complete { families }
+}
+
+/// Returns complete SQLite families (or `[]` if none or incomplete) at depth `<= 2`.
+pub fn sqlite_families(candidate: str) -> Vec<Vec<str>> needs { deslop_model.PlatformFs } {
+    match discover_sqlite_families(candidate) {
+        .Complete { families } => families,
+        .Incomplete { .. } => [],
+    }
+}
+
+/// Runs chunked `/usr/sbin/lsof` open-file checks on every SQLite family near `candidate`.
+pub fn system_sqlite_state(
+    candidate: str,
+) -> ProbeState needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } {
+    let chunk_size: u64 = 256u64
+    let families = match discover_sqlite_families(candidate) {
+        .Complete { families } => families,
+        .Incomplete { detail } => {
+            return .Unknown { reason_code: .SqliteFamilyIncomplete, detail }
+        },
+    }
+    let files: Vec<str> = []
+    for fam in families {
+        for f in fam {
+            files.push(f.clone())
+        }
+    }
+    if files.is_empty() {
+        return .Idle
+    }
+    let uid = deslop_model.ProcessProbe.current_uid()
+    let prefix = lsof_sqlite_args(uid)
+    let seen_holders: Set<str> = Set.new()
+    let all_holders: Vec<str> = []
+    let saw_unparsed_busy = false
+
+    let offset: u64 = 0u64
+    while offset < files.len() {
+        let end = offset + chunk_size
+        let limit = if end < files.len() { end } else { files.len() }
+        let args: Vec<str> = Vec.with_capacity<str>(prefix.len() + (limit - offset))
+        for flag in prefix {
+            args.push(flag.clone())
+        }
+        for i in offset..limit {
+            args.push(files[i].clone())
+        }
+        let cmd_res = try deslop_model.ProcessProbe.run_command(
+            "/usr/sbin/lsof",
+            args.view_of(),
+            SQLITE_PROBE_TIMEOUT_MS,
+            .None,
+        )
+        match cmd_res {
+            .Ok(output) => {
+                let parsed = parse_lsof_holders(output.stdout)
+                for h in parsed.holders {
+                    if seen_holders.insert(h.clone()) {
+                        all_holders.push(h.clone())
+                    }
+                }
+                if output.exit_code == 0i32 && !parsed.saw_any_entry {
+                    saw_unparsed_busy = true
+                } else if output.exit_code != 0i32
+                    && output.exit_code != 1i32
+                    && all_holders.is_empty()
+                {
+                    return .Unknown {
+                        reason_code: .SqliteProbeUnavailable,
+                        detail: "open-file check for SQLite data in $candidate was incomplete",
+                    }
+                }
+            },
+            .Err(.Timeout { .. }) => {
+                return .Unknown {
+                    reason_code: .SqliteProbeTimeout,
+                    detail: "open-file check for SQLite data in $candidate timed out",
+                }
+            },
+            .Err(.Unavailable { .. })
+            | .Err(.Unsupported { .. })
+            | .Err(.Failed { .. }) => {
+                return .Unknown {
+                    reason_code: .SqliteProbeUnavailable,
+                    detail: "open-file check for SQLite data in $candidate is unavailable",
+                }
+            },
+        }
+        offset = limit
+    }
+
+    if !all_holders.is_empty() {
+        all_holders.sort_by { a, b => a.cmp(b) }
+        .Busy { holders: all_holders }
+    } else if saw_unparsed_busy {
+        .Busy { holders: ["SQLite database in $candidate"] }
+    } else {
+        .Idle
+    }
+}
+
+/// Captures or reuses the cached process snapshot for this `ProbeCache` pass.
+priv fn ProbeCache.snapshot_cloned(
+    mut cache: ProbeCache,
+) -> Result<Vec<deslop_model.ProcessEntry>, (deslop_model.AdmissionReasonCode, str)>
+    needs { deslop_model.ProcessProbe }
+{
+    if cache.snapshot is .Some(cached) {
+        return cached.clone()
+    }
+    let fresh = match try deslop_model.ProcessProbe.snapshot() {
+        .Ok(entries) => .Ok(entries),
+        .Err(err) => .Err(process_error_to_probe_unknown(err)),
+    }
+    cache.snapshot = .Some(fresh.clone())
+    fresh
+}
+
+/// Checks whether `owner` has any running process, caching both the `/bin/ps` snapshot and the
+/// per-owner verdict for the rest of the pass.
+pub fn ProbeCache.owner_state(
+    mut cache: ProbeCache,
+    owner: str,
+    home: str,
+    env: deslop_rules.RuleEnv,
+) -> ProbeState needs { deslop_model.ProcessProbe } {
+    if process_matchers_for_owner(owner).is_empty() {
+        return .Idle
+    }
+    if cache.owners.get_cloned(owner) is .Some(cached) {
+        return cached
+    }
+    let euid = deslop_model.ProcessProbe.current_uid()
+    let computed = match cache.snapshot_cloned() {
+        .Ok(entries) => {
+            owner_state_from_snapshot_with_env(owner, entries.view_of(), euid, home, env)
+        },
+        .Err((reason_code, detail)) => .Unknown { reason_code, detail },
+    }
+    cache.owners.insert(owner.clone(), computed.clone())
+    computed
+}
+
+/// Checks Chromium/Electron `SingletonLock` liveness for `owner`, caching per `(owner, dir)`
+/// within this pass and delegating liveness verification to `ProcessProbe.lookup_pid`.
+pub fn ProbeCache.singleton_lock_state(
+    mut cache: ProbeCache,
+    owner: str,
+    candidate: str,
+    home: str,
+    env: deslop_rules.RuleEnv,
+) -> ProbeState needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } {
+    let dirs = singleton_lock_dirs(owner, candidate, home)
+    let euid = deslop_model.ProcessProbe.current_uid()
+    let unknown: Option<(deslop_model.AdmissionReasonCode, str)> = .None
+    for dir in dirs {
+        let key = "$owner::$dir"
+        let dir_state = match cache.locks.get_cloned(key) {
+            .Some(cached) => cached,
+            .None => {
+                let computed = singleton_lock_state_for_dir(
+                    owner,
+                    dir,
+                    cache.local_hostname,
+                    euid,
+                    home,
+                    env,
+                )
+                cache.locks.insert(key, computed.clone())
+                computed
+            },
+        }
+        match dir_state {
+            .Busy { holders } => return .Busy { holders },
+            .Unknown { reason_code, detail } => {
+                unknown = .Some((reason_code, detail))
+            },
+            .Idle => {},
+        }
+    }
+    match unknown {
+        .Some((reason_code, detail)) => .Unknown { reason_code, detail },
+        .None => .Idle,
+    }
+}
+
+/// Runs the bounded SQLite open-file check for `candidate`.
+pub fn ProbeCache.sqlite_state(
+    _cache: ProbeCache,
+    candidate: str,
+) -> ProbeState needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } {
+    system_sqlite_state(candidate)
+}

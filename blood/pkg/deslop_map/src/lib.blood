@@ -1,0 +1,271 @@
+/// Parallel cancellable `O(N)` disk-map scanner, `map-snapshot.json` cache & revalidation,
+/// and pure squarified treemap layout geometry for Deslop.
+///
+/// Module layout (all in `namespace deslop_map`):
+/// - `lib.blood`: shared constants, `MapError`, `MapNodeRecord`, `MapSnapshotIndex`,
+///   `MapSnapshotBundle`, `MapSnapshotStore`, and collision-free snapshot ID generation
+/// - `scanner.blood`: `resolve_map_root`, `validated_map_folder`, `MapScanOptions`,
+///   `MapScanProgress`, `MapProgressSink`, parallel `PoolTasks` & deterministic sequential
+///   scanners, hardlink deduplication, cross-volume guard, `SF_DATALESS`, aggregation, and
+///   `O(N)` `ExactRuleIndex` tagging
+/// - `cache.blood`: `map_cache_path`, `save_cached_map_snapshot`, `revalidate_cached_map_node`,
+///   `load_cached_map_snapshot`, `resolve_map_node`, and `normalize_map_tree`
+/// - `treemap.blood`: pure (`caps: []`) squarified treemap layout geometry and zero-alloc hit-testing
+namespace deslop_map
+
+/// Default directory traversal depth matching the legacy Rust engine (`DEFAULT_MAP_DEPTH`).
+pub const DEFAULT_MAP_DEPTH: u64 = 5u64
+
+/// Hard upper bound on recursive tree depth (`MAX_MAP_DEPTH`); deeper subtrees are summed
+/// iteratively so deep fixtures can never overflow the stack.
+pub const MAX_MAP_DEPTH: u64 = 32u64
+
+/// Default minimum child byte threshold before folding into an aggregate node (20 MiB).
+pub const DEFAULT_MAP_MIN_SIZE: u64 = 20u64 * 1024u64 * 1024u64
+
+/// Default maximum visible children per directory (including any aggregate tail node), matching
+/// `ui.canvas.Ctx`'s 64-rectangle GPU cap (`128` triangles / `256` strokes).
+pub const DEFAULT_MAX_CHILDREN_PER_DIR: u64 = 64u64
+
+/// Maximum concurrent workers used for top-level subtree traversal.
+pub const MAX_MAP_WORKERS: u64 = 8u64
+
+/// Maximum accepted byte length of `map-snapshot.json` (16 MiB).
+pub const MAX_MAP_CACHE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Maximum number of live/cached map snapshots retained in `MapSnapshotStore`.
+pub const MAX_RETAINED_MAP_SNAPSHOTS: u64 = 4u64
+
+/// Prefix for synthetic IDs assigned to legacy id-less aggregate nodes.
+pub const AGGREGATE_ID_PREFIX: str = "aggregate:"
+
+/// Typed failure returned by disk-map scanning, caching, and reveal-path resolution.
+@derive(Eq, Show)
+pub enum MapError {
+    Cancelled,
+    OutsideHome { pub path: str },
+    NotDirectory { pub path: str },
+    IsSymlink { pub path: str },
+    SnapshotNotFound { pub snapshot_id: str },
+    NodeNotFound { pub node_id: str },
+    NotRevealable { pub node_id: str },
+    IdentityChanged { pub path: str },
+    RootEscaped { pub path: str },
+    InvalidPath { pub path: str, pub detail: str },
+    Fs { pub error: deslop_model.FsError },
+    Io { pub detail: str },
+}
+
+/// Verified canonical path and POSIX file identity pinned at snapshot materialization time
+/// for TOCTOU-safe `resolve_map_node_verified` lookups.
+@derive(Eq, Show)
+pub struct MapNodeRecord {
+    pub canonical_path: str,
+    pub identity: deslop_model.FileIdentity,
+}
+
+/// Internal snapshot lookup table pinning every revealable node ID to its canonical path and
+/// `FileIdentity` under `root_path`.
+@derive(Eq, Show)
+pub struct MapSnapshotIndex {
+    pub snapshot_id: str,
+    pub root_path: str,
+    pub nodes: Map<str, MapNodeRecord>,
+    pub seq: u64 = 0u64,
+}
+
+/// Paired public `MapSnapshot` (JSON/UI wire contract) and internal `MapSnapshotIndex`
+/// (TOCTOU-verified reveal registry).
+@derive(Eq, Show)
+pub struct MapSnapshotBundle {
+    pub snapshot: deslop_model.MapSnapshot,
+    pub index: MapSnapshotIndex,
+}
+
+/// Bounded in-memory registry of retained map snapshot indices with oldest-sequence eviction
+/// (`MAX_RETAINED_MAP_SNAPSHOTS`), mirroring Rust `AppState.map_snapshots`.
+@derive(Eq, Show)
+pub struct MapSnapshotStore {
+    priv entries: Map<str, MapSnapshotIndex>,
+    priv max_retained: u64,
+    priv next_seq: u64,
+}
+
+/// Creates a new `MapSnapshotStore` retaining up to `MAX_RETAINED_MAP_SNAPSHOTS` snapshots.
+pub fn MapSnapshotStore.new() -> MapSnapshotStore {
+    MapSnapshotStore.with_capacity(MAX_RETAINED_MAP_SNAPSHOTS)
+}
+
+/// Creates a new `MapSnapshotStore` with a custom retention limit (minimum `1`).
+pub fn MapSnapshotStore.with_capacity(max_retained: u64) -> MapSnapshotStore {
+    let cap = if max_retained == 0u64 { 1u64 } else { max_retained }
+    MapSnapshotStore { entries: Map.new(), max_retained: cap, next_seq: 1u64 }
+}
+
+/// Returns the number of currently retained snapshot indices.
+pub fn MapSnapshotStore.len(store: MapSnapshotStore) -> u64 {
+    store.entries.len()
+}
+
+/// Returns whether no snapshots are currently retained.
+pub fn MapSnapshotStore.is_empty(store: MapSnapshotStore) -> bool {
+    store.entries.len() == 0u64
+}
+
+/// Returns whether `snapshot_id` is currently retained in `store`.
+pub fn MapSnapshotStore.contains(store: MapSnapshotStore, snapshot_id: str) -> bool {
+    store.entries.contains(snapshot_id)
+}
+
+/// Inserts a `MapSnapshotIndex`, assigning a monotonic sequence number and evicting the oldest
+/// retained entries once `len() > max_retained`.
+pub fn MapSnapshotStore.insert(mut store: MapSnapshotStore, move index: MapSnapshotIndex) {
+    let seq = store.next_seq
+    store.next_seq += 1u64
+    let key = index.snapshot_id.clone()
+    let tagged = MapSnapshotIndex {
+        snapshot_id: index.snapshot_id,
+        root_path: index.root_path,
+        nodes: index.nodes,
+        seq,
+    }
+    store.entries.insert(move key, move tagged)
+    evict_oldest_snapshots(mut store)
+}
+
+/// Inserts the index from a `MapSnapshotBundle` and returns its public `MapSnapshot`.
+pub fn MapSnapshotStore.insert_bundle(
+    mut store: MapSnapshotStore,
+    move bundle: MapSnapshotBundle,
+) -> deslop_model.MapSnapshot {
+    let MapSnapshotBundle { snapshot, index } = move bundle
+    store.insert(move index)
+    snapshot
+}
+
+/// Removes `snapshot_id` from `store` if present.
+pub fn MapSnapshotStore.remove(mut store: MapSnapshotStore, snapshot_id: str) -> bool {
+    store.entries.remove(snapshot_id).is_some()
+}
+
+/// Resolves `(snapshot_id, node_id)` to a verified canonical path safe for `reveal_in_finder`,
+/// checking existence, symlink safety, snapshot-root containment, and `FileIdentity` parity.
+pub fn MapSnapshotStore.resolve_node(
+    store: MapSnapshotStore,
+    snapshot_id: str,
+    node_id: str,
+    platform: deslop_model.PlatformKind,
+) -> str needs { deslop_model.PlatformFs } fails { MapError } {
+    let .Some(index) = store.entries.get_view(snapshot_id) else {
+        fail .SnapshotNotFound { snapshot_id: snapshot_id.clone() }
+    }
+    resolve_map_node_verified(index, node_id, platform)?
+}
+
+priv fn evict_oldest_snapshots(mut store: MapSnapshotStore) {
+    while store.entries.len() > store.max_retained {
+        let oldest_key: Option<str> = .None
+        let oldest_seq: u64 = std.u64.MAX
+        for key in store.entries.keys_view() {
+            if store.entries.get_view(key) is .Some(entry) {
+                if entry.seq < oldest_seq {
+                    oldest_seq = entry.seq
+                    oldest_key = .Some(key.clone())
+                }
+            }
+        }
+        match oldest_key {
+            .Some(k) => {
+                let _ = store.entries.remove(k)
+            }
+            .None => break,
+        }
+    }
+}
+
+/// Generates a collision-free snapshot identifier combining a process-monotonic sequence counter,
+/// wall-clock nanoseconds, and a 64-bit OS random nonce so IDs never collide across app restarts.
+pub fn next_map_snapshot_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let seq = std.sync.next_unique_id()
+    let raw_ns = std.time.wall_ns()
+    let wall_u64 = if raw_ns > 0i64 { raw_ns.to_u64() } else { 0u64 }
+    let nonce_hex = match try std.sys.Random.bytes(8u64) {
+        .Ok(bytes) => encode_hex_bytes(bytes.view_of()),
+        .Err(_) => {
+            let fallback = std.sync.latch_process_seed(wall_u64 ^ seq)
+            encode_hex_u64(fallback)
+        }
+    }
+    let tag = if prefix.is_empty() { "scan" } else { prefix }
+    "map-snapshot-$tag-$wall_u64-$seq-$nonce_hex"
+}
+
+/// Deterministic snapshot ID builder for reproducible tests without `Clock` or `Random`.
+pub fn next_map_snapshot_id_deterministic(prefix: str, seq: u64) -> str {
+    let tag = if prefix.is_empty() { "scan" } else { prefix }
+    "map-snapshot-$tag-$seq"
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn encode_hex_bytes(bytes: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        buf.push_byte(hex_nibble((b >> 4u8) & 0x0Fu8))
+        buf.push_byte(hex_nibble(b & 0x0Fu8))
+    }
+    match try buf.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "0000000000000000",
+    }
+}
+
+priv fn encode_hex_u64(v: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib = ((v >> shift) & 0x0Fu64).to_u8()
+        buf.push_byte(hex_nibble(nib))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    match try buf.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "0000000000000000",
+    }
+}
+
+/// Verifies `path` is not a symlink, canonicalizes it, and re-verifies the canonical target is
+/// not a symlink (`safe_metadata` parity with Rust).
+pub fn safe_metadata(
+    path: str,
+    platform: deslop_model.PlatformKind,
+) -> (str, deslop_model.FileStat) needs { deslop_model.PlatformFs } fails { MapError } {
+    if path.is_empty() {
+        fail .InvalidPath { path: "", detail: "empty path" }
+    }
+    let link = try { deslop_model.PlatformFs.lstat(path)? } catch {
+        err => fail .Fs { error: err },
+    }
+    if link.kind == .Symlink {
+        fail .IsSymlink { path: path.clone() }
+    }
+    let raw_canonical = try { deslop_model.PlatformFs.canonicalize(path)? } catch {
+        err => fail .Fs { error: err },
+    }
+    let canonical = deslop_rules.path_normalize(raw_canonical, platform)
+    if canonical.is_empty() {
+        fail .InvalidPath { path: path.clone(), detail: "canonicalization yielded empty path" }
+    }
+    let meta = try { deslop_model.PlatformFs.lstat(canonical)? } catch {
+        err => fail .Fs { error: err },
+    }
+    if meta.kind == .Symlink {
+        fail .IsSymlink { path: canonical }
+    }
+    (canonical, meta)
+}

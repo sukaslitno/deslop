@@ -1,0 +1,698 @@
+/// Durable persistence for Deslop user data (`~/Library/Application Support/Deslop/`):
+/// `cleanup-exclusions.json`, `runs/run-<id>.json` (`RunJournal` + history), and
+/// `preferences.json` (with traversal/symlink-safe `validated_map_folder`).
+///
+/// All filesystem I/O goes exclusively through `deslop_model.PlatformFs`.
+namespace deslop_engine
+
+/// Root application support directory under `home` matching existing user data layout.
+pub fn app_data_dir(home: str, platform: deslop_model.PlatformKind) -> str {
+    match platform {
+        .Windows => deslop_rules.path_join(home, "AppData/Roaming/Deslop", platform),
+        .Macos | .Linux => {
+            deslop_rules.path_join(home, "Library/Application Support/Deslop", platform)
+        },
+    }
+}
+
+/// Directory storing per-run crash-safe JSON journals (`runs/run-*.json`).
+pub fn runs_dir(home: str, platform: deslop_model.PlatformKind) -> str {
+    deslop_rules.path_join(app_data_dir(home, platform), "runs", platform)
+}
+
+/// Path to `cleanup-exclusions.json`.
+pub fn exclusions_path(home: str, platform: deslop_model.PlatformKind) -> str {
+    deslop_rules.path_join(app_data_dir(home, platform), "cleanup-exclusions.json", platform)
+}
+
+/// Path to one run journal file (`runs/<id>.json`).
+pub fn run_path(home: str, id: str, platform: deslop_model.PlatformKind) -> str {
+    deslop_rules.path_join(runs_dir(home, platform), "$id.json", platform)
+}
+
+/// Path to `preferences.json`.
+pub fn preferences_path(home: str, platform: deslop_model.PlatformKind) -> str {
+    deslop_rules.path_join(app_data_dir(home, platform), "preferences.json", platform)
+}
+
+priv fn write_json_atomically_checked<T: std.Json>(
+    path: str,
+    value: T,
+) needs { deslop_model.PlatformFs } fails { EngineError } {
+    let encoded = std.json.encode_pretty<T>(value)
+    let raw = std.bytes.of_str(encoded)
+    try { deslop_model.PlatformFs.write_atomic_fsync(path, raw.view_of())? } catch {
+        deslop_model.FsError.StorageFull { .. } => {
+            fail .Storage {
+                message: "cannot write local storage atomically: no space left on device",
+                is_no_space: true,
+            }
+        },
+        err => {
+            let msg = fs_error_detail(err)
+            fail .Storage {
+                message: "cannot write local storage atomically: $msg",
+                is_no_space: false,
+            }
+        },
+    }
+}
+
+// ============================================================================
+// Exclusions Persistence
+// ============================================================================
+
+/// Loads `cleanup-exclusions.json` from `home`. Returns an empty document if the file does not
+/// exist yet, and fails closed (`EngineError.ExclusionsCorrupt`) on read/parse/schema errors.
+pub fn load_exclusions(
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> deslop_model.ExclusionsDocument
+    needs { deslop_model.PlatformFs }
+    fails { EngineError }
+{
+    let path = exclusions_path(home, platform)
+    let bytes = match try read_bounded_file(path, MAX_STORAGE_JSON_BYTES) {
+        .Ok(b) => b,
+        .Err(.NotFound { .. }) => {
+            return deslop_model.ExclusionsDocument {
+                schema_version: deslop_model.EXCLUSIONS_SCHEMA_VERSION,
+                revision: 0u64,
+                entries: [],
+            }
+        },
+        .Err(err) => {
+            let msg = fs_error_detail(err)
+            fail .ExclusionsCorrupt {
+                message: "cleanup exclusions file could not be read ($msg); fix or remove $path before cleaning",
+            }
+        },
+    }
+    let doc = try { std.json.decode_bytes<deslop_model.ExclusionsDocument>(bytes.view_of())? } catch {
+        bad => {
+            let detail = bad.format()
+            fail .ExclusionsCorrupt {
+                message: "cleanup exclusions file is corrupt ($detail); fix or remove $path before cleaning",
+            }
+        },
+    }
+    if doc.schema_version != deslop_model.EXCLUSIONS_SCHEMA_VERSION {
+        fail .ExclusionsCorrupt {
+            message: "cleanup exclusions file has unsupported schema version ${doc.schema_version}; fix or remove $path before cleaning",
+        }
+    }
+    doc
+}
+
+/// Atomically persists `exclusions` to `cleanup-exclusions.json`.
+pub fn persist_exclusions(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    exclusions: deslop_model.ExclusionsDocument,
+) needs { deslop_model.PlatformFs } fails { EngineError } {
+    write_json_atomically_checked<deslop_model.ExclusionsDocument>(
+        exclusions_path(home, platform),
+        exclusions,
+    )?
+}
+
+/// Adds a validated scanned candidate to the exclusion list at an explicit `now_secs` timestamp
+/// and persists `cleanup-exclusions.json` atomically.
+pub fn add_cleanup_exclusion_at(
+    mut state: EngineState,
+    snapshot_id: str,
+    candidate_id: str,
+    now_secs: u64,
+) -> Vec<deslop_model.CleanupExclusion>
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { EngineError }
+{
+    if state.exclusions_error is .Some(err_msg) {
+        fail .ExclusionsCorrupt { message: err_msg.clone() }
+    }
+    let .Some(snapshot) = state.snapshots.get_view(snapshot_id) else {
+        fail .NotFound { message: "candidate is unavailable; rescan before adding an exclusion" }
+    }
+    let .Some(candidate) = snapshot.candidates.get_cloned(candidate_id) else {
+        fail .NotFound { message: "candidate is unavailable; rescan before adding an exclusion" }
+    }
+    validate_candidate(candidate, state.home, state.platform)?
+    let exact_owned_scope = deslop_rules.exact_rule_for_path_with_env_at(
+        candidate.canonical_path,
+        state.home,
+        state.env,
+        state.platform,
+        now_secs.to_i64(),
+    ) == .Some(candidate.rule_id.clone())
+    let selected_project_scope = candidate.project_root.is_some()
+        && (try validate_project_artifact(candidate, state.home, state.platform)).is_ok()
+    let native_tool_scope = candidate.native_tool.is_some()
+        && (try validate_native_tool(candidate, state.home, state.platform)).is_ok()
+    if !exact_owned_scope && !selected_project_scope && !native_tool_scope {
+        fail .SafetyViolation {
+            message: "an exclusion may only protect an exact owned cache candidate",
+        }
+    }
+    for entry in state.exclusions.entries {
+        if entry.rule_id == candidate.rule_id
+            && entry.owner == candidate.owner
+            && entry.path == candidate.canonical_path
+        {
+            return state.exclusions.entries.clone()
+        }
+    }
+    let next = state.exclusions.clone()
+    next.revision = saturating_add_u64(next.revision, 1u64)
+    let uniq = std.sync.next_unique_id()
+    let excl_seq = state.next_id("exclude")
+    let id = "exclusion-$now_secs-$uniq-$excl_seq"
+    next.entries.push(deslop_model.CleanupExclusion {
+        id,
+        rule_id: candidate.rule_id.clone(),
+        owner: candidate.owner.clone(),
+        path: candidate.canonical_path.clone(),
+        created_at: now_secs,
+    })
+    persist_exclusions(state.home, state.platform, next)?
+    state.exclusions = next
+    state.exclusions.entries.clone()
+}
+
+/// Clock-backed convenience wrapper for `add_cleanup_exclusion_at`.
+pub fn add_cleanup_exclusion(
+    mut state: EngineState,
+    snapshot_id: str,
+    candidate_id: str,
+) -> Vec<deslop_model.CleanupExclusion>
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe, std.sys.Clock }
+    fails { EngineError }
+{
+    add_cleanup_exclusion_at(mut state, snapshot_id, candidate_id, current_unix_secs())?
+}
+
+/// Removes an exclusion by `exclusion_id` and persists `cleanup-exclusions.json` atomically.
+pub fn remove_cleanup_exclusion(
+    mut state: EngineState,
+    exclusion_id: str,
+) -> Vec<deslop_model.CleanupExclusion>
+    needs { deslop_model.PlatformFs }
+    fails { EngineError }
+{
+    if state.exclusions_error is .Some(err_msg) {
+        fail .ExclusionsCorrupt { message: err_msg.clone() }
+    }
+    let kept: Vec<deslop_model.CleanupExclusion> = []
+    let removed = false
+    for entry in state.exclusions.entries {
+        if entry.id == exclusion_id {
+            removed = true
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    if !removed {
+        fail .NotFound { message: "cleanup exclusion not found" }
+    }
+    let next = deslop_model.ExclusionsDocument {
+        schema_version: state.exclusions.schema_version,
+        revision: saturating_add_u64(state.exclusions.revision, 1u64),
+        entries: kept,
+    }
+    persist_exclusions(state.home, state.platform, next)?
+    state.exclusions = next
+    state.exclusions.entries.clone()
+}
+
+// ============================================================================
+// Crash-Safe Run Journal & History
+// ============================================================================
+
+/// Crash-safe per-run journal persisted in `runs/run-<id>.json`.
+/// When `StorageFull` (`ENOSPC`) or storage I/O fails, switches to degraded in-memory journaling
+/// so cleanup can still reclaim disk space and retry persisting the final record at `finish`.
+pub struct RunJournal {
+    pub record: deslop_model.RunRecord,
+    pub degraded: bool,
+}
+
+/// Constructs an initial `.Running` `RunRecord` with a unique `run-...` ID.
+pub fn RunJournal.new_record(run_nonce: u64, started_at: u64) -> deslop_model.RunRecord {
+    let unique_tag = std.sync.next_unique_id()
+    let id = "run-$started_at-$unique_tag-$run_nonce"
+    deslop_model.RunRecord {
+        id,
+        schema_version: deslop_model.RUN_SCHEMA_VERSION,
+        policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+        started_at,
+        completed_at: 0u64,
+        status: .Running,
+        freed: 0u64,
+        freed_size_unknown: false,
+        deleted: 0u64,
+        completed: 0u64,
+        skipped: 0u64,
+        errors: 0u64,
+        actions: [],
+        outcomes: [],
+        free_space_before: .None,
+        free_space_after: .None,
+        free_space_delta: .None,
+    }
+}
+
+/// Starts a new `RunJournal` for a cleanup execution. Never fails the cleanup on `StorageFull`
+/// or journal I/O failure — instead enters degraded mode and returns the honest `record_error`.
+pub fn RunJournal.begin_for_clean(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    run_nonce: u64,
+    started_at: u64,
+) -> (RunJournal, Option<str>) needs { deslop_model.PlatformFs } {
+    let journal = RunJournal {
+        record: RunJournal.new_record(run_nonce, started_at),
+        degraded: false,
+    }
+    match try persist_run_record_checked(home, platform, journal.record) {
+        .Ok(_) => (journal, .None),
+        .Err(err) => {
+            journal.degraded = true
+            (journal, .Some(err.message()))
+        },
+    }
+}
+
+/// Persists `record` atomically to `runs/<id>.json`.
+pub fn persist_run_record_checked(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    record: deslop_model.RunRecord,
+) needs { deslop_model.PlatformFs } fails { EngineError } {
+    write_json_atomically_checked<deslop_model.RunRecord>(
+        run_path(home, record.id, platform),
+        record,
+    )?
+}
+
+priv fn action_method_str(method: deslop_rules.ActionMethod) -> str {
+    match method {
+        .Delete => "delete",
+        .NativeTool => "nativeTool",
+        .Manual => "manual",
+    }
+}
+
+priv fn outcome_status_to_action_str(status: deslop_model.CandidateOutcomeStatus) -> str {
+    match status {
+        .Deleted | .Completed => "completed",
+        .Recreated => "recreated",
+        .Partial => "partial",
+        .Skipped => "skipped",
+        .Error => "error",
+        .Unknown => "unknown",
+    }
+}
+
+/// Appends an `"intended"` action before a filesystem effect starts and flushes if not degraded.
+pub fn RunJournal.intent_checked(
+    mut journal: RunJournal,
+    home: str,
+    platform: deslop_model.PlatformKind,
+    candidate: CandidateInternal,
+    now_secs: u64,
+    mut record_error: Option<str>,
+) -> bool needs { deslop_model.PlatformFs } {
+    journal.record.actions.push(deslop_model.RunAction {
+        candidate_id: candidate.id.clone(),
+        path: candidate.canonical_path.clone(),
+        method: action_method_str(candidate.action),
+        status: "intended",
+        detail: "Effect has not started; recovery outcome is unknown if this run is interrupted.",
+        updated_at: now_secs,
+    })
+    if journal.degraded {
+        return true
+    }
+    match try persist_run_record_checked(home, platform, journal.record) {
+        .Ok(_) => true,
+        .Err(.Storage { message, is_no_space }) if is_no_space => {
+            journal.degraded = true
+            if record_error.is_none() {
+                record_error = .Some(message)
+            }
+            true
+        },
+        .Err(err) => {
+            journal.degraded = true
+            if record_error.is_none() {
+                record_error = .Some(err.message())
+            }
+            false
+        },
+    }
+}
+
+/// Updates the matching `"intended"` action (if any), appends `outcome`, and flushes if not
+/// degraded. Returns `true` to continue cleaning, or `false` on a non-ENOSPC mid-run journal error.
+pub fn RunJournal.record_outcome_checked(
+    mut journal: RunJournal,
+    home: str,
+    platform: deslop_model.PlatformKind,
+    outcome: deslop_model.CandidateOutcome,
+    now_secs: u64,
+    mut record_error: Option<str>,
+) -> bool needs { deslop_model.PlatformFs } {
+    let idx = journal.record.actions.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if journal.record.actions[idx].candidate_id == outcome.id
+            && journal.record.actions[idx].status == "intended"
+        {
+            journal.record.actions[idx].status = outcome_status_to_action_str(outcome.status)
+            journal.record.actions[idx].detail = outcome.detail.clone()
+            journal.record.actions[idx].updated_at = now_secs
+            break
+        }
+    }
+    journal.record.outcomes.push(outcome.clone())
+    if journal.degraded {
+        return true
+    }
+    match try persist_run_record_checked(home, platform, journal.record) {
+        .Ok(_) => true,
+        .Err(.Storage { message, is_no_space }) if is_no_space => {
+            journal.degraded = true
+            if record_error.is_none() {
+                record_error = .Some(message)
+            }
+            true
+        },
+        .Err(err) => {
+            journal.degraded = true
+            if record_error.is_none() {
+                record_error = .Some(err.message())
+            }
+            false
+        },
+    }
+}
+
+/// Finalizes the run record as `.Completed` and writes it atomically to `runs/<id>.json`.
+pub fn RunJournal.finish(
+    mut journal: RunJournal,
+    home: str,
+    platform: deslop_model.PlatformKind,
+    result: deslop_model.CleanResult,
+    completed_at: u64,
+) needs { deslop_model.PlatformFs } fails { EngineError } {
+    journal.record.completed_at = completed_at
+    journal.record.status = .Completed
+    journal.record.freed = result.freed
+    journal.record.freed_size_unknown = result.freed_size_unknown
+    journal.record.free_space_before = result.free_space_before
+    journal.record.free_space_after = result.free_space_after
+    journal.record.free_space_delta = result.free_space_delta
+    journal.record.deleted = result.deleted.len()
+    journal.record.completed = result.completed.len()
+    journal.record.skipped = result.skipped.len()
+    journal.record.errors = result.errors.len()
+    persist_run_record_checked(home, platform, journal.record)?
+}
+
+/// Loads up to 20 most recent run records from `runs/`, marking any `.Running` journal whose ID
+/// does not match `active_run_id` as `.Interrupted` and upgrading unresolved `"intended"` actions
+/// to `"unknown"`.
+pub fn load_run_history_with_active(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    active_run_id: Option<str>,
+) -> Vec<deslop_model.RunRecord> needs { deslop_model.PlatformFs } {
+    let dir = runs_dir(home, platform)
+    let entries = try { deslop_model.PlatformFs.list_dir(dir)? } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => return [],
+    }
+    let records: Vec<deslop_model.RunRecord> = []
+    for item in entries {
+        if item.name.starts_with(".") || !item.name.ends_with(".json") || item.kind != .File {
+            continue
+        }
+        let file_path = deslop_rules.path_join(dir, item.name, platform)
+        let bytes = try { read_bounded_file(file_path, MAX_STORAGE_JSON_BYTES)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => continue,
+        }
+        let record = try {
+            std.json.decode_bytes<deslop_model.RunRecord>(bytes.view_of())?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        if record.schema_version < 1u8 || record.schema_version > deslop_model.RUN_SCHEMA_VERSION {
+            continue
+        }
+        let is_active = match active_run_id {
+            .Some(active_id) => active_id == record.id,
+            .None => false,
+        }
+        if record.status == .Running && !is_active {
+            record.status = .Interrupted
+            for i in 0u64..record.actions.len() {
+                if record.actions[i].status == "intended" {
+                    record.actions[i].status = "unknown"
+                    record.actions[i].detail = "The app stopped before this action could be recorded as completed; its outcome is unknown."
+                }
+            }
+        }
+        records.push(move record)
+    }
+    records.sort_by { a, b =>
+        let ta = if a.completed_at > a.started_at { a.completed_at } else { a.started_at }
+        let tb = if b.completed_at > b.started_at { b.completed_at } else { b.started_at }
+        if tb < ta {
+            .Less
+        } else if tb > ta {
+            .Greater
+        } else {
+            b.id.cmp(a.id)
+        }
+    }
+    if records.len() > 20u64 {
+        records.slice(0u64, 20u64)
+    } else {
+        records
+    }
+}
+
+/// Convenience wrapper for `load_run_history_with_active` with no active run.
+pub fn load_run_history(
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> Vec<deslop_model.RunRecord> needs { deslop_model.PlatformFs } {
+    load_run_history_with_active(home, platform, .None)
+}
+
+// ============================================================================
+// User Preferences Persistence
+// ============================================================================
+
+/// Detects default UI locale from `LC_ALL` / `LANG` environment variables.
+pub fn default_locale_from_env() -> deslop_model.SupportedLocale needs { std.sys.Env } {
+    let raw = match std.sys.Env.var("LC_ALL") {
+        .Some(v) if !v.trim().is_empty() => v,
+        _ => std.sys.Env.var("LANG") ?? "",
+    }
+    if std.text.ascii_lower_str(raw).starts_with("ru") {
+        .Ru
+    } else {
+        .En
+    }
+}
+
+/// Returns default `AppPreferences` for an explicit locale.
+pub fn default_preferences_with_locale(
+    locale: deslop_model.SupportedLocale,
+) -> deslop_model.AppPreferences {
+    deslop_model.AppPreferences {
+        schema_version: deslop_model.PREFERENCES_SCHEMA_VERSION,
+        locale,
+        appearance: .System,
+        safe_candidate_selection: .Automatic,
+        size_units: .Binary,
+        remember_last_map_folder: false,
+        last_map_folder: .None,
+    }
+}
+
+/// Returns default `AppPreferences` (pure, defaulting to `.En`).
+pub fn default_preferences() -> deslop_model.AppPreferences {
+    default_preferences_with_locale(.En)
+}
+
+/// Loads `preferences.json` from `home`, falling back to defaults if absent, corrupt, or on an
+/// unknown schema version.
+pub fn load_preferences_with_locale(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    fallback_locale: deslop_model.SupportedLocale,
+) -> deslop_model.PreferencesResponse needs { deslop_model.PlatformFs } {
+    let path = preferences_path(home, platform)
+    let bytes = try { read_bounded_file(path, MAX_STORAGE_JSON_BYTES)? } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => {
+            return deslop_model.PreferencesResponse {
+                preferences: default_preferences_with_locale(fallback_locale),
+                has_persisted_preferences: false,
+            }
+        },
+    }
+    let prefs = try {
+        std.json.decode_bytes<deslop_model.AppPreferences>(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => {
+            return deslop_model.PreferencesResponse {
+                preferences: default_preferences_with_locale(fallback_locale),
+                has_persisted_preferences: false,
+            }
+        },
+    }
+    if prefs.schema_version != deslop_model.PREFERENCES_SCHEMA_VERSION {
+        return deslop_model.PreferencesResponse {
+            preferences: default_preferences_with_locale(fallback_locale),
+            has_persisted_preferences: false,
+        }
+    }
+    if !prefs.remember_last_map_folder {
+        prefs.last_map_folder = .None
+    }
+    deslop_model.PreferencesResponse {
+        preferences: prefs,
+        has_persisted_preferences: true,
+    }
+}
+
+/// Loads `preferences.json` from `home` (default fallback locale `.En`).
+pub fn load_preferences(
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> deslop_model.PreferencesResponse needs { deslop_model.PlatformFs } {
+    load_preferences_with_locale(home, platform, .En)
+}
+
+/// Atomically persists `preferences` to `preferences.json`.
+pub fn persist_preferences(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    preferences: deslop_model.AppPreferences,
+) needs { deslop_model.PlatformFs } fails { EngineError } {
+    write_json_atomically_checked<deslop_model.AppPreferences>(
+        preferences_path(home, platform),
+        preferences,
+    )?
+}
+
+/// Validates a folder path before remembering it in `preferences.json`: rejects symlinks,
+/// non-directories, and any path that resolves outside `home`.
+pub fn validated_map_folder(
+    path: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> str needs { deslop_model.PlatformFs } fails { EngineError } {
+    let norm_home = try {
+        deslop_rules.path_normalize(deslop_model.PlatformFs.canonicalize(home)?, platform)
+    } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => deslop_rules.path_normalize(home, platform),
+    }
+    let (canonical, meta) = try { safe_metadata(path, platform)? } catch {
+        err => {
+            let msg = err.message()
+            fail .SafetyViolation { message: "map folder is not safe to remember: $msg" }
+        },
+    }
+    if meta.kind != .Dir {
+        fail .InvalidInput { message: "map folder is not a directory" }
+    }
+    if !deslop_rules.path_starts_with_for(canonical, norm_home, platform) {
+        fail .SafetyViolation { message: "map folder is outside HOME" }
+    }
+    canonical
+}
+
+/// Applies `patch` onto stored preferences, validates `last_map_folder` against `home`, and
+/// atomically persists the updated document.
+pub fn update_preferences(
+    home: str,
+    platform: deslop_model.PlatformKind,
+    patch: deslop_model.AppPreferencesPatch,
+) -> deslop_model.AppPreferences
+    needs { deslop_model.PlatformFs }
+    fails { EngineError }
+{
+    let prefs = load_preferences(home, platform).preferences
+    if patch.locale is .Some(locale) {
+        prefs.locale = locale
+    }
+    if patch.appearance is .Some(appearance) {
+        prefs.appearance = appearance
+    }
+    if patch.safe_candidate_selection is .Some(selection) {
+        prefs.safe_candidate_selection = selection
+    }
+    if patch.size_units is .Some(units) {
+        prefs.size_units = units
+    }
+    if patch.remember_last_map_folder is .Some(remember) {
+        prefs.remember_last_map_folder = remember
+        if !remember {
+            prefs.last_map_folder = .None
+        }
+    }
+    if patch.last_map_folder is .Some(folder) {
+        if !prefs.remember_last_map_folder {
+            fail .InvalidInput { message: "enable remembered map folder before setting it" }
+        }
+        prefs.last_map_folder = .Some(validated_map_folder(folder, home, platform)?)
+    }
+    prefs.schema_version = deslop_model.PREFERENCES_SCHEMA_VERSION
+    persist_preferences(home, platform, prefs)?
+    prefs
+}
+
+/// Deletes `preferences.json` (ignoring `NotFound`) and returns default preferences.
+pub fn reset_preferences(
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> deslop_model.AppPreferences
+    needs { deslop_model.PlatformFs }
+    fails { EngineError }
+{
+    let path = preferences_path(home, platform)
+    match try deslop_model.PlatformFs.unlink_nofollow(path) {
+        .Ok(_) => {},
+        .Err(.NotFound { .. }) => {},
+        .Err(err) => {
+            let msg = fs_error_detail(err)
+            fail .Storage { message: "preferences reset failed: $msg", is_no_space: false }
+        },
+    }
+    default_preferences()
+}

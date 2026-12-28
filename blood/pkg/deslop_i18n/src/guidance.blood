@@ -1,0 +1,1041 @@
+/// Admission reason mapping, blocker guidance, process parsing, and restore instructions.
+///
+/// Exact parity port of `admission-reason.ts`, `blocker-guidance.ts`, and `restore-guidance.ts`.
+namespace deslop_i18n
+
+// ---------------------------------------------------------------------------
+// Admission & Outcome Reason Mapping (`admission-reason.ts`)
+// ---------------------------------------------------------------------------
+
+/// Maps a typed `deslop_model.AdmissionReasonCode` and optional owner to its localized `MsgKey`.
+pub fn admission_reason_key(code: deslop_model.AdmissionReasonCode, owner: str) -> MsgKey {
+    let has_owner = !owner.trim().is_empty()
+    match code {
+        .Allowed => .ReasonAllowed,
+        .IdentityOrScopeChanged => .ReasonIdentityChanged,
+        .NotFound => .ReasonNotFound,
+        .PermissionDenied => .ReasonPermissionDenied,
+        .ProjectLimitOrSymlink => .ReasonProjectLimitOrSymlink,
+        .ToolUnavailable => .ReasonToolUnavailable,
+        .Excluded => .ReasonExcluded,
+        .ManualOnly => .ReasonManualOnly,
+        .OwnerRunning => if has_owner { .ReasonOwnerRunning } else { .ReasonAppRunning },
+        .SingletonLockLive => if has_owner { .ReasonOwnerRunning } else { .ReasonAppRunning },
+        .SqliteInUse => .ReasonSqliteInUse,
+        .ProcessProbeUnavailable => .ReasonProbeFailed,
+        .SqliteProbeUnavailable => .ReasonProbeFailed,
+        .ProcessProbeTimeout => .ReasonProbeTimeout,
+        .SqliteProbeTimeout => .ReasonProbeTimeout,
+        .ProbeTimeout => .ReasonProbeTimeout,
+        .SqliteFamilyIncomplete => .ReasonProbeTimeout,
+        .ProcessProbeUnsupported => .ReasonProbeUnsupported,
+        .LockUnreadable => .ReasonLockUnreadable,
+    }
+}
+
+/// Maps a raw wire reason code string (including future/unknown codes) + optional state and owner
+/// to a localized `MsgKey`. Never falls back to raw backend text.
+pub fn admission_reason_key_raw(
+    code: Option<str>,
+    state: Option<deslop_model.AdmissionState>,
+    owner: Option<str>,
+) -> MsgKey {
+    let normalized = match code {
+        .Some(c) => c.trim(),
+        .None => "",
+    }
+    let has_owner = match owner {
+        .Some(o) => !o.trim().is_empty(),
+        .None => false,
+    }
+    if normalized == "owner_running" || normalized == "singleton_lock_live" {
+        return if has_owner { .ReasonOwnerRunning } else { .ReasonAppRunning }
+    }
+    if normalized == "allowed" { return .ReasonAllowed }
+    if normalized == "identity_or_scope_changed" { return .ReasonIdentityChanged }
+    if normalized == "not_found" { return .ReasonNotFound }
+    if normalized == "permission_denied" { return .ReasonPermissionDenied }
+    if normalized == "project_limit_or_symlink" { return .ReasonProjectLimitOrSymlink }
+    if normalized == "tool_unavailable" { return .ReasonToolUnavailable }
+    if normalized == "excluded" { return .ReasonExcluded }
+    if normalized == "manual_only" { return .ReasonManualOnly }
+    if normalized == "sqlite_in_use" { return .ReasonSqliteInUse }
+    if normalized == "process_probe_unavailable" || normalized == "sqlite_probe_unavailable" {
+        return .ReasonProbeFailed
+    }
+    if normalized == "process_probe_timeout"
+        || normalized == "sqlite_probe_timeout"
+        || normalized == "probe_timeout"
+        || normalized == "sqlite_family_incomplete"
+    {
+        return .ReasonProbeTimeout
+    }
+    if normalized == "process_probe_unsupported" || normalized == "sqlite_probe_unsupported" {
+        return .ReasonProbeUnsupported
+    }
+    if normalized == "lock_unreadable" { return .ReasonLockUnreadable }
+    if normalized.ends_with("_timeout") { return .ReasonProbeTimeout }
+    if normalized.ends_with("_unavailable") { return .ReasonProbeFailed }
+    if normalized.ends_with("_unsupported") { return .ReasonProbeUnsupported }
+
+    match state {
+        .Some(.Allowed) => .ReasonAllowed,
+        .Some(.Busy) => if has_owner { .ReasonOwnerRunning } else { .ReasonAppRunning },
+        .Some(.Unknown) => .ReasonProbeFailed,
+        .Some(.Protected) => .ReasonProtected,
+        .None => .ReasonNotIncluded,
+    }
+}
+
+/// Renders the localized explanation for an `AdmissionReasonCode` and optional owner.
+pub fn admission_reason_text(
+    code: deslop_model.AdmissionReasonCode,
+    owner: str,
+    locale: deslop_model.SupportedLocale,
+) -> str {
+    let trimmed_owner = owner.trim()
+    let key = admission_reason_key(code, trimmed_owner)
+    if key == .ReasonOwnerRunning {
+        format_msg_1(key, locale, "owner", trimmed_owner)
+    } else {
+        msg(key, locale)
+    }
+}
+
+/// Renders the primary localized explanation line for a `deslop_model.Admission`.
+pub fn admission_text(admission: deslop_model.Admission, locale: deslop_model.SupportedLocale) -> str {
+    admission_reason_text(admission.reason_code, admission.owner, locale)
+}
+
+/// Maps a typed `CandidateOutcomeStatus` (plus optional skip reason & owner) to its `MsgKey`.
+pub fn outcome_label_key(
+    status: deslop_model.CandidateOutcomeStatus,
+    reason_code: Option<deslop_model.AdmissionReasonCode>,
+    owner: str,
+) -> MsgKey {
+    match status {
+        .Deleted => .OutcomeDeleted,
+        .Completed => .OutcomeCompleted,
+        .Partial => .OutcomePartial,
+        .Recreated => .OutcomeRecreated,
+        .Skipped => match reason_code {
+            .Some(code) if code != .Allowed => admission_reason_key(code, owner),
+            _ => .OutcomeSkipped,
+        },
+        .Error => .OutcomeError,
+        .Unknown => .OutcomeUnknown,
+    }
+}
+
+/// Maps a raw wire outcome status string (plus optional raw reason code & owner) to its `MsgKey`.
+pub fn outcome_label_key_raw(
+    status: str,
+    reason_code: Option<str>,
+    owner: Option<str>,
+) -> MsgKey {
+    if status == "deleted" { return .OutcomeDeleted }
+    if status == "completed" { return .OutcomeCompleted }
+    if status == "partial" { return .OutcomePartial }
+    if status == "recreated" { return .OutcomeRecreated }
+    if status == "skipped" {
+        let normalized = match reason_code {
+            .Some(c) => c.trim(),
+            .None => "",
+        }
+        if !normalized.is_empty() && normalized != "allowed" {
+            return admission_reason_key_raw(.Some(normalized), .None, owner)
+        }
+        return .OutcomeSkipped
+    }
+    if status == "error" { return .OutcomeError }
+    .OutcomeUnknown
+}
+
+/// Renders the localized status line for a `CandidateOutcome`.
+pub fn outcome_label_text(
+    outcome: deslop_model.CandidateOutcome,
+    units: deslop_model.SizeUnits,
+    locale: deslop_model.SupportedLocale,
+) -> str {
+    match outcome.status {
+        .Deleted => msg(.OutcomeDeleted, locale),
+        .Completed => msg(.OutcomeCompleted, locale),
+        .Partial => {
+            if outcome.measurement == .Unknown && outcome.remaining == 0u64 {
+                msg(.OutcomePartialUnknown, locale)
+            } else {
+                format_msg_2(
+                    .OutcomePartial,
+                    locale,
+                    ("freed", format_bytes(outcome.freed, units, locale)),
+                    ("remaining", format_bytes(outcome.remaining, units, locale)),
+                )
+            }
+        }
+        .Recreated => {
+            if outcome.measurement == .Unknown {
+                msg(.OutcomeRecreatedUnknown, locale)
+            } else if outcome.remaining > 0u64 {
+                format_msg_1(
+                    .OutcomeRecreatedWithRemaining,
+                    locale,
+                    "remaining",
+                    format_bytes(outcome.remaining, units, locale),
+                )
+            } else {
+                msg(.OutcomeRecreated, locale)
+            }
+        }
+        .Skipped => {
+            if outcome.reason_code == .Allowed {
+                msg(.OutcomeSkipped, locale)
+            } else {
+                admission_reason_text(outcome.reason_code, outcome.owner, locale)
+            }
+        }
+        .Error => msg(.OutcomeError, locale),
+        .Unknown => msg(.OutcomeUnknown, locale),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocker Guidance & Process Parsing (`blocker-guidance.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_busy_reason_code(code: deslop_model.AdmissionReasonCode) -> bool {
+    code == .OwnerRunning || code == .SingletonLockLive || code == .SqliteInUse
+}
+
+priv fn is_busy_reason_code_raw(code: str) -> bool {
+    code == "owner_running" || code == "singleton_lock_live" || code == "sqlite_in_use"
+}
+
+priv fn is_menu_bar_app(lower: str) -> bool {
+    lower == "google drive"
+        || lower == "dropbox"
+        || lower == "onedrive"
+        || lower == "raycast"
+        || lower == "docker"
+        || lower == "orbstack"
+        || lower == "colima"
+}
+
+priv fn is_cli_tool(lower: str) -> bool {
+    lower == "uv"
+        || lower == "playwright"
+        || lower == "cargo"
+        || lower == "pnpm"
+        || lower == "npm"
+        || lower == "yarn"
+        || lower == "pip"
+        || lower == "go"
+        || lower == "rustup"
+        || lower == "gradle"
+        || lower == "package tools"
+        || lower == "developer tools"
+        || lower == "codex cli"
+        || lower == "claude code"
+        || lower == "pytorch"
+        || lower == "prisma"
+        || lower == "puppeteer"
+        || lower == "whisper"
+        || lower == "bun"
+        || lower == "homebrew"
+        || lower == "ruff"
+        || lower == "mypy"
+        || lower == "typescript"
+        || lower == "vite"
+        || lower == "eslint"
+        || lower == "cocoapods"
+        || lower == "poetry"
+        || lower == "swiftpm"
+        || lower == "node"
+        || lower == "python"
+        || lower == "deno"
+}
+
+priv fn is_browser(lower: str) -> bool {
+    lower == "safari"
+        || lower == "arc"
+        || lower == "dia"
+        || lower == "google chrome"
+        || lower == "google chrome beta"
+        || lower == "google chrome canary"
+        || lower == "google chrome dev"
+        || lower == "brave browser"
+        || lower == "brave browser beta"
+        || lower == "brave browser nightly"
+        || lower == "microsoft edge"
+        || lower == "microsoft edge beta"
+        || lower == "microsoft edge canary"
+        || lower == "microsoft edge dev"
+        || lower == "chromium"
+        || lower == "vivaldi"
+        || lower == "opera"
+        || lower == "firefox"
+        || lower == "zen"
+        || lower == "orion"
+}
+
+priv fn contains_word_phrase(haystack_lower: str, phrase: str) -> bool {
+    let h_len = haystack_lower.len()
+    let p_len = phrase.len()
+    if p_len == 0u64 || p_len > h_len {
+        return false
+    }
+    let from: u64 = 0u64
+    while from + p_len <= h_len {
+        let pos = haystack_lower.find_from(phrase, from) catch {
+            NotFound => return false,
+        }
+        let left_ok = pos == 0u64 || !is_word_byte(haystack_lower.byte(pos - 1u64))
+        let end = pos + p_len
+        let right_ok = end == h_len || !is_word_byte(haystack_lower.byte(end))
+        if left_ok && right_ok {
+            return true
+        }
+        from = pos + 1u64
+    }
+    false
+}
+
+priv fn detail_mentions_cli_tool(detail_lower: str) -> bool {
+    if detail_lower.is_empty() {
+        return false
+    }
+    let phrases: Vec<str> = [
+        "package tools",
+        "developer tools",
+        "codex cli",
+        "claude code",
+        "playwright",
+        "puppeteer",
+        "typescript",
+        "cocoapods",
+        "homebrew",
+        "pytorch",
+        "whisper",
+        "swiftpm",
+        "rustup",
+        "gradle",
+        "prisma",
+        "eslint",
+        "poetry",
+        "python",
+        "cargo",
+        "pnpm",
+        "yarn",
+        "ruff",
+        "mypy",
+        "vite",
+        "node",
+        "deno",
+        "npm",
+        "pip",
+        "bun",
+        "uv",
+        "go",
+    ]
+    for phrase in phrases {
+        if contains_word_phrase(detail_lower, phrase) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn classify_busy_owner_hint(owner: str, detail: str) -> MsgKey {
+    let normalized_owner = std.text.lower(owner.trim())
+    if is_menu_bar_app(normalized_owner) {
+        return .BlockerHintMenuBar
+    }
+    if is_cli_tool(normalized_owner) {
+        return .BlockerHintCli
+    }
+    if is_browser(normalized_owner) {
+        return .BlockerHintBrowser
+    }
+    let normalized_detail = std.text.lower(detail.trim())
+    if detail_mentions_cli_tool(normalized_detail) {
+        return .BlockerHintCli
+    }
+    .BlockerHintApp
+}
+
+/// Returns the tailored blocker hint `MsgKey` for busy reasons (`OwnerRunning`,
+/// `SingletonLockLive`, `SqliteInUse`), or `.None` for non-busy reasons.
+pub fn blocker_hint_key(
+    owner: str,
+    code: deslop_model.AdmissionReasonCode,
+    detail: str,
+) -> Option<MsgKey> {
+    if !is_busy_reason_code(code) {
+        return .None
+    }
+    .Some(classify_busy_owner_hint(owner, detail))
+}
+
+/// Raw-code variant of `blocker_hint_key` matching `blockerHintKey(owner, reasonCode, detail)`.
+pub fn blocker_hint_key_raw(
+    owner: Option<str>,
+    code: Option<str>,
+    detail: Option<str>,
+) -> Option<MsgKey> {
+    let normalized_code = match code {
+        .Some(c) => c.trim(),
+        .None => "",
+    }
+    if !is_busy_reason_code_raw(normalized_code) {
+        return .None
+    }
+    let owner_str = owner ?? ""
+    let detail_str = detail ?? ""
+    .Some(classify_busy_owner_hint(owner_str, detail_str))
+}
+
+priv fn strip_trailing_dots(text: str) -> str {
+    let end = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    text[0u64..end].clone()
+}
+
+priv fn extract_trailing_paren(text: str) -> Option<str> {
+    let n = text.len()
+    if n == 0u64 || text.byte(n - 1u64) != ')' {
+        return .None
+    }
+    let depth: u64 = 0u64
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let b = text.byte(i)
+        if b == ')' {
+            depth += 1u64
+        } else if b == '(' {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(text[i + 1u64..n - 1u64].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn split_top_level_commas(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' && depth > 0u64 {
+            depth -= 1u64
+        } else if b == ',' && depth == 0u64 {
+            parts.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parts.push(text[start..n].clone())
+    parts
+}
+
+priv fn find_last_process_prefix_end(trimmed: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(trimmed)
+    let n = lower.len()
+    let last_end: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let at_word_start = i == 0u64 || !is_word_byte(lower.byte(i - 1u64))
+        if at_word_start {
+            let matched_len: u64 = if std.text.matches_at(lower, i, "held by") {
+                7u64
+            } else if std.text.matches_at(lower, i, "open by") {
+                7u64
+            } else if std.text.matches_at(lower, i, "processes:") {
+                10u64
+            } else {
+                0u64
+            }
+            if matched_len > 0u64 {
+                let end = i + matched_len
+                while end < n && std.text.is_ascii_space(lower.byte(end)) {
+                    end += 1u64
+                }
+                last_end = .Some(end)
+                i = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+    last_end
+}
+
+priv fn starts_with_sqlite_database_in(trimmed: str) -> bool {
+    let lower = std.text.ascii_lower_str(trimmed)
+    let prefix = "sqlite database in"
+    let p_len = prefix.len()
+    if !lower.starts_with(prefix) {
+        return false
+    }
+    lower.len() == p_len || !is_word_byte(lower.byte(p_len))
+}
+
+priv fn parse_blocker_processes_inner(detail: str, is_sqlite_in_use: bool) -> Vec<str> {
+    let trimmed = detail.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let raw_list: Option<str> = match find_last_process_prefix_end(trimmed) {
+        .Some(pos) => .Some(strip_trailing_dots(trimmed[pos..trimmed.len()].clone())),
+        .None => {
+            if is_sqlite_in_use {
+                if starts_with_sqlite_database_in(trimmed) {
+                    return []
+                }
+                // Backend emits `sqlite_in_use` details as a bare comma-separated list of
+                // holder process names (which may themselves end in `(Renderer)` etc.).
+                .Some(strip_trailing_dots(trimmed))
+            } else {
+                extract_trailing_paren(trimmed)
+            }
+        }
+    }
+    let .Some(list_text) = raw_list else {
+        return []
+    }
+    let seen = Set.new<str>()
+    let processes: Vec<str> = []
+    for part in split_top_level_commas(list_text) {
+        let name = part.trim()
+        if name.is_empty() {
+            continue
+        }
+        if seen.insert(name.clone()) {
+            processes.push(move name)
+        }
+    }
+    processes
+}
+
+/// Extracts, trims, and deduplicates blocker process names from an admission `detail` string.
+pub fn parse_blocker_processes(
+    detail: str,
+    code: Option<deslop_model.AdmissionReasonCode>,
+) -> Vec<str> {
+    let is_sqlite = match code {
+        .Some(.SqliteInUse) => true,
+        _ => false,
+    }
+    parse_blocker_processes_inner(detail, is_sqlite)
+}
+
+/// Raw-code variant of `parse_blocker_processes`.
+pub fn parse_blocker_processes_raw(detail: str, code: Option<str>) -> Vec<str> {
+    let is_sqlite = match code {
+        .Some(c) => c.trim() == "sqlite_in_use",
+        .None => false,
+    }
+    parse_blocker_processes_inner(detail, is_sqlite)
+}
+
+/// Truncated preview of holding process names (`visible` slice + `hidden_count`).
+@derive(Eq, Show)
+pub struct ProcessPreview {
+    pub visible: Vec<str>,
+    pub hidden_count: u64,
+}
+
+/// Slices a process list to `limit` visible entries and computes `hidden_count`.
+pub fn format_process_preview(processes: [str], limit: u64) -> ProcessPreview {
+    let take = if processes.len() < limit { processes.len() } else { limit }
+    let visible: Vec<str> = Vec.with_capacity<str>(take)
+    let i: u64 = 0u64
+    while i < take {
+        visible.push(processes[i].clone())
+        i += 1u64
+    }
+    ProcessPreview {
+        visible,
+        hidden_count: processes.len() - take,
+    }
+}
+
+/// Returns `true` when `code` represents a path that was already removed (`NotFound`).
+pub fn is_already_removed_code(code: deslop_model.AdmissionReasonCode) -> bool {
+    code == .NotFound
+}
+
+/// Raw-string variant of `is_already_removed_code`.
+pub fn is_already_removed_code_raw(code: Option<str>) -> bool {
+    match code {
+        .Some(c) => c.trim() == "not_found",
+        .None => false,
+    }
+}
+
+/// Blocked preflight admissions partitioned into active blockers vs already-removed paths.
+@derive(Eq, Show)
+pub struct SplitAdmissions {
+    pub active_blocked: Vec<deslop_model.Admission>,
+    pub already_removed: Vec<deslop_model.Admission>,
+}
+
+/// Separates `AdmissionReasonCode.NotFound` cleanly into `already_removed` vs `active_blocked`.
+pub fn split_admissions(blocked_entries: [deslop_model.Admission]) -> SplitAdmissions {
+    let active_blocked: Vec<deslop_model.Admission> = []
+    let already_removed: Vec<deslop_model.Admission> = []
+    for entry in blocked_entries {
+        if is_already_removed_code(entry.reason_code) {
+            already_removed.push(entry.clone())
+        } else {
+            active_blocked.push(entry.clone())
+        }
+    }
+    SplitAdmissions { active_blocked, already_removed }
+}
+
+/// Returns `true` when `detail` exposes raw OS error text that should be hidden for `NotFound`.
+pub fn is_raw_os_detail(detail: str) -> bool {
+    let lower = std.text.ascii_lower_str(detail)
+    if lower.contains("metadata failed:") || lower.contains("no such file or directory") {
+        return true
+    }
+    let needle = "os error "
+    let n_len = needle.len()
+    let from: u64 = 0u64
+    while from + n_len < lower.len() {
+        let pos = lower.find_from(needle, from) catch {
+            NotFound => return false,
+        }
+        let digit_idx = pos + n_len
+        if digit_idx < lower.len() && std.text.is_ascii_digit(lower.byte(digit_idx)) {
+            return true
+        }
+        from = pos + 1u64
+    }
+    false
+}
+
+/// Returns `true` when the raw technical detail disclosure toggle should be shown.
+pub fn can_show_blocker_details(admission: deslop_model.Admission) -> bool {
+    if admission.detail.trim().is_empty() {
+        return false
+    }
+    !(is_already_removed_code(admission.reason_code) && is_raw_os_detail(admission.detail))
+}
+
+/// Complete localized guidance model for one blocked admission.
+@derive(Eq, Show)
+pub struct BlockerGuidance {
+    pub reason_key: MsgKey,
+    pub reason_text: str,
+    pub hint_key: Option<MsgKey>,
+    pub hint_text: Option<str>,
+    pub processes: Vec<str>,
+    pub preview: ProcessPreview,
+    pub can_show_details: bool,
+    pub is_already_removed: bool,
+}
+
+/// Builds the full localized blocker guidance bundle for a `deslop_model.Admission`.
+pub fn blocker_guidance(
+    admission: deslop_model.Admission,
+    locale: deslop_model.SupportedLocale,
+) -> BlockerGuidance {
+    let reason_key = admission_reason_key(admission.reason_code, admission.owner)
+    let reason_text = admission_text(admission, locale)
+    let hint_key = blocker_hint_key(admission.owner, admission.reason_code, admission.detail)
+    let hint_text: Option<str> = match hint_key {
+        .Some(k) => .Some(msg(k, locale)),
+        .None => .None,
+    }
+    let processes = parse_blocker_processes(admission.detail, .Some(admission.reason_code))
+    let preview = format_process_preview(processes, 3u64)
+    BlockerGuidance {
+        reason_key,
+        reason_text,
+        hint_key,
+        hint_text,
+        processes,
+        preview,
+        can_show_details: can_show_blocker_details(admission),
+        is_already_removed: is_already_removed_code(admission.reason_code),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restore Guidance (`restore-guidance.ts`)
+// ---------------------------------------------------------------------------
+
+/// Classification of a deduplicated restore instruction group.
+@derive(Copy, Eq, Hash, Show)
+pub enum RestoreKind {
+    Project,
+    Other,
+}
+
+@derive(Copy, Eq, Show)
+priv struct RestoreMapping {
+    priv kind: RestoreKind,
+    priv key: MsgKey,
+    priv named_key: Option<MsgKey>,
+}
+
+priv fn lookup_restore_mapping(raw_text: str) -> Option<RestoreMapping> {
+    if raw_text == "Run your package install command in this project." {
+        return .Some(RestoreMapping { kind: .Project, key: .RestoreProjectNode, named_key: .None })
+    }
+    if raw_text == "Run cargo build in this project." {
+        return .Some(RestoreMapping { kind: .Project, key: .RestoreProjectCargo, named_key: .None })
+    }
+    if raw_text == "Run the project's Next.js build command." {
+        return .Some(RestoreMapping { kind: .Project, key: .RestoreProjectNext, named_key: .None })
+    }
+    if raw_text == "Open the owning application after cleanup; it may recreate cache data." {
+        return .Some(RestoreMapping {
+            kind: .Other,
+            key: .RestoreAppRecreate,
+            named_key: .Some(.RestoreAppRecreateNamed),
+        })
+    }
+    if raw_text == "Reopen the browser; it recreates its caches while you browse." {
+        return .Some(RestoreMapping {
+            kind: .Other,
+            key: .RestoreBrowserRecreate,
+            named_key: .Some(.RestoreBrowserRecreateNamed),
+        })
+    }
+    if raw_text == "The tool rebuilds its cache on the next run." {
+        return .Some(RestoreMapping {
+            kind: .Other,
+            key: .RestoreToolRebuild,
+            named_key: .Some(.RestoreToolRebuildNamed),
+        })
+    }
+    if raw_text == "Run Codex again to download required runtimes." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreCodex, named_key: .None })
+    }
+    if raw_text == "Re-run the model or dataset download." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreHf, named_key: .None })
+    }
+    if raw_text == "Xcode rebuilds derived data on next build" {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreXcodeDerived, named_key: .None })
+    }
+    if raw_text == "Reconnect the device; Xcode downloads the symbols again." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreXcodeDevice, named_key: .None })
+    }
+    if raw_text == "Recreate needed simulators in Xcode → Devices and Simulators." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreXcodeSim, named_key: .None })
+    }
+    if raw_text == "Open a SwiftUI preview in Xcode to recreate its simulator." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreXcodePreview, named_key: .None })
+    }
+    if raw_text == "Reconnect the device in Xcode to rebuild CoreDevice caches." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreXcodeCoreDevice, named_key: .None })
+    }
+    if raw_text == "The browser downloads the models again on demand." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreBrowserModels, named_key: .None })
+    }
+    if raw_text == "Safari rebuilds its cache while you browse." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreSafari, named_key: .None })
+    }
+    if raw_text == "Adobe apps rebuild the media cache on next open; large projects take time." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreAdobe, named_key: .None })
+    }
+    if raw_text == "Open the sync client; it rebuilds its cache." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreSyncClient, named_key: .None })
+    }
+    if raw_text == "Open Telegram; cloud media is downloaded again as you view chats." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreTelegram, named_key: .None })
+    }
+    if raw_text == "Launch Steam; missing shader caches are downloaded or compiled again." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreSteam, named_key: .None })
+    }
+    if raw_text == "Open Spotify to re-download any offline playlists." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreSpotify, named_key: .None })
+    }
+    if raw_text == "Run pnpm install in a project to repopulate needed packages." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestorePnpm, named_key: .None })
+    }
+    if raw_text == "Run cargo build; crates are downloaded again." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreCargo, named_key: .None })
+    }
+    if raw_text == "Run rustup update if you need to resume an interrupted install." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreRustup, named_key: .None })
+    }
+    if raw_text == "Run go mod download or go build to restore modules." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreGo, named_key: .None })
+    }
+    if raw_text == "Run your Gradle build; it repopulates the cache." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreGradle, named_key: .None })
+    }
+    if raw_text == "Run the tool again to re-download its cached assets." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreToolAssets, named_key: .None })
+    }
+    if raw_text == "macOS recreates the shared pasteboard automatically when you copy again." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestorePasteboard, named_key: .None })
+    }
+    if raw_text == "New crash reports are written automatically when an app crashes." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreCrashReports, named_key: .None })
+    }
+    if raw_text == "npx playwright install" {
+        return .Some(RestoreMapping { kind: .Other, key: .RestorePlaywright, named_key: .None })
+    }
+    if raw_text == "Reopen the JetBrains IDE; it rebuilds its indexes." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreJetbrains, named_key: .None })
+    }
+    if raw_text == "Run the package tool again to download any pruned data." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestorePackageTool, named_key: .None })
+    }
+    if raw_text == "Review and remove them yourself in Finder or the owning application." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreManual, named_key: .None })
+    }
+    if raw_text == "Remove models yourself with the owning app (for example `ollama rm`)." {
+        return .Some(RestoreMapping { kind: .Other, key: .RestoreManualModels, named_key: .None })
+    }
+    .None
+}
+
+priv fn is_generic_restore_owner(lower: str) -> bool {
+    lower == "application"
+        || lower == "browser"
+        || lower == "package tools"
+        || lower == "developer tools"
+        || lower == "macos"
+}
+
+priv fn resolve_restore_owner(path: str, path_to_owner: Map<str, str>) -> Option<str> {
+    if path_to_owner.get_cloned(path) is .Some(mapped_raw) {
+        let mapped = mapped_raw.trim()
+        if !mapped.is_empty() && !is_generic_restore_owner(std.text.lower(mapped)) {
+            return .Some(mapped)
+        }
+    }
+    let inferred = app_cache_name(path, "").trim()
+    if !inferred.is_empty() && !is_generic_restore_owner(std.text.lower(inferred)) {
+        return .Some(inferred)
+    }
+    .None
+}
+
+/// One deduplicated restore instruction group.
+@derive(Eq, Show)
+pub struct RestoreGroup {
+    pub id: str,
+    pub kind: RestoreKind,
+    pub key: Option<MsgKey>,
+    pub raw_text: str,
+    pub owners: Vec<str>,
+    pub count: u64,
+    pub paths: Vec<str>,
+}
+
+/// Restore instructions split into per-project commands and deduplicated app/system guidance.
+@derive(Eq, Show)
+pub struct GroupedRestoreGuidance {
+    pub project: Vec<RestoreGroup>,
+    pub other: Vec<RestoreGroup>,
+    pub total_count: u64,
+}
+
+priv struct MutableRestoreGroup {
+    priv id: str,
+    priv kind: RestoreKind,
+    priv key: Option<MsgKey>,
+    priv named_key: Option<MsgKey>,
+    priv raw_text: str,
+    priv owner_set: Set<str>,
+    priv owners: Vec<str>,
+    priv path_set: Set<str>,
+    priv paths: Vec<str>,
+}
+
+priv fn cmp_case_insensitive(a: str, b: str) -> Ordering {
+    let la = std.text.lower(a)
+    let lb = std.text.lower(b)
+    let primary = std.text.cmp(la, lb)
+    match primary {
+        .Equal => std.text.cmp(a, b),
+        other => other,
+    }
+}
+
+priv fn finalize_restore_group(group: MutableRestoreGroup) -> RestoreGroup {
+    let owners = group.owners.clone()
+    owners.sort_by { a, b => cmp_case_insensitive(a, b) }
+    let resolved_key: Option<MsgKey> = match group.named_key {
+        .Some(nk) if owners.len() > 0u64 => .Some(nk),
+        _ => group.key,
+    }
+    RestoreGroup {
+        id: group.id.clone(),
+        kind: group.kind,
+        key: resolved_key,
+        raw_text: group.raw_text.clone(),
+        owners,
+        count: group.paths.len(),
+        paths: group.paths.clone(),
+    }
+}
+
+priv fn add_to_restore_groups(
+    mut groups: Vec<MutableRestoreGroup>,
+    mut index_by_id: Map<str, u64>,
+    group_id: str,
+    kind: RestoreKind,
+    key: Option<MsgKey>,
+    named_key: Option<MsgKey>,
+    raw_text: str,
+    owner: Option<str>,
+    path: str,
+) {
+    let idx: u64 = match index_by_id.get_cloned(group_id) {
+        .Some(existing) => existing,
+        .None => {
+            let new_idx = groups.len()
+            index_by_id.insert(group_id.clone(), new_idx)
+            groups.push(MutableRestoreGroup {
+                id: group_id.clone(),
+                kind,
+                key,
+                named_key,
+                raw_text: raw_text.clone(),
+                owner_set: Set.new<str>(),
+                owners: [],
+                path_set: Set.new<str>(),
+                paths: [],
+            })
+            new_idx
+        }
+    }
+    if owner is .Some(o) {
+        if groups[idx].owner_set.insert(o.clone()) {
+            groups[idx].owners.push(o.clone())
+        }
+    }
+    if groups[idx].path_set.insert(path.clone()) {
+        groups[idx].paths.push(path.clone())
+    }
+}
+
+/// Deduplicates and groups post-cleanup `CleanResult.reinstall` hints.
+///
+/// Note: in `deslop_model.ReinstallHint`, `hint.owner` holds the candidate path from the
+/// `[path, instruction]` wire pair (matching Rust `CleanResult.reinstall` and `api.ts`).
+pub fn dedupe_restore_hints(
+    reinstall: [deslop_model.ReinstallHint],
+    path_to_owner: Map<str, str>,
+) -> GroupedRestoreGuidance {
+    let project_groups: Vec<MutableRestoreGroup> = []
+    let project_idx = Map.new<str, u64>()
+    let other_groups: Vec<MutableRestoreGroup> = []
+    let other_idx = Map.new<str, u64>()
+
+    for hint in reinstall {
+        let path = hint.owner.clone()
+        let raw_text = hint.instruction.trim()
+        let mapping = lookup_restore_mapping(raw_text)
+        let kind: RestoreKind = match mapping {
+            .Some(m) => m.kind,
+            .None => .Other,
+        }
+        let key: Option<MsgKey> = match mapping {
+            .Some(m) => .Some(m.key),
+            .None => .None,
+        }
+        let named_key: Option<MsgKey> = match mapping {
+            .Some(m) => m.named_key,
+            .None => .None,
+        }
+        let owner = resolve_restore_owner(path, path_to_owner)
+
+        let group_id = match kind {
+            .Project => {
+                let key_part = match key {
+                    .Some(k) => msg_key_id(k),
+                    .None => raw_text.clone(),
+                }
+                "project:${path}:${key_part}"
+            }
+            .Other => match key {
+                .Some(k) => "other:${msg_key_id(k)}",
+                .None => "other:raw:${raw_text}",
+            },
+        }
+
+        match kind {
+            .Project => add_to_restore_groups(
+                mut project_groups,
+                mut project_idx,
+                group_id,
+                kind,
+                key,
+                named_key,
+                raw_text,
+                owner,
+                path,
+            ),
+            .Other => add_to_restore_groups(
+                mut other_groups,
+                mut other_idx,
+                group_id,
+                kind,
+                key,
+                named_key,
+                raw_text,
+                owner,
+                path,
+            ),
+        }
+    }
+
+    let project: Vec<RestoreGroup> = Vec.with_capacity<RestoreGroup>(project_groups.len())
+    for g in project_groups {
+        project.push(finalize_restore_group(g))
+    }
+    let other: Vec<RestoreGroup> = Vec.with_capacity<RestoreGroup>(other_groups.len())
+    for g in other_groups {
+        other.push(finalize_restore_group(g))
+    }
+    let total_count = project.len() + other.len()
+    GroupedRestoreGuidance { project, other, total_count }
+}
+
+/// Convenience overload of `dedupe_restore_hints` with an empty path-to-owner map.
+pub fn dedupe_restore_hints_simple(
+    reinstall: [deslop_model.ReinstallHint],
+) -> GroupedRestoreGuidance {
+    let empty = Map.new<str, str>()
+    dedupe_restore_hints(reinstall, empty)
+}
+
+/// Renders one `RestoreGroup` into localized human-readable copy.
+pub fn format_restore_group(
+    group: RestoreGroup,
+    locale: deslop_model.SupportedLocale,
+) -> str {
+    let .Some(key) = group.key else {
+        return group.raw_text.clone()
+    }
+    if (key == .RestoreAppRecreateNamed
+        || key == .RestoreBrowserRecreateNamed
+        || key == .RestoreToolRebuildNamed)
+        && !group.owners.is_empty()
+    {
+        let owners_text = std.text.join(group.owners, ", ")
+        format_msg_1(key, locale, "owners", owners_text)
+    } else {
+        msg(key, locale)
+    }
+}

@@ -1,0 +1,1477 @@
+/// Fast, cancellable `O(N)` disk-map tree scanner with parallel top-level traversal over
+/// `std.tasks.PoolTasks`, sequential deterministic mode, hardlink `(volume, inode)` deduplication,
+/// cross-volume boundary guards, `SF_DATALESS` handling, tail aggregation, and `ExactRuleIndex`
+/// tagging.
+namespace deslop_map
+
+priv const PROGRESS_EMIT_NODES: u64 = 1_024u64
+
+/// Configuration governing depth, aggregation threshold, visible-tile cap, and cancellation mode.
+@derive(Copy, Eq, Show)
+pub struct MapScanOptions {
+    pub max_depth: u64 = DEFAULT_MAP_DEPTH,
+    pub min_size: u64 = DEFAULT_MAP_MIN_SIZE,
+    /// Maximum visible children retained per directory (including any aggregate tail node).
+    /// Set to `0` for unlimited children; defaults to `64` to fit Wave 3 `v.canvas` tile budget.
+    pub max_children_per_dir: u64 = DEFAULT_MAX_CHILDREN_PER_DIR,
+    /// When `false` (default, matching Rust), cancellation fails immediately with
+    /// `MapError.Cancelled`. When `true`, cancellation stops walking remaining subtrees and
+    /// returns the already-traversed partial snapshot with `is_partial: true`.
+    pub partial_on_cancel: bool = false,
+}
+
+/// Returns the default `MapScanOptions`.
+pub fn MapScanOptions.default() -> MapScanOptions {
+    MapScanOptions {}
+}
+
+/// Live progress update emitted during disk-map scanning.
+@derive(Eq, Show)
+pub struct MapScanProgress {
+    pub visited_nodes: u64 = 0u64,
+    pub scanned_bytes: u64 = 0u64,
+    pub current_folder: Option<str> = .None,
+}
+
+/// Shareable live progress sink allowing parallel `PoolTasks` workers to stream progress updates
+/// to a UI state mutex, channel, or test recorder without capturing non-`Shareable` closures.
+pub shareable service MapProgressSink default MapProgressSink.Noop {
+    fn on_progress(progress: MapScanProgress)
+}
+
+/// Default zero-overhead no-op layer for `MapProgressSink`.
+pub layer MapProgressSink.Noop: MapProgressSink {
+    fn on_progress(_progress: MapScanProgress) {}
+}
+
+/// Expands `~` and `~/...` against `home`, then lexically normalizes for `platform`.
+pub fn expand_under_home(input: str, home: str, platform: deslop_model.PlatformKind) -> str {
+    let trimmed = input.trim()
+    if trimmed == "~" {
+        return deslop_rules.path_normalize(home, platform)
+    }
+    if trimmed.starts_with("~/") || (platform is .Windows && trimmed.starts_with(r"~\")) {
+        let rest: view str = trimmed[2u64..trimmed.len()]
+        return deslop_rules.path_join(home, rest.to_owned(), platform)
+    }
+    deslop_rules.path_normalize(trimmed, platform)
+}
+
+/// Canonicalizes `home` via `PlatformFs.canonicalize` with lexical normalization fallback.
+priv fn canonical_home(home: str, platform: deslop_model.PlatformKind) -> str
+    needs { deslop_model.PlatformFs }
+{
+    let raw = match try deslop_model.PlatformFs.canonicalize(home) {
+        .Ok(c) => c,
+        .Err(_) => home.clone(),
+    }
+    deslop_rules.path_normalize(raw, platform)
+}
+
+/// Resolves, canonicalizes, and validates a user-selected disk-map root directory:
+/// - expands `~` / `~/...` against `home`
+/// - rejects symlinks via `lstat` before and after canonicalization
+/// - verifies the target is an existing directory
+/// - enforces containment within `home` (`MapError.OutsideHome` otherwise)
+pub fn resolve_map_root(
+    input: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> str needs { deslop_model.PlatformFs } fails { MapError } {
+    if input.trim().is_empty() {
+        fail .InvalidPath { path: "", detail: "map root path must not be empty" }
+    }
+    let canon_home = canonical_home(home, platform)
+    let expanded = expand_under_home(input, canon_home, platform)
+    let (canonical, meta) = safe_metadata(expanded, platform)?
+    if meta.kind != .Dir {
+        fail .NotDirectory { path: canonical }
+    }
+    if !deslop_rules.path_starts_with_for(canonical, canon_home, platform) {
+        fail .OutsideHome { path: canonical }
+    }
+    canonical
+}
+
+/// Validates a folder path before persisting it as `AppPreferences.last_map_folder`
+/// (rejects symlinks, non-directories, and paths outside `home`).
+pub fn validated_map_folder(
+    path: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> str needs { deslop_model.PlatformFs } fails { MapError } {
+    let canon_home = canonical_home(home, platform)
+    let (canonical, meta) = safe_metadata(path, platform)?
+    if meta.kind != .Dir {
+        fail .NotDirectory { path: canonical }
+    }
+    if !deslop_rules.path_starts_with_for(canonical, canon_home, platform) {
+        fail .OutsideHome { path: canonical }
+    }
+    canonical
+}
+
+/// Parallel disk-map scan with full production defaults: builds a HashDoS-safe `ExactRuleIndex`
+/// from `env`, traverses top-level child directories in parallel via `std.tasks.Tasks`
+/// (`PoolTasks`), streams live progress through `MapProgressSink`, mints a restart-safe unique
+/// snapshot ID, and returns both `MapSnapshot` and `MapSnapshotIndex`.
+pub fn create_map_snapshot_with_options(
+    root_input: str,
+    home: str,
+    env: deslop_rules.RuleEnv,
+    platform: deslop_model.PlatformKind,
+    options: MapScanOptions,
+    cancel: std.sync.Atomic<bool>,
+) -> MapSnapshotBundle
+    needs {
+        deslop_model.PlatformFs,
+        std.tasks.Tasks,
+        std.sys.Clock,
+        std.sys.Random,
+        MapProgressSink,
+    }
+    fails { MapError }
+{
+    if is_cancelled(cancel) && !options.partial_on_cancel {
+        fail .Cancelled
+    }
+    let canonical_root = resolve_map_root(root_input, home, platform)?
+    let canon_home = canonical_home(home, platform)
+    let now_ns = std.time.wall_ns()
+    let now_secs = if now_ns > 0i64 { now_ns / 1_000_000_000i64 } else { 0i64 }
+    let created_at = if now_secs > 0i64 { now_secs.to_u64() } else { 0u64 }
+    let rule_index = try {
+        deslop_rules.exact_rule_index_with_env_at(canon_home, env, platform, now_secs)?
+    } catch {
+        err => fail .Io { detail: "failed to initialize rule index: ${err.path}" },
+    }
+    let snapshot_id = next_map_snapshot_id("scan")
+    create_map_snapshot_parallel_with_index(
+        canonical_root,
+        rule_index,
+        platform,
+        options,
+        snapshot_id,
+        created_at,
+        cancel,
+    )?
+}
+
+/// Parallel disk-map scan using a caller-supplied `ExactRuleIndex`, explicit `snapshot_id`, and
+/// `created_at` (zero `Clock` / `Random` requirements; uses `std.tasks.Tasks` for top-level
+/// directory fan-out and `MapProgressSink` for live progress).
+pub fn create_map_snapshot_parallel_with_index(
+    canonical_root: str,
+    rule_index: deslop_rules.ExactRuleIndex,
+    platform: deslop_model.PlatformKind,
+    options: MapScanOptions,
+    snapshot_id: str,
+    created_at: u64,
+    cancel: std.sync.Atomic<bool>,
+) -> MapSnapshotBundle
+    needs { deslop_model.PlatformFs, std.tasks.Tasks, MapProgressSink }
+    fails { MapError }
+{
+    if is_cancelled(cancel) && !options.partial_on_cancel {
+        fail .Cancelled
+    }
+    let walk_opts = clamp_scan_options(options)
+    let (raw_tree, skipped_nodes, was_cancelled) = scan_tree_parallel(
+        canonical_root,
+        platform,
+        walk_opts,
+        cancel,
+    )?
+    let nodes: Map<str, MapNodeRecord> = Map.new()
+    let next_node: u64 = 1u64
+    let root_node = materialize_map_node(
+        move raw_tree,
+        rule_index,
+        canonical_root,
+        snapshot_id,
+        platform,
+        mut next_node,
+        mut nodes,
+        cancel,
+        walk_opts.partial_on_cancel,
+    )?
+    let snap = deslop_model.MapSnapshot {
+        id: snapshot_id.clone(),
+        created_at,
+        is_partial: skipped_nodes > 0u64 || was_cancelled,
+        skipped_nodes,
+        root: move root_node,
+    }
+    let index = MapSnapshotIndex {
+        snapshot_id: snapshot_id.clone(),
+        root_path: canonical_root.clone(),
+        nodes: move nodes,
+        seq: 0u64,
+    }
+    MapSnapshotBundle { snapshot: move snap, index: move index }
+}
+
+/// Deterministic sequential disk-map scan requiring ONLY `deslop_model.PlatformFs`.
+/// Ideal for deterministic tests and single-threaded callers that pass an inline `on_progress`
+/// callback capturing local state.
+pub fn create_map_snapshot_deterministic(
+    root_input: str,
+    home: str,
+    rule_index: deslop_rules.ExactRuleIndex,
+    platform: deslop_model.PlatformKind,
+    options: MapScanOptions,
+    snapshot_id: str,
+    created_at: u64,
+    cancel: std.sync.Atomic<bool>,
+    on_progress: (MapScanProgress) -> (),
+) -> MapSnapshotBundle
+    needs { deslop_model.PlatformFs }
+    fails { MapError }
+{
+    if is_cancelled(cancel) && !options.partial_on_cancel {
+        fail .Cancelled
+    }
+    let canonical_root = resolve_map_root(root_input, home, platform)?
+    let walk_opts = clamp_scan_options(options)
+    let (raw_tree, skipped_nodes, was_cancelled) = scan_tree_sequential(
+        canonical_root,
+        platform,
+        walk_opts,
+        cancel,
+        on_progress,
+    )?
+    let nodes: Map<str, MapNodeRecord> = Map.new()
+    let next_node: u64 = 1u64
+    let root_node = materialize_map_node(
+        move raw_tree,
+        rule_index,
+        canonical_root,
+        snapshot_id,
+        platform,
+        mut next_node,
+        mut nodes,
+        cancel,
+        walk_opts.partial_on_cancel,
+    )?
+    let snap = deslop_model.MapSnapshot {
+        id: snapshot_id.clone(),
+        created_at,
+        is_partial: skipped_nodes > 0u64 || was_cancelled,
+        skipped_nodes,
+        root: move root_node,
+    }
+    let index = MapSnapshotIndex {
+        snapshot_id: snapshot_id.clone(),
+        root_path: canonical_root.clone(),
+        nodes: move nodes,
+        seq: 0u64,
+    }
+    MapSnapshotBundle { snapshot: move snap, index: move index }
+}
+
+/// Iterative post-order materializer assigning unique display node IDs, tagging exact rule roots
+/// in `O(1)` per node via `rule_index.lookup`, setting `can_reveal`, and recording verified
+/// `(canonical_path, FileIdentity)` pairs for `resolve_map_node_verified`.
+pub fn materialize_map_node(
+    move root_node: deslop_model.MapNode,
+    rule_index: deslop_rules.ExactRuleIndex,
+    canonical_root: str,
+    snapshot_id: str,
+    platform: deslop_model.PlatformKind,
+    mut next_node: u64,
+    mut nodes: Map<str, MapNodeRecord>,
+    cancel: std.sync.Atomic<bool>,
+    allow_partial_on_cancel: bool,
+) -> deslop_model.MapNode
+    needs { deslop_model.PlatformFs }
+    fails { MapError }
+{
+    let stack: Vec<MaterializeFrame> = []
+    stack.push(make_materialize_frame(move root_node))
+
+    loop {
+        if is_cancelled(cancel) && !allow_partial_on_cancel {
+            fail .Cancelled
+        }
+        let top_idx = stack.len() - 1u64
+        let next_child: Option<deslop_model.MapNode> =
+            if stack[top_idx].pending_idx < stack[top_idx].pending.len() {
+                let ci = stack[top_idx].pending_idx
+                stack[top_idx].pending_idx = ci + 1u64
+                .Some(std.mem.replace(mut stack[top_idx].pending[ci], empty_placeholder_node()))
+            } else {
+                .None
+            }
+        match next_child {
+            .Some(child) => {
+                stack.push(make_materialize_frame(move child))
+                continue
+            }
+            .None => {}
+        }
+
+        let .Ok(frame) = try stack.pop() else {
+            fail .Io { detail: "materialize stack unexpectedly empty" }
+        }
+        let node = move frame.node
+        node.children = move frame.children
+
+        let id = "map-node-$snapshot_id-$next_node"
+        next_node += 1u64
+        node.id = id.clone()
+        node.can_reveal = false
+        node.cleanup_rule_id = .None
+
+        if !node.is_aggregate {
+            match try safe_metadata(node.path, platform) {
+                .Ok((canonical_path, meta)) => {
+                    if deslop_rules.path_starts_with_for(canonical_path, canonical_root, platform) {
+                        node.cleanup_rule_id = rule_index.lookup(canonical_path)
+                        node.can_reveal = true
+                        nodes.insert(
+                            move id,
+                            MapNodeRecord {
+                                canonical_path: move canonical_path,
+                                identity: meta.identity,
+                            },
+                        )
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+
+        if stack.is_empty() {
+            return node
+        }
+        let parent_idx = stack.len() - 1u64
+        stack[parent_idx].children.push(move node)
+    }
+}
+
+priv struct MaterializeFrame {
+    node: deslop_model.MapNode,
+    pending: Vec<deslop_model.MapNode>,
+    pending_idx: u64,
+    children: Vec<deslop_model.MapNode>,
+}
+
+priv fn make_materialize_frame(move node: deslop_model.MapNode) -> MaterializeFrame {
+    let raw_children = std.mem.take(mut node.children)
+    let cap = raw_children.len()
+    MaterializeFrame {
+        node: move node,
+        pending: move raw_children,
+        pending_idx: 0u64,
+        children: Vec.with_capacity<deslop_model.MapNode>(cap),
+    }
+}
+
+priv fn empty_placeholder_node() -> deslop_model.MapNode {
+    deslop_model.MapNode {}
+}
+
+// ============================================================================
+// Internal Walker State & Deduplication
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv struct InodeKey {
+    volume: u64,
+    lo: u64,
+    hi: u64,
+}
+
+priv fn inode_key_from(id: deslop_model.FileIdentity) -> Option<InodeKey> {
+    if id.file_id_lo == 0u64 && id.file_id_hi == 0u64 {
+        .None
+    } else {
+        .Some(InodeKey { volume: id.volume, lo: id.file_id_lo, hi: id.file_id_hi })
+    }
+}
+
+/// 4-way sharded inline-mutex inode set minimizing cross-thread contention during parallel
+/// top-level subtree traversal while deduplicating hardlinks across the entire root tree.
+priv linear struct ShardedInodes {
+    s0: std.sync.Mutex<Set<InodeKey>>,
+    s1: std.sync.Mutex<Set<InodeKey>>,
+    s2: std.sync.Mutex<Set<InodeKey>>,
+    s3: std.sync.Mutex<Set<InodeKey>>,
+}
+
+priv fn ShardedInodes.new() -> ShardedInodes {
+    ShardedInodes {
+        s0: std.sync.Mutex.new<Set<InodeKey>>(Set.new()),
+        s1: std.sync.Mutex.new<Set<InodeKey>>(Set.new()),
+        s2: std.sync.Mutex.new<Set<InodeKey>>(Set.new()),
+        s3: std.sync.Mutex.new<Set<InodeKey>>(Set.new()),
+    }
+}
+
+priv fn ShardedInodes.claim(seen: ShardedInodes, id: deslop_model.FileIdentity) -> bool {
+    let .Some(key) = inode_key_from(id) else {
+        return true
+    }
+    let shard = (key.lo ^ (key.lo >> 16u64) ^ key.volume) & 3u64
+    if shard == 0u64 {
+        seen.s0.with { mut set => set.insert(key) }
+    } else if shard == 1u64 {
+        seen.s1.with { mut set => set.insert(key) }
+    } else if shard == 2u64 {
+        seen.s2.with { mut set => set.insert(key) }
+    } else {
+        seen.s3.with { mut set => set.insert(key) }
+    }
+}
+
+priv fn ShardedInodes.close(move seen: ShardedInodes) {
+    let ShardedInodes { s0, s1, s2, s3 } = move seen
+    let _ = std.sync.Mutex.into_inner(move s0)
+    let _ = std.sync.Mutex.into_inner(move s1)
+    let _ = std.sync.Mutex.into_inner(move s2)
+    let _ = std.sync.Mutex.into_inner(move s3)
+}
+
+/// Thread-safe progress aggregator used by parallel workers.
+priv linear struct SharedProgress {
+    visited: std.sync.Atomic<u64>,
+    bytes: std.sync.Atomic<u64>,
+    since_emit: std.sync.Atomic<u64>,
+    emit_lock: std.sync.Mutex<()>,
+}
+
+priv fn SharedProgress.new() -> SharedProgress {
+    SharedProgress {
+        visited: std.sync.Atomic.new<u64>(0u64),
+        bytes: std.sync.Atomic.new<u64>(0u64),
+        since_emit: std.sync.Atomic.new<u64>(0u64),
+        emit_lock: std.sync.Mutex.new<()>(()),
+    }
+}
+
+priv fn SharedProgress.record(
+    prog: SharedProgress,
+    nodes: u64,
+    bytes: u64,
+    folder: Option<str>,
+) needs { MapProgressSink } {
+    let total_nodes = prog.visited.fetch_add(nodes, std.sync.Ordering.Relaxed) + nodes
+    let total_bytes = prog.bytes.fetch_add(bytes, std.sync.Ordering.Relaxed) + bytes
+    let pending = prog.since_emit.fetch_add(nodes, std.sync.Ordering.Relaxed) + nodes
+    if pending >= PROGRESS_EMIT_NODES {
+        prog.since_emit.store(0u64, std.sync.Ordering.Relaxed)
+        prog.emit_lock.with { _unit =>
+            MapProgressSink.on_progress(MapScanProgress {
+                visited_nodes: total_nodes,
+                scanned_bytes: total_bytes,
+                current_folder: folder.clone(),
+            })
+        }
+    }
+}
+
+priv fn SharedProgress.flush(prog: SharedProgress, folder: Option<str>) needs { MapProgressSink } {
+    prog.since_emit.store(0u64, std.sync.Ordering.Relaxed)
+    let total_nodes = prog.visited.load(std.sync.Ordering.Relaxed)
+    let total_bytes = prog.bytes.load(std.sync.Ordering.Relaxed)
+    prog.emit_lock.with { _unit =>
+        MapProgressSink.on_progress(MapScanProgress {
+            visited_nodes: total_nodes,
+            scanned_bytes: total_bytes,
+            current_folder: folder.clone(),
+        })
+    }
+}
+
+priv fn SharedProgress.close(move prog: SharedProgress) {
+    let SharedProgress { visited, bytes, since_emit, emit_lock } = move prog
+    let _ = std.sync.Atomic.into_inner(move visited)
+    let _ = std.sync.Atomic.into_inner(move bytes)
+    let _ = std.sync.Atomic.into_inner(move since_emit)
+    let _ = std.sync.Mutex.into_inner(move emit_lock)
+}
+
+priv struct SeqProgress {
+    visited_nodes: u64 = 0u64,
+    scanned_bytes: u64 = 0u64,
+    since_emit: u64 = 0u64,
+    current_folder: Option<str> = .None,
+}
+
+priv fn seq_progress_record(
+    mut prog: SeqProgress,
+    nodes: u64,
+    bytes: u64,
+    on_progress: (MapScanProgress) -> (),
+) {
+    prog.visited_nodes = std.u64.saturating_add(prog.visited_nodes, nodes)
+    prog.scanned_bytes = std.u64.saturating_add(prog.scanned_bytes, bytes)
+    prog.since_emit = std.u64.saturating_add(prog.since_emit, nodes)
+    if prog.since_emit >= PROGRESS_EMIT_NODES {
+        seq_progress_flush(mut prog, on_progress)
+    }
+}
+
+priv fn seq_progress_flush(mut prog: SeqProgress, on_progress: (MapScanProgress) -> ()) {
+    prog.since_emit = 0u64
+    on_progress(MapScanProgress {
+        visited_nodes: prog.visited_nodes,
+        scanned_bytes: prog.scanned_bytes,
+        current_folder: prog.current_folder.clone(),
+    })
+}
+
+priv struct SubtreeOutcome {
+    node: Option<deslop_model.MapNode>,
+    skipped_nodes: u64,
+    was_cancelled: bool,
+}
+
+priv fn clamp_scan_options(options: MapScanOptions) -> MapScanOptions {
+    let depth = if options.max_depth > MAX_MAP_DEPTH {
+        MAX_MAP_DEPTH
+    } else {
+        options.max_depth
+    }
+    MapScanOptions {
+        max_depth: depth,
+        min_size: options.min_size,
+        max_children_per_dir: options.max_children_per_dir,
+        partial_on_cancel: options.partial_on_cancel,
+    }
+}
+
+priv fn is_cancelled(cancel: std.sync.Atomic<bool>) -> bool {
+    cancel.load(std.sync.Ordering.Acquire) || std.tasks.scope_cancelled()
+}
+
+priv fn allocated_file_bytes(stat: deslop_model.FileStat) -> u64 {
+    if stat.is_dataless { 0u64 } else { stat.allocated_bytes }
+}
+
+priv fn display_name(path: str, platform: deslop_model.PlatformKind) -> str {
+    match deslop_rules.path_file_name(path, platform) {
+        .Some(name) => if name.is_empty() { "/" } else { name },
+        .None => if path.is_empty() { "/" } else { path.clone() },
+    }
+}
+
+priv fn claim_seq_inode(mut seen: Set<InodeKey>, id: deslop_model.FileIdentity) -> bool {
+    match inode_key_from(id) {
+        .Some(key) => seen.insert(key),
+        .None => true,
+    }
+}
+
+// ============================================================================
+// Aggregation (min_size + max_children_per_dir preserving exact total bytes)
+// ============================================================================
+
+priv fn cmp_child_desc(a: deslop_model.MapNode, b: deslop_model.MapNode) -> Ordering {
+    if a.size > b.size {
+        .Less
+    } else if a.size < b.size {
+        .Greater
+    } else {
+        match a.name.cmp(b.name) {
+            .Equal => a.path.cmp(b.path),
+            ord => ord,
+        }
+    }
+}
+
+/// Computes exact total size for `node` from all discovered children, sorts kept children
+/// descending by size, and folds sub-threshold (`< min_size`) and overflow (`> max_children_per_dir`)
+/// entries into a single non-revealable aggregate node while preserving exact total bytes.
+pub fn aggregate_children(
+    move node: deslop_model.MapNode,
+    min_size: u64,
+    max_children_per_dir: u64,
+) -> deslop_model.MapNode {
+    let raw_children = std.mem.take(mut node.children)
+    let total_size: u64 = 0u64
+    let keep: Vec<deslop_model.MapNode> = []
+    let agg_count: u64 = 0u64
+    let agg_size: u64 = 0u64
+
+    for i in 0u64..raw_children.len() {
+        let child = std.mem.replace(mut raw_children[i], empty_placeholder_node())
+        total_size = std.u64.saturating_add(total_size, child.size)
+        if child.size >= min_size {
+            keep.push(move child)
+        } else {
+            agg_count += 1u64
+            agg_size = std.u64.saturating_add(agg_size, child.size)
+        }
+    }
+
+    keep.sort_by { a, b => cmp_child_desc(a, b) }
+
+    if max_children_per_dir > 0u64 {
+        let has_small_agg = agg_count > 0u64 && agg_size > 0u64
+        if has_small_agg {
+            let max_keep = max_children_per_dir - 1u64
+            if keep.len() > max_keep {
+                let kept_trimmed: Vec<deslop_model.MapNode> =
+                    Vec.with_capacity<deslop_model.MapNode>(max_keep + 1u64)
+                for i in 0u64..keep.len() {
+                    let child = std.mem.replace(mut keep[i], empty_placeholder_node())
+                    if i < max_keep {
+                        kept_trimmed.push(move child)
+                    } else {
+                        agg_count += 1u64
+                        agg_size = std.u64.saturating_add(agg_size, child.size)
+                    }
+                }
+                keep = move kept_trimmed
+            }
+        } else if keep.len() > max_children_per_dir {
+            let max_keep = max_children_per_dir - 1u64
+            let overflow_size: u64 = 0u64
+            for i in max_keep..keep.len() {
+                overflow_size = std.u64.saturating_add(overflow_size, keep[i].size)
+            }
+            if overflow_size > 0u64 {
+                let kept_trimmed: Vec<deslop_model.MapNode> =
+                    Vec.with_capacity<deslop_model.MapNode>(max_keep + 1u64)
+                for i in 0u64..keep.len() {
+                    let child = std.mem.replace(mut keep[i], empty_placeholder_node())
+                    if i < max_keep {
+                        kept_trimmed.push(move child)
+                    } else {
+                        agg_count += 1u64
+                        agg_size = std.u64.saturating_add(agg_size, child.size)
+                    }
+                }
+                keep = move kept_trimmed
+            } else {
+                // Overflow entries are all 0-byte items; cap cleanly to `max_children_per_dir`.
+                let kept_trimmed: Vec<deslop_model.MapNode> =
+                    Vec.with_capacity<deslop_model.MapNode>(max_children_per_dir)
+                for i in 0u64..max_children_per_dir {
+                    let child = std.mem.replace(mut keep[i], empty_placeholder_node())
+                    kept_trimmed.push(move child)
+                }
+                keep = move kept_trimmed
+            }
+        }
+    }
+
+    if agg_count > 0u64 && agg_size > 0u64 {
+        keep.push(deslop_model.MapNode {
+            id: "",
+            name: "… $agg_count smaller items",
+            path: node.path.clone(),
+            size: agg_size,
+            is_dir: true,
+            can_reveal: false,
+            is_aggregate: true,
+            aggregate_count: .Some(agg_count),
+            cleanup_rule_id: .None,
+            children: [],
+        })
+    }
+
+    node.size = total_size
+    node.children = move keep
+    node
+}
+
+// ============================================================================
+// Sequential Deterministic Traversal
+// ============================================================================
+
+priv fn scan_tree_sequential(
+    canonical_root: str,
+    platform: deslop_model.PlatformKind,
+    opts: MapScanOptions,
+    cancel: std.sync.Atomic<bool>,
+    on_progress: (MapScanProgress) -> (),
+) -> (deslop_model.MapNode, u64, bool)
+    needs { deslop_model.PlatformFs }
+    fails { MapError }
+{
+    let root_stat = try { deslop_model.PlatformFs.lstat(canonical_root)? } catch {
+        err => fail .Fs { error: err },
+    }
+    if root_stat.kind == .Symlink {
+        fail .IsSymlink { path: canonical_root.clone() }
+    }
+    if root_stat.kind != .Dir {
+        fail .NotDirectory { path: canonical_root.clone() }
+    }
+    let root_volume = root_stat.identity.volume
+    let seen: Set<InodeKey> = Set.new()
+    let skipped: u64 = 0u64
+    let was_cancelled: bool = false
+    let prog = SeqProgress {}
+
+    let maybe_node = build_node_seq(
+        canonical_root,
+        0u64,
+        root_volume,
+        platform,
+        opts,
+        mut seen,
+        cancel,
+        mut skipped,
+        mut was_cancelled,
+        mut prog,
+        on_progress,
+    )?
+    prog.current_folder = .None
+    seq_progress_flush(mut prog, on_progress)
+
+    match maybe_node {
+        .Some(root_node) => (move root_node, skipped, was_cancelled),
+        .None => fail .InvalidPath {
+            path: canonical_root.clone(),
+            detail: "selected map root is unavailable",
+        },
+    }
+}
+
+priv fn build_node_seq(
+    path: str,
+    depth: u64,
+    root_volume: u64,
+    platform: deslop_model.PlatformKind,
+    opts: MapScanOptions,
+    mut seen: Set<InodeKey>,
+    cancel: std.sync.Atomic<bool>,
+    mut skipped: u64,
+    mut was_cancelled: bool,
+    mut prog: SeqProgress,
+    on_progress: (MapScanProgress) -> (),
+) -> Option<deslop_model.MapNode>
+    needs { deslop_model.PlatformFs }
+    fails { MapError }
+{
+    if is_cancelled(cancel) {
+        if opts.partial_on_cancel {
+            was_cancelled = true
+            skipped += 1u64
+            return .None
+        }
+        fail .Cancelled
+    }
+    let name = display_name(path, platform)
+    let meta = try { deslop_model.PlatformFs.lstat(path)? } catch {
+        err => {
+            if depth == 0u64 {
+                fail .Fs { error: err }
+            }
+            skipped += 1u64
+            seq_progress_record(mut prog, 1u64, 0u64, on_progress)
+            return .None
+        }
+    }
+    if depth > 0u64 && meta.identity.volume != root_volume {
+        return .None
+    }
+    if meta.kind == .Symlink {
+        seq_progress_record(mut prog, 1u64, 0u64, on_progress)
+        return .Some(deslop_model.MapNode {
+            id: "",
+            name,
+            path: path.clone(),
+            size: 0u64,
+            is_dir: false,
+            can_reveal: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+            children: [],
+        })
+    }
+    if meta.kind != .Dir {
+        let size = if meta.kind == .File {
+            if claim_seq_inode(mut seen, meta.identity) {
+                allocated_file_bytes(meta)
+            } else {
+                0u64
+            }
+        } else {
+            0u64
+        }
+        seq_progress_record(mut prog, 1u64, size, on_progress)
+        return .Some(deslop_model.MapNode {
+            id: "",
+            name,
+            path: path.clone(),
+            size,
+            is_dir: false,
+            can_reveal: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+            children: [],
+        })
+    }
+    if depth >= opts.max_depth {
+        let size = walk_size_seq(
+            path,
+            root_volume,
+            platform,
+            opts.partial_on_cancel,
+            mut seen,
+            cancel,
+            mut skipped,
+            mut was_cancelled,
+            mut prog,
+            on_progress,
+        )?
+        return .Some(deslop_model.MapNode {
+            id: "",
+            name,
+            path: path.clone(),
+            size,
+            is_dir: true,
+            can_reveal: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+            children: [],
+        })
+    }
+
+    seq_progress_record(mut prog, 1u64, 0u64, on_progress)
+    let entries = try { deslop_model.PlatformFs.list_dir(path)? } catch {
+        err => {
+            if depth == 0u64 {
+                fail .Fs { error: err }
+            }
+            skipped += 1u64
+            return .Some(deslop_model.MapNode {
+                id: "",
+                name,
+                path: path.clone(),
+                size: 0u64,
+                is_dir: true,
+                can_reveal: false,
+                is_aggregate: false,
+                aggregate_count: .None,
+                cleanup_rule_id: .None,
+                children: [],
+            })
+        }
+    }
+
+    let children: Vec<deslop_model.MapNode> = []
+    for entry in entries {
+        if is_cancelled(cancel) {
+            if opts.partial_on_cancel {
+                was_cancelled = true
+                skipped += 1u64
+                break
+            }
+            fail .Cancelled
+        }
+        let is_top_dir = depth == 0u64 && entry.kind == .Dir
+        if depth == 0u64 {
+            prog.current_folder = if is_top_dir { .Some(entry.name.clone()) } else { .None }
+        }
+        let child_path = deslop_rules.path_join(path, entry.name, platform)
+        let built = build_node_seq(
+            child_path,
+            depth + 1u64,
+            root_volume,
+            platform,
+            opts,
+            mut seen,
+            cancel,
+            mut skipped,
+            mut was_cancelled,
+            mut prog,
+            on_progress,
+        )?
+        if built is .Some(child_node) {
+            children.push(move child_node)
+        }
+        if is_top_dir {
+            seq_progress_flush(mut prog, on_progress)
+        }
+        if was_cancelled {
+            break
+        }
+    }
+
+    let raw_node = deslop_model.MapNode {
+        id: "",
+        name,
+        path: path.clone(),
+        size: 0u64,
+        is_dir: true,
+        can_reveal: false,
+        is_aggregate: false,
+        aggregate_count: .None,
+        cleanup_rule_id: .None,
+        children: move children,
+    }
+    .Some(aggregate_children(move raw_node, opts.min_size, opts.max_children_per_dir))
+}
+
+priv fn walk_size_seq(
+    start_path: str,
+    root_volume: u64,
+    platform: deslop_model.PlatformKind,
+    partial_on_cancel: bool,
+    mut seen: Set<InodeKey>,
+    cancel: std.sync.Atomic<bool>,
+    mut skipped: u64,
+    mut was_cancelled: bool,
+    mut prog: SeqProgress,
+    on_progress: (MapScanProgress) -> (),
+) -> u64
+    needs { deslop_model.PlatformFs }
+    fails { MapError }
+{
+    let pending: Vec<str> = [start_path.clone()]
+    let total: u64 = 0u64
+    loop {
+        let .Ok(current) = try pending.pop() else {
+            break
+        }
+        if is_cancelled(cancel) {
+            if partial_on_cancel {
+                was_cancelled = true
+                skipped += 1u64
+                break
+            }
+            fail .Cancelled
+        }
+        let meta = match try deslop_model.PlatformFs.lstat(current) {
+            .Ok(m) => m,
+            .Err(_) => {
+                skipped += 1u64
+                seq_progress_record(mut prog, 1u64, 0u64, on_progress)
+                continue
+            }
+        }
+        if meta.identity.volume != root_volume {
+            continue
+        }
+        if meta.kind == .Symlink {
+            seq_progress_record(mut prog, 1u64, 0u64, on_progress)
+            continue
+        }
+        if meta.kind == .File {
+            let size = if claim_seq_inode(mut seen, meta.identity) {
+                allocated_file_bytes(meta)
+            } else {
+                0u64
+            }
+            total = std.u64.saturating_add(total, size)
+            seq_progress_record(mut prog, 1u64, size, on_progress)
+            continue
+        }
+        if meta.kind != .Dir {
+            seq_progress_record(mut prog, 1u64, 0u64, on_progress)
+            continue
+        }
+        seq_progress_record(mut prog, 1u64, 0u64, on_progress)
+        match try deslop_model.PlatformFs.list_dir(current) {
+            .Ok(entries) => {
+                for entry in entries {
+                    pending.push(deslop_rules.path_join(current, entry.name, platform))
+                }
+            }
+            .Err(_) => {
+                skipped += 1u64
+            }
+        }
+    }
+    total
+}
+
+// ============================================================================
+// Parallel Top-Level Traversal (`std.tasks.Tasks` / `PoolTasks`)
+// ============================================================================
+
+priv fn scan_tree_parallel(
+    canonical_root: str,
+    platform: deslop_model.PlatformKind,
+    opts: MapScanOptions,
+    cancel: std.sync.Atomic<bool>,
+) -> (deslop_model.MapNode, u64, bool)
+    needs { deslop_model.PlatformFs, std.tasks.Tasks, MapProgressSink }
+    fails { MapError }
+{
+    let root_stat = try { deslop_model.PlatformFs.lstat(canonical_root)? } catch {
+        err => fail .Fs { error: err },
+    }
+    if root_stat.kind == .Symlink {
+        fail .IsSymlink { path: canonical_root.clone() }
+    }
+    if root_stat.kind != .Dir {
+        fail .NotDirectory { path: canonical_root.clone() }
+    }
+    let root_volume = root_stat.identity.volume
+    let root_name = display_name(canonical_root, platform)
+
+    let seen = ShardedInodes.new()
+    defer ShardedInodes.close(move seen)
+    let prog = SharedProgress.new()
+    defer SharedProgress.close(move prog)
+
+    if opts.max_depth == 0u64 {
+        let skipped: u64 = 0u64
+        let was_cancelled: bool = false
+        let size = walk_size_par(
+            canonical_root,
+            root_volume,
+            platform,
+            opts.partial_on_cancel,
+            seen,
+            cancel,
+            mut skipped,
+            mut was_cancelled,
+            prog,
+            .None,
+        )?
+        prog.flush(.None)
+        let node = deslop_model.MapNode {
+            id: "",
+            name: root_name,
+            path: canonical_root.clone(),
+            size,
+            is_dir: true,
+            can_reveal: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+            children: [],
+        }
+        return (move node, skipped, was_cancelled)
+    }
+
+    prog.record(1u64, 0u64, .None)
+    let entries = try { deslop_model.PlatformFs.list_dir(canonical_root)? } catch {
+        err => fail .Fs { error: err },
+    }
+
+    let dir_count: u64 = 0u64
+    for entry in entries {
+        if entry.kind == .Dir {
+            dir_count += 1u64
+        }
+    }
+
+    let children: Vec<deslop_model.MapNode> = []
+    let total_skipped: u64 = 0u64
+    let any_cancelled: bool = false
+
+    if dir_count > 1u64 && entries.len() > 1u64 {
+        let entry_count = entries.len()
+        let entry_view = entries.view_of()
+        let max_workers = if entry_count < MAX_MAP_WORKERS { entry_count } else { MAX_MAP_WORKERS }
+
+        if opts.partial_on_cancel {
+            let outcomes = std.tasks.for_n_bounded<SubtreeOutcome>(
+                entry_count,
+                max_workers,
+                |idx: u64| -> SubtreeOutcome {
+                    let entry = entry_view[idx]
+                    if is_cancelled(cancel) {
+                        return SubtreeOutcome { node: .None, skipped_nodes: 1u64, was_cancelled: true }
+                    }
+                    let child_path = deslop_rules.path_join(canonical_root, entry.name, platform)
+                    let folder_label: Option<str> = if entry.kind == .Dir {
+                        .Some(entry.name.clone())
+                    } else {
+                        .None
+                    }
+                    let local_skipped: u64 = 0u64
+                    let local_cancelled: bool = false
+                    let built: Option<deslop_model.MapNode> = match try build_node_par(
+                        child_path,
+                        1u64,
+                        root_volume,
+                        platform,
+                        opts,
+                        seen,
+                        cancel,
+                        mut local_skipped,
+                        mut local_cancelled,
+                        prog,
+                        folder_label,
+                    ) {
+                        .Ok(m) => m,
+                        .Err(_) => {
+                            local_cancelled = true
+                            local_skipped += 1u64
+                            .None
+                        }
+                    }
+                    if entry.kind == .Dir {
+                        prog.flush(folder_label)
+                    }
+                    SubtreeOutcome {
+                        node: move built,
+                        skipped_nodes: local_skipped,
+                        was_cancelled: local_cancelled,
+                    }
+                },
+            )
+            for i in 0u64..outcomes.len() {
+                total_skipped = std.u64.saturating_add(total_skipped, outcomes[i].skipped_nodes)
+                if outcomes[i].was_cancelled {
+                    any_cancelled = true
+                }
+                if std.mem.take(mut outcomes[i].node) is .Some(child_node) {
+                    children.push(move child_node)
+                }
+            }
+        } else {
+            let outcomes_res = std.tasks.all_n<SubtreeOutcome, MapError>(
+                entry_count,
+                max_workers,
+                |idx: u64| -> Result<SubtreeOutcome, MapError> {
+                    if is_cancelled(cancel) {
+                        return .Err(.Cancelled)
+                    }
+                    let entry = entry_view[idx]
+                    let child_path = deslop_rules.path_join(canonical_root, entry.name, platform)
+                    let folder_label: Option<str> = if entry.kind == .Dir {
+                        .Some(entry.name.clone())
+                    } else {
+                        .None
+                    }
+                    let local_skipped: u64 = 0u64
+                    let local_cancelled: bool = false
+                    let built = match try build_node_par(
+                        child_path,
+                        1u64,
+                        root_volume,
+                        platform,
+                        opts,
+                        seen,
+                        cancel,
+                        mut local_skipped,
+                        mut local_cancelled,
+                        prog,
+                        folder_label,
+                    ) {
+                        .Ok(m) => m,
+                        .Err(err) => return .Err(err),
+                    }
+                    if entry.kind == .Dir {
+                        prog.flush(folder_label)
+                    }
+                    .Ok(SubtreeOutcome {
+                        node: move built,
+                        skipped_nodes: local_skipped,
+                        was_cancelled: local_cancelled,
+                    })
+                },
+            )
+            let outcomes = outcomes_res?
+            for i in 0u64..outcomes.len() {
+                total_skipped = std.u64.saturating_add(total_skipped, outcomes[i].skipped_nodes)
+                if outcomes[i].was_cancelled {
+                    any_cancelled = true
+                }
+                if std.mem.take(mut outcomes[i].node) is .Some(child_node) {
+                    children.push(move child_node)
+                }
+            }
+        }
+    } else {
+        for entry in entries {
+            if is_cancelled(cancel) {
+                if opts.partial_on_cancel {
+                    any_cancelled = true
+                    total_skipped += 1u64
+                    break
+                }
+                fail .Cancelled
+            }
+            let child_path = deslop_rules.path_join(canonical_root, entry.name, platform)
+            let folder_label: Option<str> = if entry.kind == .Dir {
+                .Some(entry.name.clone())
+            } else {
+                .None
+            }
+            let built = build_node_par(
+                child_path,
+                1u64,
+                root_volume,
+                platform,
+                opts,
+                seen,
+                cancel,
+                mut total_skipped,
+                mut any_cancelled,
+                prog,
+                folder_label,
+            )?
+            if built is .Some(child_node) {
+                children.push(move child_node)
+            }
+            if entry.kind == .Dir {
+                prog.flush(folder_label)
+            }
+            if any_cancelled {
+                break
+            }
+        }
+    }
+
+    prog.flush(.None)
+    let raw_root = deslop_model.MapNode {
+        id: "",
+        name: root_name,
+        path: canonical_root.clone(),
+        size: 0u64,
+        is_dir: true,
+        can_reveal: false,
+        is_aggregate: false,
+        aggregate_count: .None,
+        cleanup_rule_id: .None,
+        children: move children,
+    }
+    let root_node = aggregate_children(move raw_root, opts.min_size, opts.max_children_per_dir)
+    (move root_node, total_skipped, any_cancelled)
+}
+
+priv fn build_node_par(
+    path: str,
+    depth: u64,
+    root_volume: u64,
+    platform: deslop_model.PlatformKind,
+    opts: MapScanOptions,
+    seen: ShardedInodes,
+    cancel: std.sync.Atomic<bool>,
+    mut skipped: u64,
+    mut was_cancelled: bool,
+    prog: SharedProgress,
+    folder_label: Option<str>,
+) -> Option<deslop_model.MapNode>
+    needs { deslop_model.PlatformFs, MapProgressSink }
+    fails { MapError }
+{
+    if is_cancelled(cancel) {
+        if opts.partial_on_cancel {
+            was_cancelled = true
+            skipped += 1u64
+            return .None
+        }
+        fail .Cancelled
+    }
+    let name = display_name(path, platform)
+    let meta = match try deslop_model.PlatformFs.lstat(path) {
+        .Ok(m) => m,
+        .Err(_) => {
+            skipped += 1u64
+            prog.record(1u64, 0u64, folder_label)
+            return .None
+        }
+    }
+    if meta.identity.volume != root_volume {
+        return .None
+    }
+    if meta.kind == .Symlink {
+        prog.record(1u64, 0u64, folder_label)
+        return .Some(deslop_model.MapNode {
+            id: "",
+            name,
+            path: path.clone(),
+            size: 0u64,
+            is_dir: false,
+            can_reveal: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+            children: [],
+        })
+    }
+    if meta.kind != .Dir {
+        let size = if meta.kind == .File {
+            if seen.claim(meta.identity) {
+                allocated_file_bytes(meta)
+            } else {
+                0u64
+            }
+        } else {
+            0u64
+        }
+        prog.record(1u64, size, folder_label)
+        return .Some(deslop_model.MapNode {
+            id: "",
+            name,
+            path: path.clone(),
+            size,
+            is_dir: false,
+            can_reveal: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+            children: [],
+        })
+    }
+    if depth >= opts.max_depth {
+        let size = walk_size_par(
+            path,
+            root_volume,
+            platform,
+            opts.partial_on_cancel,
+            seen,
+            cancel,
+            mut skipped,
+            mut was_cancelled,
+            prog,
+            folder_label,
+        )?
+        return .Some(deslop_model.MapNode {
+            id: "",
+            name,
+            path: path.clone(),
+            size,
+            is_dir: true,
+            can_reveal: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+            children: [],
+        })
+    }
+
+    prog.record(1u64, 0u64, folder_label)
+    let entries = match try deslop_model.PlatformFs.list_dir(path) {
+        .Ok(es) => es,
+        .Err(_) => {
+            skipped += 1u64
+            return .Some(deslop_model.MapNode {
+                id: "",
+                name,
+                path: path.clone(),
+                size: 0u64,
+                is_dir: true,
+                can_reveal: false,
+                is_aggregate: false,
+                aggregate_count: .None,
+                cleanup_rule_id: .None,
+                children: [],
+            })
+        }
+    }
+
+    let children: Vec<deslop_model.MapNode> = []
+    for entry in entries {
+        if is_cancelled(cancel) {
+            if opts.partial_on_cancel {
+                was_cancelled = true
+                skipped += 1u64
+                break
+            }
+            fail .Cancelled
+        }
+        let child_path = deslop_rules.path_join(path, entry.name, platform)
+        let built = build_node_par(
+            child_path,
+            depth + 1u64,
+            root_volume,
+            platform,
+            opts,
+            seen,
+            cancel,
+            mut skipped,
+            mut was_cancelled,
+            prog,
+            folder_label,
+        )?
+        if built is .Some(child_node) {
+            children.push(move child_node)
+        }
+        if was_cancelled {
+            break
+        }
+    }
+
+    let raw_node = deslop_model.MapNode {
+        id: "",
+        name,
+        path: path.clone(),
+        size: 0u64,
+        is_dir: true,
+        can_reveal: false,
+        is_aggregate: false,
+        aggregate_count: .None,
+        cleanup_rule_id: .None,
+        children: move children,
+    }
+    .Some(aggregate_children(move raw_node, opts.min_size, opts.max_children_per_dir))
+}
+
+priv fn walk_size_par(
+    start_path: str,
+    root_volume: u64,
+    platform: deslop_model.PlatformKind,
+    partial_on_cancel: bool,
+    seen: ShardedInodes,
+    cancel: std.sync.Atomic<bool>,
+    mut skipped: u64,
+    mut was_cancelled: bool,
+    prog: SharedProgress,
+    folder_label: Option<str>,
+) -> u64
+    needs { deslop_model.PlatformFs, MapProgressSink }
+    fails { MapError }
+{
+    let pending: Vec<str> = [start_path.clone()]
+    let total: u64 = 0u64
+    loop {
+        let .Ok(current) = try pending.pop() else {
+            break
+        }
+        if is_cancelled(cancel) {
+            if partial_on_cancel {
+                was_cancelled = true
+                skipped += 1u64
+                break
+            }
+            fail .Cancelled
+        }
+        let meta = match try deslop_model.PlatformFs.lstat(current) {
+            .Ok(m) => m,
+            .Err(_) => {
+                skipped += 1u64
+                prog.record(1u64, 0u64, folder_label)
+                continue
+            }
+        }
+        if meta.identity.volume != root_volume {
+            continue
+        }
+        if meta.kind == .Symlink {
+            prog.record(1u64, 0u64, folder_label)
+            continue
+        }
+        if meta.kind == .File {
+            let size = if seen.claim(meta.identity) {
+                allocated_file_bytes(meta)
+            } else {
+                0u64
+            }
+            total = std.u64.saturating_add(total, size)
+            prog.record(1u64, size, folder_label)
+            continue
+        }
+        if meta.kind != .Dir {
+            prog.record(1u64, 0u64, folder_label)
+            continue
+        }
+        prog.record(1u64, 0u64, folder_label)
+        match try deslop_model.PlatformFs.list_dir(current) {
+            .Ok(entries) => {
+                for entry in entries {
+                    pending.push(deslop_rules.path_join(current, entry.name, platform))
+                }
+            }
+            .Err(_) => {
+                skipped += 1u64
+            }
+        }
+    }
+    total
+}

@@ -1,0 +1,1652 @@
+/// Comprehensive unit and safety regression tests for `deslop_engine` (`DESLOP-56`),
+/// executing deterministically over `deslop_platform.MockPlatform` with zero real-disk I/O.
+namespace deslop_engine
+
+priv const TEST_HOME: str = "/Users/tester"
+priv const TEST_NOW: u64 = 1_750_000_000u64
+
+priv fn setup_home_base() needs { deslop_platform.MockFsCtrl } {
+    deslop_platform.MockFsCtrl.add_dir(TEST_HOME, 0x1EDu32)
+    deslop_platform.MockFsCtrl.add_dir(
+        "$TEST_HOME/Library/Application Support/Deslop/runs",
+        0x1C0u32,
+    )
+}
+
+priv fn find_entry_by_path(
+    snap: deslop_model.ScanSnapshot,
+    path: str,
+) -> Option<deslop_model.Entry> {
+    for cat in snap.categories {
+        for entry in cat.entries {
+            if entry.path == path {
+                return .Some(entry.clone())
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 1. Hard Protection Perimeter & Forced-Candidate Refusal
+// ============================================================================
+
+test "protected Claude, Codex, settings, and SSH paths are refused even when forced into candidates" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        // Protected user/agent data
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.claude/projects/chat.jsonl",
+            b"secret-session",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.claude/settings.json",
+            b"{}",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.codex/sessions/run.jsonl",
+            b"codex-session",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.ssh/id_ed25519",
+            b"private-key",
+            4_096u64,
+        )
+        // Legitimate safe cache leaf
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.claude/logs/old.log",
+            b"log-bytes",
+            4_096u64,
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(mut state, empty_roots.view_of(), .Some(["claude", "codex"]), TEST_NOW)?
+
+        assert find_entry_by_path(snap, "$TEST_HOME/.claude/logs").is_some()
+        assert find_entry_by_path(snap, "$TEST_HOME/.claude/projects").is_none()
+        assert find_entry_by_path(snap, "$TEST_HOME/.claude/settings.json").is_none()
+        assert find_entry_by_path(snap, "$TEST_HOME/.codex/sessions").is_none()
+
+        // Force-inject protected paths directly into an internal snapshot to verify the
+        // admission + clean boundary independently refuses every protected path.
+        let p_projects = "$TEST_HOME/.claude/projects"
+        let p_settings = "$TEST_HOME/.claude/settings.json"
+        let p_codex = "$TEST_HOME/.codex/sessions"
+        let p_ssh = "$TEST_HOME/.ssh/id_ed25519"
+        let forced: Map<str, CandidateInternal> = Map.new()
+        let targets: [(str, str); 4] = [
+            ("forced-1", p_projects),
+            ("forced-2", p_settings),
+            ("forced-3", p_codex),
+            ("forced-4", p_ssh),
+        ]
+        for pair in targets {
+            let (cid, path) = pair
+            let st = deslop_model.PlatformFs.lstat(path)?
+            forced.insert(cid.clone(), CandidateInternal {
+                id: cid.clone(),
+                snapshot_id: "snap-forced",
+                rule_id: "claude",
+                owner: "Claude Code",
+                tier: .Green,
+                action: .Delete,
+                required_probe: .None,
+                canonical_path: path.clone(),
+                identity: st.identity,
+                size: 4_096u64,
+                size_known: true,
+                reason: "forced test",
+                scope: "forced",
+                policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+            })
+        }
+        state.snapshots.insert("snap-forced", SnapshotInternal { candidates: forced, seq: 999u64 })
+
+        let ids: [str; 4] = ["forced-1", "forced-2", "forced-3", "forced-4"]
+        let pf = create_preflight(mut state, "snap-forced", ids)?
+        assert pf.entries.is_empty()
+        assert pf.blocked_entries.len() == 4u64
+        for adm in pf.blocked_entries {
+            assert adm.state == .Protected
+            assert adm.reason_code == .IdentityOrScopeChanged
+        }
+        let clean_res = try execute_clean_at(mut state, pf.id, true, TEST_NOW)
+        assert clean_res is .Err(.StateConflict { .. })
+
+        // Every protected file remains completely untouched.
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.claude/projects/chat.jsonl")
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.claude/settings.json")
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.codex/sessions/run.jsonl")
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.ssh/id_ed25519")
+    }
+}
+
+// ============================================================================
+// 2. Symlink Rejection & TOCTOU FileIdentity Swap Right Before Clean
+// ============================================================================
+
+test "symlink candidates are skipped and TOCTOU FileIdentity swap right before clean is refused" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.ssh/id_ed25519",
+            b"do-not-delete",
+            4_096u64,
+        )
+        // Symlinked cache root pointing at protected target
+        deslop_platform.MockFsCtrl.add_symlink(
+            "$TEST_HOME/.claude/statsig",
+            "$TEST_HOME/.ssh/id_ed25519",
+        )
+        // Real cache directory with an internal symlink pointing at protected file
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.claude/logs/app.log",
+            b"safe-log",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.claude/shell-snapshots/snap.sh",
+            b"echo hi",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_symlink(
+            "$TEST_HOME/.claude/shell-snapshots/escape-link",
+            "$TEST_HOME/.ssh/id_ed25519",
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(mut state, empty_roots.view_of(), .Some(["claude"]), TEST_NOW)?
+
+        // Symlinked statsig must be skipped with safety note and never listed.
+        assert find_entry_by_path(snap, "$TEST_HOME/.claude/statsig").is_none()
+        let saw_symlink_skip = for note in snap.skipped_roots {
+            if note.contains("statsig") && note.contains("symlink") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_symlink_skip
+
+        let .Some(logs_entry) = find_entry_by_path(snap, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+        let .Some(snaps_entry) = find_entry_by_path(snap, "$TEST_HOME/.claude/shell-snapshots") else {
+            assert false
+            return
+        }
+
+        let pf = create_preflight(mut state, snap.id, [logs_entry.id.clone(), snaps_entry.id.clone()])?
+        assert pf.entries.len() == 2u64
+
+        // Simulate TOCTOU replacement of `.claude/logs` right after preflight and before clean.
+        deslop_platform.MockFsCtrl.swap_identity("$TEST_HOME/.claude/logs", 99u64, 888_888u64)
+
+        let res = execute_clean_at(mut state, pf.id, false, TEST_NOW)?
+
+        // Swapped `.claude/logs` must be refused with IdentityOrScopeChanged and left untouched!
+        let found_swapped = false
+        let found_deleted = false
+        for out in res.outcomes {
+            if out.path == "$TEST_HOME/.claude/logs" {
+                assert out.status == .Skipped
+                assert out.reason_code == .IdentityOrScopeChanged
+                found_swapped = true
+            } else if out.path == "$TEST_HOME/.claude/shell-snapshots" {
+                assert out.status == .Deleted
+                found_deleted = true
+            }
+        }
+        assert found_swapped
+        assert found_deleted
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.claude/logs/app.log")
+        assert !deslop_platform.MockFsCtrl.exists("$TEST_HOME/.claude/shell-snapshots")
+        // Internal symlink was unlinked without touching its target!
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.ssh/id_ed25519")
+    }
+}
+
+// ============================================================================
+// 3. SF_DATALESS, Hardlink Dedupe & Nested Single-Link Dedupe (Milestone 1.6)
+// ============================================================================
+
+test "SF_DATALESS reports 0 allocated bytes, hardlinks and nested single-link candidates dedupe" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockVolumeCtrl.set_volume_stats(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 500_000_000_000u64,
+            free: 120_000_000_000u64,
+        })
+
+        // Dataless cloud stub (10 GB logical, 0 allocated) + real 8192 B file
+        deslop_platform.MockFsCtrl.add_dataless_file(
+            "$TEST_HOME/.claude/logs/cloud.bin",
+            10_000_000_000u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/local.log",
+            5_000u64,
+            8_192u64,
+        )
+
+        // Two hardlinks sharing (volume: 1, inode: 7777) across two sibling candidates
+        let hl_entry = deslop_platform.MockFsEntry {
+            kind: .File,
+            logical_bytes: .Some(16_384u64),
+            allocated_bytes: .Some(16_384u64),
+            nlink: 2u64,
+            volume: 1u64,
+            inode: .Some(7_777u64),
+        }
+        deslop_platform.MockFsCtrl.put_entry("$TEST_HOME/.claude/statsig/a.bin", hl_entry)
+        deslop_platform.MockFsCtrl.put_entry(
+            "$TEST_HOME/.claude/shell-snapshots/b.bin",
+            hl_entry,
+        )
+
+        // RED model cache should NOT inflate reclaimable breakdown or mark partial
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.ollama/models/llama.gguf",
+            4_000_000_000u64,
+            4_000_000_000u64,
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(
+            mut state,
+            empty_roots.view_of(),
+            .Some(["claude", "review_models"]),
+            TEST_NOW,
+        )?
+
+        let .Some(logs) = find_entry_by_path(snap, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+        assert logs.size == 8_192u64
+        assert logs.size_known
+
+        let .Some(snaps) = find_entry_by_path(snap, "$TEST_HOME/.claude/shell-snapshots") else {
+            assert false
+            return
+        }
+        let .Some(statsig) = find_entry_by_path(snap, "$TEST_HOME/.claude/statsig") else {
+            assert false
+            return
+        }
+        // Hardlink counted once across both candidates (`shell-snapshots` sorts before `statsig`)
+        assert snaps.size + statsig.size == 16_384u64
+
+        // Breakdown excludes RED `review_models` without flagging partial.
+        assert !snap.breakdown.is_partial
+        assert snap.breakdown.volume_id == "/dev/disk3s1s1"
+        assert snap.breakdown.measurement_kind == .Allocated
+        assert snap.breakdown.categories.len() == 1u64
+        assert snap.breakdown.categories[0u64].category_id == .AgentCaches
+        assert snap.breakdown.categories[0u64].measured_bytes == 8_192u64 + 16_384u64
+
+        // Nested single-link candidate dedupe (Milestone 1.6): parent + child dir with nlink == 1
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/Library/Caches/Arc/nested/single.dat",
+            12_000u64,
+            12_288u64,
+        )
+        let parent_stat = deslop_model.PlatformFs.lstat("$TEST_HOME/Library/Caches/Arc")?
+        let child_stat = deslop_model.PlatformFs.lstat("$TEST_HOME/Library/Caches/Arc/nested")?
+        let nested_map: Map<str, CandidateInternal> = Map.new()
+        nested_map.insert("c-parent", CandidateInternal {
+            id: "c-parent",
+            snapshot_id: "s-1",
+            rule_id: "appcache",
+            owner: "Arc",
+            tier: .Green,
+            action: .Delete,
+            required_probe: .None,
+            canonical_path: "$TEST_HOME/Library/Caches/Arc",
+            identity: parent_stat.identity,
+            reason: "parent",
+            scope: "exact",
+            policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+        })
+        nested_map.insert("c-child", CandidateInternal {
+            id: "c-child",
+            snapshot_id: "s-1",
+            rule_id: "appcache",
+            owner: "Arc",
+            tier: .Green,
+            action: .Delete,
+            required_probe: .None,
+            canonical_path: "$TEST_HOME/Library/Caches/Arc/nested",
+            identity: child_stat.identity,
+            reason: "child",
+            scope: "exact",
+            policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+        })
+        let never = std.sync.Atomic.new<bool>(false)
+        let was_partial = assign_candidate_measurements_with_progress(
+            mut nested_map,
+            .Macos,
+            never,
+            { _, _, _ => {} },
+        )?
+        assert !was_partial
+        let .Some(p_meas) = nested_map.get_view("c-parent") else { assert false; return }
+        let .Some(c_meas) = nested_map.get_view("c-child") else { assert false; return }
+        assert p_meas.size == 12_288u64
+        assert p_meas.size_known
+        assert c_meas.size == 0u64
+        assert c_meas.size_known
+    }
+}
+
+// ============================================================================
+// 4. Owner Process Matcher: Safari `.appex`, Playwright, Homebrew, Dia vs Arc
+// ============================================================================
+
+test "owner process matcher ignores Safari appex and standalone Chrome for Testing while blocking real apps" {
+    // Background bundle service classifier checks suffix after `.app/Contents/`
+    assert is_background_bundle_service("PlugIns/SafariWidgetExtension.appex/Contents/MacOS/SafariWidgetExtension")
+    assert is_background_bundle_service("Extensions/Helper.appex")
+    assert is_background_bundle_service("XPCServices/com.apple.Safari.SandboxBroker.xpc/Contents/MacOS/Broker")
+    assert is_background_bundle_service("Library/LoginItems/Launcher.app/Contents/MacOS/Launcher")
+    assert is_background_bundle_service("Library/Spotlight/Importer.mdimporter")
+    assert is_background_bundle_service("Library/QuickLook/Preview.qlgenerator")
+    assert is_background_bundle_service("Frameworks/crashpad_handler")
+    assert is_background_bundle_service("Frameworks/Squirrel.framework/Resources/ShipIt")
+    assert !is_background_bundle_service("MacOS/Safari")
+    assert !is_background_bundle_service("Frameworks/Browser Helper (Renderer).app/Contents/MacOS/Browser Helper")
+
+    let bg_safari: Vec<deslop_model.ProcessEntry> = [
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 100u32,
+            comm_path: "/Applications/Safari.app/Contents/PlugIns/SafariWidgetExtension.appex/Contents/MacOS/SafariWidgetExtension",
+            comm_name: "SafariWidgetExtension",
+        },
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 101u32,
+            comm_path: "/Applications/Safari.app/Contents/XPCServices/com.apple.Safari.History.xpc/Contents/MacOS/com.apple.Safari.History",
+            comm_name: "com.apple.Safari.History",
+        },
+        // Real Safari owned by ANOTHER user UID must also not block UID 501
+        deslop_model.ProcessEntry {
+            uid: 502u32,
+            pid: 102u32,
+            comm_path: "/Applications/Safari.app/Contents/MacOS/Safari",
+            comm_name: "Safari",
+        },
+    ]
+    assert owner_state_from_snapshot("Safari", bg_safari.view_of(), 501u32) == .Idle
+
+    let live_safari: Vec<deslop_model.ProcessEntry> = [
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 200u32,
+            comm_path: "/Applications/Safari.app/Contents/MacOS/Safari",
+            comm_name: "Safari",
+        },
+    ]
+    assert owner_state_from_snapshot("Safari", live_safari.view_of(), 501u32)
+        == .Busy { holders: ["Safari"] }
+
+    // Playwright: standalone `Google Chrome for Testing` must NEVER block,
+    // while `/ms-playwright/` and custom `PLAYWRIGHT_BROWSERS_PATH` DO block.
+    let standalone_cft: Vec<deslop_model.ProcessEntry> = [
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 300u32,
+            comm_path: "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            comm_name: "Google Chrome for Testing",
+        },
+    ]
+    assert owner_state_from_snapshot("Playwright", standalone_cft.view_of(), 501u32) == .Idle
+
+    let ms_pw: Vec<deslop_model.ProcessEntry> = [
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 301u32,
+            comm_path: "/Users/tester/Library/Caches/ms-playwright/chromium-1140/chrome-mac/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            comm_name: "Google Chrome for Testing",
+        },
+    ]
+    assert owner_state_from_snapshot("Playwright", ms_pw.view_of(), 501u32)
+        == .Busy { holders: ["Google Chrome for Testing"] }
+
+    let custom_env = deslop_rules.RuleEnv.from_pairs([
+        ("PLAYWRIGHT_BROWSERS_PATH", "$TEST_HOME/custom-pw"),
+    ])
+    let custom_pw_proc: Vec<deslop_model.ProcessEntry> = [
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 302u32,
+            comm_path: "$TEST_HOME/custom-pw/chromium-1140/chrome",
+            comm_name: "chrome",
+        },
+    ]
+    assert owner_state_from_snapshot_with_env(
+        "Playwright",
+        custom_pw_proc.view_of(),
+        501u32,
+        TEST_HOME,
+        custom_env,
+    ) == .Busy { holders: ["chrome"] }
+
+    let custom_pw_sibling: Vec<deslop_model.ProcessEntry> = [
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 303u32,
+            comm_path: "$TEST_HOME/custom-pw-other/chromium-1140/chrome",
+            comm_name: "chrome",
+        },
+    ]
+    assert owner_state_from_snapshot_with_env(
+        "Playwright",
+        custom_pw_sibling.view_of(),
+        501u32,
+        TEST_HOME,
+        custom_env,
+    ) == .Idle
+
+    // Homebrew ignores unrelated ruby, blocks brew; Dia bundle helper does not block Arc.
+    let ruby_and_dia: Vec<deslop_model.ProcessEntry> = [
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 400u32,
+            comm_path: "/usr/bin/ruby",
+            comm_name: "ruby",
+        },
+        deslop_model.ProcessEntry {
+            uid: 501u32,
+            pid: 401u32,
+            comm_path: "/Applications/Dia.app/Contents/Frameworks/Browser Helper (Aperitif Renderer).app/Contents/MacOS/Browser Helper (Aperitif Renderer)",
+            comm_name: "Browser Helper (Aperitif Renderer)",
+        },
+    ]
+    assert owner_state_from_snapshot("Homebrew", ruby_and_dia.view_of(), 501u32) == .Idle
+    assert owner_state_from_snapshot("Arc", ruby_and_dia.view_of(), 501u32) == .Idle
+    assert owner_state_from_snapshot("Dia", ruby_and_dia.view_of(), 501u32)
+        == .Busy { holders: ["Browser Helper (Aperitif Renderer)"] }
+}
+
+// ============================================================================
+// 5. SQLite `lsof -a +c 0`, IGNORED_SQLITE_INDEXERS, Completeness & Probe Caching
+// ============================================================================
+
+test "lsof args, IGNORED_SQLITE_INDEXERS filtering, SQLite family completeness, and ProbeCache reuse" {
+    assert lsof_sqlite_args(501u32)
+        == ["-n", "-P", "-a", "+c", "0", "-u", "501", "-w", "-Fpc", "--"]
+
+    let indexer_only = parse_lsof_holders(
+        "p10\ncmdworker\np11\ncmdworker_shared\np12\ncmds\np13\ncmds_stores\np14\ncbackupd\np15\ncbackupd-helper\np16\ncfileproviderd\np17\ncfseventsd\np18\ncrevisiond\n",
+    )
+    assert indexer_only.saw_any_entry
+    assert indexer_only.holders.is_empty()
+
+    let mixed = parse_lsof_holders("p11\ncmdworker_shared\np22\ncCursor Helper\np33\n")
+    assert mixed.saw_any_entry
+    assert mixed.holders == ["Cursor Helper", "pid 33"]
+
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockProcessCtrl.set_uid(501u32)
+
+        // Complete SQLite family with -wal, -shm, -journal inside Cursor cache
+        let cursor_cache = "$TEST_HOME/Library/Application Support/Cursor/Cache"
+        deslop_platform.MockFsCtrl.add_file("$cursor_cache/index.db", b"sqlite", 4_096u64)
+        deslop_platform.MockFsCtrl.add_file("$cursor_cache/index.db-wal", b"wal", 4_096u64)
+        deslop_platform.MockFsCtrl.add_file("$cursor_cache/index.db-shm", b"shm", 4_096u64)
+        deslop_platform.MockFsCtrl.add_file("$cursor_cache/index.db-journal", b"jrn", 4_096u64)
+        // Second Cursor cache to verify ProbeCache captures `/bin/ps` only ONCE per preflight
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/Library/Application Support/Cursor/GPUCache/shader.bin",
+            b"gpu",
+            4_096u64,
+        )
+
+        // 1) lsof reports only ignored indexers -> Idle!
+        deslop_platform.MockProcessCtrl.set_command_result(
+            "/usr/sbin/lsof",
+            .Ok(deslop_model.CommandOutput {
+                exit_code: 0i32,
+                stdout: "p11\ncmdworker_shared\np12\ncbackupd-helper\np13\ncfileproviderd\n",
+                stderr: "",
+            }),
+        )
+        assert system_sqlite_state(cursor_cache) == .Idle
+        let cmds = deslop_platform.MockProcessCtrl.recorded_commands()
+        assert cmds.len() == 1u64
+        assert cmds[0u64].program == "/usr/sbin/lsof"
+        assert cmds[0u64].args[0u64] == "-n"
+        assert cmds[0u64].args[1u64] == "-P"
+        assert cmds[0u64].args[2u64] == "-a"
+        assert cmds[0u64].args[3u64] == "+c"
+        assert cmds[0u64].args[4u64] == "0"
+        assert cmds[0u64].args[5u64] == "-u"
+        assert cmds[0u64].args[6u64] == "501"
+        assert cmds[0u64].args.contains("$cursor_cache/index.db")
+        assert cmds[0u64].args.contains("$cursor_cache/index.db-wal")
+        assert cmds[0u64].args.contains("$cursor_cache/index.db-shm")
+        assert cmds[0u64].args.contains("$cursor_cache/index.db-journal")
+
+        // 2) Real holder blocks SQLite probe!
+        deslop_platform.MockProcessCtrl.set_command_result(
+            "/usr/sbin/lsof",
+            .Ok(deslop_model.CommandOutput {
+                exit_code: 0i32,
+                stdout: "p77\ncsqlite3\np11\ncmdworker_shared\n",
+                stderr: "",
+            }),
+        )
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(mut state, empty_roots.view_of(), .Some(["editors"]), TEST_NOW)?
+        let .Some(c1) = find_entry_by_path(snap, cursor_cache) else { assert false; return }
+        let .Some(c2) = find_entry_by_path(
+            snap,
+            "$TEST_HOME/Library/Application Support/Cursor/GPUCache",
+        ) else {
+            assert false
+            return
+        }
+        let pf = create_preflight(mut state, snap.id, [c1.id.clone(), c2.id.clone()])?
+        // ProbeCache must have called snapshot() ONLY ONCE across both candidates!
+        assert deslop_platform.MockProcessCtrl.snapshot_call_count() == 1u64
+        assert pf.entries.len() == 1u64
+        assert pf.entries[0u64].id == c2.id
+        assert pf.blocked_entries.len() == 1u64
+        assert pf.blocked_entries[0u64].reason_code == .SqliteInUse
+        assert pf.blocked_entries[0u64].detail == "sqlite3"
+
+        // 3) Orphan `-wal` without base `.db` fails closed with SqliteFamilyIncomplete!
+        let orphan_dir = "$TEST_HOME/Library/Application Support/Code/Cache"
+        deslop_platform.MockFsCtrl.add_file("$orphan_dir/orphan.db-wal", b"orphan", 4_096u64)
+        let orphan_state = system_sqlite_state(orphan_dir)
+        assert orphan_state is .Unknown { reason_code: .SqliteFamilyIncomplete, .. }
+
+        // 4) lsof timeout maps cleanly to SqliteProbeTimeout!
+        deslop_platform.MockProcessCtrl.set_command_result(
+            "/usr/sbin/lsof",
+            .Err(.Timeout { program: "/usr/sbin/lsof", timeout_ms: SQLITE_PROBE_TIMEOUT_MS }),
+        )
+        let timeout_state = system_sqlite_state(cursor_cache)
+        assert timeout_state is .Unknown { reason_code: .SqliteProbeTimeout, .. }
+    }
+}
+
+// ============================================================================
+// 6. SingletonLock: Live PID vs Stale PID vs Foreign Host vs Unreadable
+// ============================================================================
+
+test "SingletonLock blocks on live owner PID and ignores stale, recycled, or foreign-host locks" {
+    assert parse_singleton_lock_host_and_pid("my-mac-pro.local-4242")
+        == .Some(("my-mac-pro.local", 4_242u32))
+    assert parse_singleton_lock_host_and_pid("bad-lock").is_none()
+    assert parse_singleton_lock_host_and_pid("host-0").is_none()
+    assert hosts_match("My-Mac.local", "my-mac")
+    assert !hosts_match("other-mac.local", "my-mac.local")
+
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockProcessCtrl.set_uid(501u32)
+
+        let slack_dir = "$TEST_HOME/Library/Application Support/Slack"
+        let slack_cache = "$slack_dir/Cache"
+        deslop_platform.MockFsCtrl.add_file("$slack_cache/data.bin", b"slack-cache", 4_096u64)
+
+        // Live PID matching Slack -> SingletonLockLive
+        deslop_platform.MockFsCtrl.add_symlink("$slack_dir/SingletonLock", "my-mac.local-5555")
+        deslop_platform.MockProcessCtrl.set_processes([
+            deslop_model.ProcessEntry {
+                uid: 501u32,
+                pid: 5_555u32,
+                comm_path: "/Applications/Slack.app/Contents/MacOS/Slack",
+                comm_name: "Slack",
+            },
+        ])
+        let live = system_singleton_lock_state(
+            "Slack",
+            slack_cache,
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Some("my-mac.local"),
+        )
+        assert live is .Busy { .. }
+        assert deslop_platform.MockProcessCtrl.lookup_pid_calls() == [5_555u32]
+
+        // Foreign host -> Idle without blocking
+        let foreign = system_singleton_lock_state(
+            "Slack",
+            slack_cache,
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Some("different-mac.local"),
+        )
+        assert foreign == .Idle
+
+        // Recycled PID owned by unrelated process -> Idle
+        deslop_platform.MockProcessCtrl.set_processes([
+            deslop_model.ProcessEntry {
+                uid: 501u32,
+                pid: 5_555u32,
+                comm_path: "/usr/bin/vim",
+                comm_name: "vim",
+            },
+        ])
+        let recycled = system_singleton_lock_state(
+            "Slack",
+            slack_cache,
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Some("my-mac.local"),
+        )
+        assert recycled == .Idle
+
+        // Stale PID (process exited) -> Idle
+        deslop_platform.MockProcessCtrl.set_processes([])
+        let stale = system_singleton_lock_state(
+            "Slack",
+            slack_cache,
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Some("my-mac.local"),
+        )
+        assert stale == .Idle
+
+        // Corrupt non-symlink lock -> LockUnreadable
+        deslop_platform.MockFsCtrl.add_file("$slack_dir/SingletonLock", b"garbage", 4_096u64)
+        let unreadable = system_singleton_lock_state(
+            "Slack",
+            slack_cache,
+            TEST_HOME,
+            deslop_rules.RuleEnv.empty(),
+            .Some("my-mac.local"),
+        )
+        assert unreadable is .Unknown { reason_code: .LockUnreadable, .. }
+    }
+}
+
+// ============================================================================
+// 7. Two-Phase Recheck (`DESLOP-35`), Clean `not_found`, and `DESLOP-36` Accounting
+// ============================================================================
+
+test "recheck_preflight handles clean not_found, rejects consumed preflight, and preserves blocked entries without double-counting" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockProcessCtrl.set_uid(501u32)
+
+        // Slack cache (initially busy), Claude logs (safe), Claude statsig (disappears)
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/Library/Application Support/Slack/Cache/a.bin",
+            10_000u64,
+            12_288u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/b.log",
+            4_000u64,
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/statsig/c.json",
+            6_000u64,
+            8_192u64,
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(
+            mut state,
+            empty_roots.view_of(),
+            .Some(["claude", "appcache"]),
+            TEST_NOW,
+        )?
+        let .Some(slack_e) = find_entry_by_path(
+            snap,
+            "$TEST_HOME/Library/Application Support/Slack/Cache",
+        ) else {
+            assert false
+            return
+        }
+        let .Some(logs_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+        let .Some(statsig_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/statsig") else {
+            assert false
+            return
+        }
+
+        // Start Slack and remove statsig before preflight
+        deslop_platform.MockProcessCtrl.set_processes([
+            deslop_model.ProcessEntry {
+                uid: 501u32,
+                pid: 901u32,
+                comm_path: "/Applications/Slack.app/Contents/MacOS/Slack",
+                comm_name: "Slack",
+            },
+        ])
+        deslop_model.PlatformFs.unlink_nofollow("$TEST_HOME/.claude/statsig/c.json")?
+        deslop_model.PlatformFs.rmdir_nofollow("$TEST_HOME/.claude/statsig")?
+
+        let pf1 = create_preflight(
+            mut state,
+            snap.id,
+            [slack_e.id.clone(), logs_e.id.clone(), statsig_e.id.clone()],
+        )?
+        assert pf1.requested_count == 3u64
+        assert pf1.entries.len() == 1u64
+        assert pf1.blocked_entries.len() == 2u64
+        assert pf1.running_apps == ["Slack"]
+        // `blocked_total` excludes `not_found` (only Slack's 12_288 B, not statsig's 8_192 B!)
+        assert pf1.blocked_total == 12_288u64
+        assert pf1.requested_total == 4_096u64 + 12_288u64 + 8_192u64
+
+        let saw_clean_not_found = false
+        for adm in pf1.blocked_entries {
+            if adm.id == statsig_e.id {
+                assert adm.reason_code == .NotFound
+                assert adm.detail == "Path no longer exists"
+                saw_clean_not_found = true
+            }
+        }
+        assert saw_clean_not_found
+
+        // Recheck while Slack is still running -> still 1 allowed + 2 blocked
+        let pf2 = recheck_preflight(mut state, pf1.id)?
+        // Old pf1 was replaced
+        assert (try recheck_preflight(mut state, pf1.id)) is .Err(.StateConflict { .. })
+        assert pf2.entries.len() == 1u64
+        assert pf2.blocked_entries.len() == 2u64
+
+        // Execute clean on pf2: deletes logs, preserves Slack (OwnerRunning) and statsig (NotFound)
+        let res = execute_clean_at(mut state, pf2.id, false, TEST_NOW)?
+
+        // DESLOP-35: consumed preflight cannot be rechecked OR executed a second time!
+        assert (try recheck_preflight(mut state, pf2.id)) is .Err(.StateConflict { .. })
+        assert (try execute_clean_at(mut state, pf2.id, false, TEST_NOW))
+            is .Err(.StateConflict { .. })
+
+        // DESLOP-36: outcomes contain all 3, `skipped` string list has ONLY Slack (NOT NotFound),
+        // and `NotFound` has `remaining == 0` while `OwnerRunning` has `remaining == 12_288`.
+        assert res.freed == 4_096u64
+        assert res.deleted == ["$TEST_HOME/.claude/logs"]
+        assert res.skipped == ["$TEST_HOME/Library/Application Support/Slack/Cache"]
+        assert res.outcomes.len() == 3u64
+        let checked_nf = false
+        let checked_busy = false
+        for out in res.outcomes {
+            if out.id == statsig_e.id {
+                assert out.status == .Skipped
+                assert out.reason_code == .NotFound
+                assert out.remaining == 0u64
+                checked_nf = true
+            } else if out.id == slack_e.id {
+                assert out.status == .Skipped
+                assert out.reason_code == .OwnerRunning
+                assert out.remaining == 12_288u64
+                checked_busy = true
+            }
+        }
+        assert checked_nf
+        assert checked_busy
+    }
+}
+
+// ============================================================================
+// 8. Partial Delete, Read-Only chmod, confirm_yellow, RED Guard & APFS Hints
+// ============================================================================
+
+test "partial delete reports accurate remaining bytes, confirm_yellow enforced, RED refused, and APFS hints surface" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        // Volume free space does NOT grow after deletion -> triggers APFS purgeable/snapshot hints
+        deslop_platform.MockVolumeCtrl.push_volume_stats(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 500_000_000_000u64,
+            free: 80_000_000_000u64,
+        })
+        deslop_platform.MockVolumeCtrl.push_volume_stats(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 500_000_000_000u64,
+            free: 80_000_000_000u64,
+        })
+        deslop_platform.MockVolumeCtrl.push_volume_stats(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 500_000_000_000u64,
+            free: 80_000_000_000u64,
+        })
+        deslop_platform.MockVolumeCtrl.set_purgeable_bytes(.Some(3_500_000_000u64))
+        deslop_platform.MockVolumeCtrl.set_local_snapshot_count(.Some(4u64))
+
+        // Partial delete target: two files, one permanently fails unlink
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/removable.log",
+            8_000u64,
+            8_192u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/stuck.log",
+            4_000u64,
+            4_096u64,
+        )
+        // Read-only dir + read-only leaf under statsig (must succeed after chmod_writable!)
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/.claude/statsig", 0x16Du32) // 0o555
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/statsig/ro.json",
+            2_000u64,
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.set_mode("$TEST_HOME/.claude/statsig/ro.json", 0x124u32) // 0o444
+        // YELLOW candidate (`codex`) + RED candidate (`review_models`)
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.codex/logs/c.log",
+            4_000u64,
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.ollama/models/m.gguf",
+            1_000_000u64,
+            1_000_000u64,
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(
+            mut state,
+            empty_roots.view_of(),
+            .Some(["claude", "codex", "review_models"]),
+            TEST_NOW,
+        )?
+        let .Some(logs_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+        let .Some(statsig_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/statsig") else {
+            assert false
+            return
+        }
+        let .Some(codex_e) = find_entry_by_path(snap, "$TEST_HOME/.codex/logs") else {
+            assert false
+            return
+        }
+        let .Some(red_e) = find_entry_by_path(snap, "$TEST_HOME/.ollama/models") else {
+            assert false
+            return
+        }
+        assert codex_e.tier == .Yellow
+        assert red_e.tier == .Red
+
+        let pf = create_preflight(
+            mut state,
+            snap.id,
+            [logs_e.id.clone(), statsig_e.id.clone(), codex_e.id.clone(), red_e.id.clone()],
+        )?
+        assert pf.requires_yellow_confirmation
+        assert pf.yellow_count == 1u64
+        assert pf.entries.len() == 3u64
+        assert pf.blocked_entries.len() == 1u64
+        assert pf.blocked_entries[0u64].reason_code == .ManualOnly
+
+        // Reject confirm_yellow == false WITHOUT consuming pf.id!
+        assert (try execute_clean_at(mut state, pf.id, false, TEST_NOW))
+            is .Err(.YellowConfirmationRequired { .. })
+
+        // Inject permanent unlink error on stuck.log to trigger Partial removal
+        deslop_platform.MockFsCtrl.inject_error(
+            "$TEST_HOME/.claude/logs/stuck.log",
+            .UnlinkNofollow,
+            .PermissionDenied { path: "$TEST_HOME/.claude/logs/stuck.log" },
+        )
+
+        // Retry same preflight with confirm_yellow == true -> succeeds!
+        let res = execute_clean_at(mut state, pf.id, true, TEST_NOW)?
+        // 8192 (partial logs) + 4096 (ro statsig) + 4096 (codex) = 16384
+        assert res.freed == 16_384u64
+        assert res.purgeable_bytes == .Some(3_500_000_000u64)
+        assert res.local_snapshot_count == .Some(4u64)
+        assert !deslop_platform.MockFsCtrl.exists("$TEST_HOME/.claude/logs/removable.log")
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.claude/logs/stuck.log")
+        assert !deslop_platform.MockFsCtrl.exists("$TEST_HOME/.claude/statsig")
+        assert !deslop_platform.MockFsCtrl.exists("$TEST_HOME/.codex/logs")
+        // RED model cache NEVER deleted!
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.ollama/models/m.gguf")
+
+        let checked_partial = false
+        for out in res.outcomes {
+            if out.id == logs_e.id {
+                assert out.status == .Partial
+                assert out.freed == 8_192u64
+                assert out.remaining == 4_096u64
+                checked_partial = true
+            }
+        }
+        assert checked_partial
+    }
+}
+
+// ============================================================================
+// 9. RunJournal Lifecycle, Interrupted History & ENOSPC Degraded Mode
+// ============================================================================
+
+test "RunJournal handles ENOSPC gracefully without failing CleanResult and marks interrupted runs" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/a.log",
+            4_000u64,
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/statsig/b.json",
+            4_000u64,
+            4_096u64,
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(mut state, empty_roots.view_of(), .Some(["claude"]), TEST_NOW)?
+        let .Some(logs_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+        let .Some(statsig_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/statsig") else {
+            assert false
+            return
+        }
+
+        // 1) ENOSPC active throughout clean -> still deletes and returns full CleanResult + record_error!
+        let pf1 = create_preflight(mut state, snap.id, [logs_e.id.clone()])?
+        deslop_platform.MockFsCtrl.set_storage_full(true)
+        let res_enospc = execute_clean_at(mut state, pf1.id, false, TEST_NOW)?
+        assert res_enospc.freed == 4_096u64
+        assert res_enospc.deleted == ["$TEST_HOME/.claude/logs"]
+        assert res_enospc.record_error.is_some()
+        assert !deslop_platform.MockFsCtrl.exists("$TEST_HOME/.claude/logs")
+
+        // 2) Normal clean persists completed journal cleanly with record_error == None
+        deslop_platform.MockFsCtrl.set_storage_full(false)
+        let pf2 = create_preflight(mut state, snap.id, [statsig_e.id.clone()])?
+        let res_ok = execute_clean_at(mut state, pf2.id, false, TEST_NOW + 10u64)?
+        assert res_ok.record_error is .None
+        assert res_ok.freed == 4_096u64
+
+        // 3) Seed a stale `running` journal with an `intended` action -> load_run_history marks Interrupted
+        let stale_rec = deslop_model.RunRecord {
+            id: "run-stale-crash",
+            schema_version: deslop_model.RUN_SCHEMA_VERSION,
+            policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+            started_at: TEST_NOW + 5u64,
+            completed_at: 0u64,
+            status: .Running,
+            freed: 0u64,
+            deleted: 0u64,
+            skipped: 0u64,
+            errors: 0u64,
+            actions: [
+                deslop_model.RunAction {
+                    candidate_id: "c-99",
+                    path: "$TEST_HOME/.claude/logs",
+                    method: "delete",
+                    status: "intended",
+                    detail: "Effect has not started",
+                    updated_at: TEST_NOW + 5u64,
+                },
+            ],
+            outcomes: [],
+        }
+        persist_run_record_checked(TEST_HOME, .Macos, stale_rec)?
+
+        // Active run stays `.Running` when its ID is passed
+        let with_active = load_run_history_with_active(
+            TEST_HOME,
+            .Macos,
+            .Some("run-stale-crash"),
+        )
+        assert with_active.len() == 2u64
+        let saw_running = false
+        for r in with_active {
+            if r.id == "run-stale-crash" {
+                assert r.status == .Running
+                assert r.actions[0u64].status == "intended"
+                saw_running = true
+            }
+        }
+        assert saw_running
+
+        // Without active ID, stale running journal becomes `.Interrupted` with `"unknown"` action
+        let history = load_run_history(TEST_HOME, .Macos)
+        assert history.len() == 2u64
+        let saw_interrupted = false
+        for r in history {
+            if r.id == "run-stale-crash" {
+                assert r.status == .Interrupted
+                assert r.actions[0u64].status == "unknown"
+                saw_interrupted = true
+            }
+        }
+        assert saw_interrupted
+    }
+}
+
+// ============================================================================
+// 10. Native CLI Tools & Project Artifacts (Git Tracked Guard + `.next` Check)
+// ============================================================================
+
+test "native tool discovery/execution/revalidation and project artifact git & package.json guards" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockProcessCtrl.set_augmented_path("/opt/homebrew/bin:/usr/bin")
+
+        // Executable pnpm binary + custom store outside exact rules
+        deslop_platform.MockFsCtrl.put_entry(
+            "/opt/homebrew/bin/pnpm",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(1024u64),
+                allocated_bytes: .Some(4_096u64),
+                mode: 0x1EDu32, // 0o755
+            },
+        )
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/custom-pnpm-store", 0x1EDu32)
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            "/opt/homebrew/bin/pnpm",
+            .Ok(deslop_model.CommandOutput { exit_code: 0i32, stdout: "9.12.0\n", stderr: "" }),
+        )
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            "/opt/homebrew/bin/pnpm",
+            .Ok(deslop_model.CommandOutput {
+                exit_code: 0i32,
+                stdout: "Notice: update available\n$TEST_HOME/custom-pnpm-store\n",
+                stderr: "",
+            }),
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let pkg_snap = scan_snapshot_at(mut state, empty_roots.view_of(), .Some(["pkg"]), TEST_NOW)?
+        let .Some(pnpm_entry) = find_entry_by_path(pkg_snap, "$TEST_HOME/custom-pnpm-store") else {
+            assert false
+            return
+        }
+        assert pnpm_entry.tier == .Yellow
+        assert !pnpm_entry.size_known
+        assert pnpm_entry.size == 0u64
+
+        // Preflight + execute `pnpm store prune` (scope check on preflight + 2 checks on clean + prune)
+        deslop_platform.MockProcessCtrl.set_command_result(
+            "/opt/homebrew/bin/pnpm",
+            .Ok(deslop_model.CommandOutput {
+                exit_code: 0i32,
+                stdout: "$TEST_HOME/custom-pnpm-store\n",
+                stderr: "",
+            }),
+        )
+        let pf_tool = create_preflight(mut state, pkg_snap.id, [pnpm_entry.id.clone()])?
+        assert pf_tool.entries.len() == 1u64
+        let res_tool = execute_clean_at(mut state, pf_tool.id, true, TEST_NOW)?
+        assert res_tool.completed == ["$TEST_HOME/custom-pnpm-store"]
+        assert res_tool.freed_size_unknown
+
+        // TOCTOU binary swap refuses native tool with ToolUnavailable!
+        let pf_tool2 = create_preflight(mut state, pkg_snap.id, [pnpm_entry.id.clone()])?
+        deslop_platform.MockFsCtrl.swap_identity("/opt/homebrew/bin/pnpm", 42u64, 9999u64)
+        let res_swapped = execute_clean_at(mut state, pf_tool2.id, true, TEST_NOW)?
+        assert res_swapped.outcomes[0u64].status == .Skipped
+        assert res_swapped.outcomes[0u64].reason_code == .ToolUnavailable
+
+        // Project artifacts: default_roots, git tracked-file guard, `.next` package.json check
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/code", 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/Projects", 0x1EDu32)
+        let defaults = default_roots(TEST_HOME)
+        assert defaults == ["$TEST_HOME/Projects", "$TEST_HOME/code"]
+
+        deslop_platform.MockFsCtrl.put_entry(
+            "/usr/bin/git",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(1024u64),
+                allocated_bytes: .Some(4_096u64),
+                mode: 0x1EDu32,
+            },
+        )
+
+        // Next.js project with tracked `node_modules` (rejected) and untracked recent `.next` (YELLOW)
+        let web_proj = "$TEST_HOME/code/webapp"
+        deslop_platform.MockFsCtrl.add_file(
+            "$web_proj/package.json",
+            b"{\"name\":\"web\",\"dependencies\":{\"next\":\"15.0.0\"}}",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$web_proj/node_modules/pkg/index.js",
+            4_000u64,
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.put_entry(
+            "$web_proj/.next/build.js",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(8_000u64),
+                allocated_bytes: .Some(8_192u64),
+                modified_secs: (TEST_NOW - 3_600u64).to_i64(), // 1 hour old -> YELLOW
+            },
+        )
+        // Non-Next Node project with `.next` -> `.next` must be ignored!
+        let plain_proj = "$TEST_HOME/code/plainapp"
+        deslop_platform.MockFsCtrl.add_file(
+            "$plain_proj/package.json",
+            b"{\"name\":\"plain\",\"dependencies\":{\"react\":\"19.0.0\"}}",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$plain_proj/.next/custom.txt",
+            4_000u64,
+            4_096u64,
+        )
+        // Rust project with old untracked `target` -> GREEN!
+        let rust_proj = "$TEST_HOME/code/rustapp"
+        deslop_platform.MockFsCtrl.add_file(
+            "$rust_proj/Cargo.toml",
+            b"[package]\nname = \"demo\"\n",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.put_entry(
+            "$rust_proj/target",
+            deslop_platform.MockFsEntry {
+                kind: .Dir,
+                mode: 0x1EDu32,
+                modified_secs: (TEST_NOW - 2_000_000u64).to_i64(),
+            },
+        )
+        deslop_platform.MockFsCtrl.put_entry(
+            "$rust_proj/target/app.o",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(16_000u64),
+                allocated_bytes: .Some(16_384u64),
+                modified_secs: (TEST_NOW - 2_000_000u64).to_i64(), // > 7 days old -> GREEN
+            },
+        )
+
+        // Queue git replies in sorted project discovery order: plainapp, rustapp, webapp
+        // 1) plainapp: rev-parse -> plainapp (no node_modules, not next -> no ls-files)
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            "/usr/bin/git",
+            .Ok(deslop_model.CommandOutput { exit_code: 0i32, stdout: "$plain_proj\n", stderr: "" }),
+        )
+        // 2) rustapp: rev-parse -> rustapp, ls-files target -> empty (untracked!)
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            "/usr/bin/git",
+            .Ok(deslop_model.CommandOutput { exit_code: 0i32, stdout: "$rust_proj\n", stderr: "" }),
+        )
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            "/usr/bin/git",
+            .Ok(deslop_model.CommandOutput { exit_code: 0i32, stdout: "", stderr: "" }),
+        )
+        // 3) webapp: rev-parse -> webapp, ls-files node_modules -> tracked!, ls-files .next -> empty
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            "/usr/bin/git",
+            .Ok(deslop_model.CommandOutput { exit_code: 0i32, stdout: "$web_proj\n", stderr: "" }),
+        )
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            "/usr/bin/git",
+            .Ok(deslop_model.CommandOutput {
+                exit_code: 0i32,
+                stdout: "node_modules/pkg/index.js\n",
+                stderr: "",
+            }),
+        )
+        deslop_platform.MockProcessCtrl.push_command_reply(
+            "/usr/bin/git",
+            .Ok(deslop_model.CommandOutput { exit_code: 0i32, stdout: "", stderr: "" }),
+        )
+
+        let proj_snap = scan_snapshot_at(
+            mut state,
+            ["$TEST_HOME/code"],
+            .Some(["project"]),
+            TEST_NOW,
+        )?
+
+        // Tracked `node_modules` rejected; non-Next `.next` ignored; Next `.next` YELLOW; Rust `target` GREEN!
+        assert find_entry_by_path(proj_snap, "$web_proj/node_modules").is_none()
+        assert find_entry_by_path(proj_snap, "$plain_proj/.next").is_none()
+        let .Some(next_entry) = find_entry_by_path(proj_snap, "$web_proj/.next") else {
+            assert false
+            return
+        }
+        assert next_entry.tier == .Yellow
+        assert next_entry.size == 8_192u64
+        let .Some(target_entry) = find_entry_by_path(proj_snap, "$rust_proj/target") else {
+            assert false
+            return
+        }
+        assert target_entry.tier == .Green
+        assert target_entry.size == 16_384u64
+        let saw_tracked_skip = for s in proj_snap.skipped_roots {
+            if s.contains("node_modules") && s.contains("Git-tracked") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_tracked_skip
+    }
+}
+
+// ============================================================================
+// 11. Staged Progress, Cancellation, Exclusions, Preferences & Map Folder Guard
+// ============================================================================
+
+test "staged scan progress, cancellation, exclusions, preferences, and validated_map_folder" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/x.log",
+            4_000u64,
+            4_096u64,
+        )
+        deslop_platform.MockDesktopCtrl.set_fda_status(deslop_model.FullDiskAccessStatus {
+            state: .Denied,
+            checked_paths: ["$TEST_HOME/Library/Mail"],
+            denied_paths: ["$TEST_HOME/Library/Mail"],
+        })
+
+        // Cancellation via Atomic<bool> aborts scan cleanly
+        let state = EngineState.new(TEST_HOME)
+        let cancel_flag = std.sync.Atomic.new<bool>(true)
+        let empty_roots: Vec<str> = []
+        let cancelled_res = try scan_snapshot_with_progress_at(
+            mut state,
+            empty_roots.view_of(),
+            .Some(["claude"]),
+            TEST_NOW,
+            cancel_flag,
+            { _ => {} },
+        )
+        assert cancelled_res is .Err(.Cancelled { .. })
+
+        // Uncancelled scan emits Discovering -> Tools -> Measuring -> Finalizing & propagates FDA
+        let saw_discovering = false
+        let saw_tools = false
+        let saw_measuring = false
+        let saw_finalizing = false
+        let not_cancelled = std.sync.Atomic.new<bool>(false)
+        let snap = scan_snapshot_with_progress_at(
+            mut state,
+            empty_roots.view_of(),
+            .Some(["claude", "pkg"]),
+            TEST_NOW,
+            not_cancelled,
+            { prog =>
+                match prog.stage {
+                    .Discovering => saw_discovering = true,
+                    .Tools => saw_tools = true,
+                    .Measuring => saw_measuring = true,
+                    .Finalizing => saw_finalizing = true,
+                    .Projects => {},
+                }
+            },
+        )?
+        assert saw_discovering
+        assert saw_tools
+        assert saw_measuring
+        assert saw_finalizing
+        assert snap.full_disk_access == .Denied
+        assert snap.denied_paths.contains("$TEST_HOME/Library/Mail")
+
+        // Exclusions add -> blocks preflight -> persists -> remove -> allows preflight
+        let .Some(logs_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+        let excls = add_cleanup_exclusion_at(mut state, snap.id, logs_e.id, TEST_NOW)?
+        assert excls.len() == 1u64
+        let reloaded_excls = load_exclusions(TEST_HOME, .Macos)?
+        assert reloaded_excls.entries.len() == 1u64
+        assert reloaded_excls.revision == 1u64
+
+        let pf_excl = create_preflight(mut state, snap.id, [logs_e.id.clone()])?
+        assert pf_excl.entries.is_empty()
+        assert pf_excl.blocked_entries.len() == 1u64
+        assert pf_excl.blocked_entries[0u64].reason_code == .Excluded
+
+        let after_rm = remove_cleanup_exclusion(mut state, excls[0u64].id)?
+        assert after_rm.is_empty()
+        let pf_unexcl = create_preflight(mut state, snap.id, [logs_e.id.clone()])?
+        assert pf_unexcl.entries.len() == 1u64
+
+        // Preferences round-trip & validated_map_folder traversal/symlink guards
+        let initial_prefs = load_preferences(TEST_HOME, .Macos)
+        assert !initial_prefs.has_persisted_preferences
+        assert initial_prefs.preferences == default_preferences()
+
+        deslop_platform.MockFsCtrl.add_dir("$TEST_HOME/Documents", 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_dir("/etc", 0x1EDu32)
+        deslop_platform.MockFsCtrl.add_symlink("$TEST_HOME/link_docs", "$TEST_HOME/Documents")
+
+        // Setting last_map_folder before enabling remember_last_map_folder is rejected
+        assert (try update_preferences(
+            TEST_HOME,
+            .Macos,
+            deslop_model.AppPreferencesPatch {
+                last_map_folder: .Some("$TEST_HOME/Documents"),
+            },
+        )) is .Err(.InvalidInput { .. })
+
+        // Outside-HOME traversal and symlinks rejected by validated_map_folder!
+        assert (try validated_map_folder("/etc", TEST_HOME, .Macos))
+            is .Err(.SafetyViolation { .. })
+        assert (try validated_map_folder("$TEST_HOME/../../etc", TEST_HOME, .Macos))
+            is .Err(.SafetyViolation { .. })
+        assert (try validated_map_folder("$TEST_HOME/link_docs", TEST_HOME, .Macos))
+            is .Err(.SafetyViolation { .. })
+
+        // Valid folder persists cleanly and round-trips
+        let updated = update_preferences(
+            TEST_HOME,
+            .Macos,
+            deslop_model.AppPreferencesPatch {
+                locale: .Some(.Ru),
+                appearance: .Some(.Dark),
+                safe_candidate_selection: .Some(.Manual),
+                size_units: .Some(.Decimal),
+                remember_last_map_folder: .Some(true),
+                last_map_folder: .Some("$TEST_HOME/Documents"),
+            },
+        )?
+        assert updated.locale == .Ru
+        assert updated.appearance == .Dark
+        assert updated.last_map_folder == .Some("$TEST_HOME/Documents")
+
+        let loaded = load_preferences(TEST_HOME, .Macos)
+        assert loaded.has_persisted_preferences
+        assert loaded.preferences == updated
+
+        let reset = reset_preferences(TEST_HOME, .Macos)?
+        assert reset == default_preferences()
+        assert !load_preferences(TEST_HOME, .Macos).has_persisted_preferences
+    }
+}
+
+// ============================================================================
+// 12. Busy -> Quit -> Recheck -> Clean, Symlink Swap & Exclusion Revision Guard
+// ============================================================================
+
+test "recheck transitions busy to allowed after app quits, symlink swap refused, and exclusion revision invalidates preflight" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockProcessCtrl.set_uid(501u32)
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/Library/Application Support/Slack/Cache/a.bin",
+            8_000u64,
+            8_192u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/b.log",
+            4_000u64,
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/.ssh/id_ed25519",
+            b"secret-key",
+            4_096u64,
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(
+            mut state,
+            empty_roots.view_of(),
+            .Some(["claude", "appcache"]),
+            TEST_NOW,
+        )?
+        let .Some(slack_e) = find_entry_by_path(
+            snap,
+            "$TEST_HOME/Library/Application Support/Slack/Cache",
+        ) else {
+            assert false
+            return
+        }
+        let .Some(logs_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+
+        // Start Slack -> blocked in preflight
+        deslop_platform.MockProcessCtrl.set_processes([
+            deslop_model.ProcessEntry {
+                uid: 501u32,
+                pid: 808u32,
+                comm_path: "/Applications/Slack.app/Contents/MacOS/Slack",
+                comm_name: "Slack",
+            },
+        ])
+        let pf_busy = create_preflight(mut state, snap.id, [slack_e.id.clone()])?
+        assert pf_busy.entries.is_empty()
+        assert pf_busy.blocked_entries.len() == 1u64
+        assert pf_busy.blocked_entries[0u64].reason_code == .OwnerRunning
+
+        // Quit Slack -> recheck transitions Slack cache from Busy to Allowed!
+        deslop_platform.MockProcessCtrl.set_processes([])
+        let pf_ready = recheck_preflight(mut state, pf_busy.id)?
+        assert pf_ready.entries.len() == 1u64
+        assert pf_ready.blocked_entries.is_empty()
+
+        // Mutating exclusions invalidates an already-open preflight!
+        let _ = add_cleanup_exclusion_at(mut state, snap.id, logs_e.id, TEST_NOW)?
+        assert (try execute_clean_at(mut state, pf_ready.id, false, TEST_NOW))
+            is .Err(.StateConflict { .. })
+
+        // Re-preflight Slack cache, then swap Slack/Cache with a symlink to `.ssh` right before clean
+        let pf_sym = create_preflight(mut state, snap.id, [slack_e.id.clone()])?
+        assert pf_sym.entries.len() == 1u64
+        deslop_model.PlatformFs.unlink_nofollow(
+            "$TEST_HOME/Library/Application Support/Slack/Cache/a.bin",
+        )?
+        deslop_model.PlatformFs.rmdir_nofollow(
+            "$TEST_HOME/Library/Application Support/Slack/Cache",
+        )?
+        deslop_platform.MockFsCtrl.add_symlink(
+            "$TEST_HOME/Library/Application Support/Slack/Cache",
+            "$TEST_HOME/.ssh",
+        )
+
+        let res_sym = execute_clean_at(mut state, pf_sym.id, false, TEST_NOW)?
+        assert res_sym.outcomes.len() == 1u64
+        assert res_sym.outcomes[0u64].status == .Skipped
+        assert res_sym.outcomes[0u64].reason_code == .ProjectLimitOrSymlink
+        assert deslop_platform.MockFsCtrl.exists("$TEST_HOME/.ssh/id_ed25519")
+    }
+}
+
+// ============================================================================
+// 13. Corrupt Exclusions Fail-Closed & Bounded Snapshot/Preflight Eviction
+// ============================================================================
+
+test "corrupt exclusions fail closed and EngineState evicts stale entries while keeping pinned snapshots" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockFsCtrl.add_file(
+            "$TEST_HOME/Library/Application Support/Deslop/cleanup-exclusions.json",
+            b"{ not valid json",
+            4_096u64,
+        )
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/a.log",
+            4_000u64,
+            4_096u64,
+        )
+
+        let corrupt_state = EngineState.new(TEST_HOME)
+        assert corrupt_state.exclusions_error.is_some()
+        let empty_roots: Vec<str> = []
+        let snap = scan_snapshot_at(
+            mut corrupt_state,
+            empty_roots.view_of(),
+            .Some(["claude"]),
+            TEST_NOW,
+        )?
+        let .Some(logs_e) = find_entry_by_path(snap, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+        // Preflight, add_cleanup_exclusion, and remove_cleanup_exclusion all fail closed!
+        assert (try create_preflight(mut corrupt_state, snap.id, [logs_e.id.clone()]))
+            is .Err(.ExclusionsCorrupt { .. })
+        assert (try add_cleanup_exclusion_at(mut corrupt_state, snap.id, logs_e.id, TEST_NOW))
+            is .Err(.ExclusionsCorrupt { .. })
+        assert (try remove_cleanup_exclusion(mut corrupt_state, "excl-1"))
+            is .Err(.ExclusionsCorrupt { .. })
+
+        // Reset exclusions and verify bounded eviction preserves pinned snapshot
+        deslop_model.PlatformFs.unlink_nofollow(
+            "$TEST_HOME/Library/Application Support/Deslop/cleanup-exclusions.json",
+        )?
+        let state = EngineState.new(TEST_HOME)
+        let s1 = scan_snapshot_at(mut state, empty_roots.view_of(), .Some(["claude"]), TEST_NOW)?
+        let .Some(e1) = find_entry_by_path(s1, "$TEST_HOME/.claude/logs") else {
+            assert false
+            return
+        }
+        // Pin s1 with an active preflight
+        let _ = create_preflight(mut state, s1.id, [e1.id.clone()])?
+        // Create 6 more snapshots (exceeding MAX_RETAINED_SNAPSHOTS = 4)
+        for _ in 0u64..6u64 {
+            let _ = scan_snapshot_at(mut state, empty_roots.view_of(), .Some(["claude"]), TEST_NOW)?
+        }
+        assert state.snapshots.len() == MAX_RETAINED_SNAPSHOTS
+        assert state.snapshots.contains(s1.id)
+    }
+}
+
+// ============================================================================
+// 14. Project Artifact Guardrails: Nested `.git`, Top-Level `.env`, Symlink, Non-Git YELLOW
+// ============================================================================
+
+test "project artifact guard rejects nested .git, top-level .env, symlinks and marks non-git YELLOW" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockProcessCtrl.set_augmented_path("/usr/bin")
+        deslop_platform.MockFsCtrl.put_entry(
+            "/usr/bin/git",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(1024u64),
+                allocated_bytes: .Some(4_096u64),
+                mode: 0x1EDu32,
+            },
+        )
+        // Non-git project root (git rev-parse exits 128)
+        deslop_platform.MockProcessCtrl.set_command_result(
+            "/usr/bin/git",
+            .Ok(deslop_model.CommandOutput { exit_code: 128i32, stdout: "", stderr: "not a git repo" }),
+        )
+
+        // 1) Artifact with top-level `.env` -> rejected!
+        let env_proj = "$TEST_HOME/code/envproj"
+        deslop_platform.MockFsCtrl.add_file("$env_proj/package.json", b"{}", 4_096u64)
+        deslop_platform.MockFsCtrl.add_file("$env_proj/node_modules/.env", b"SECRET=1", 4_096u64)
+
+        // 2) Artifact with nested `.git` -> rejected!
+        let git_proj = "$TEST_HOME/code/gitproj"
+        deslop_platform.MockFsCtrl.add_file("$git_proj/Cargo.toml", b"[package]\n", 4_096u64)
+        deslop_platform.MockFsCtrl.add_dir("$git_proj/target/sub/.git", 0x1EDu32)
+
+        // 3) Symlinked `target` -> rejected!
+        let sym_proj = "$TEST_HOME/code/symproj"
+        deslop_platform.MockFsCtrl.add_file("$sym_proj/Cargo.toml", b"[package]\n", 4_096u64)
+        deslop_platform.MockFsCtrl.add_symlink("$sym_proj/target", "$TEST_HOME/.ssh")
+
+        // 4) Clean non-git project with old `target` -> accepted as YELLOW (not GREEN)!
+        let ok_proj = "$TEST_HOME/code/okproj"
+        deslop_platform.MockFsCtrl.add_file("$ok_proj/Cargo.toml", b"[package]\n", 4_096u64)
+        deslop_platform.MockFsCtrl.put_entry(
+            "$ok_proj/target/out.o",
+            deslop_platform.MockFsEntry {
+                kind: .File,
+                logical_bytes: .Some(8_000u64),
+                allocated_bytes: .Some(8_192u64),
+                modified_secs: (TEST_NOW - 2_000_000u64).to_i64(),
+            },
+        )
+
+        let state = EngineState.new(TEST_HOME)
+        let snap = scan_snapshot_at(mut state, ["$TEST_HOME/code"], .Some(["project"]), TEST_NOW)?
+        assert find_entry_by_path(snap, "$env_proj/node_modules").is_none()
+        assert find_entry_by_path(snap, "$git_proj/target").is_none()
+        assert find_entry_by_path(snap, "$sym_proj/target").is_none()
+        let .Some(ok_entry) = find_entry_by_path(snap, "$ok_proj/target") else {
+            assert false
+            return
+        }
+        assert ok_entry.tier == .Yellow
+        assert ok_entry.size == 8_192u64
+    }
+}
+
+// ============================================================================
+// 15. Recreated Classification, Process Probe Errors & DiskInfo
+// ============================================================================
+
+test "classify_removal detects recreated cache, process errors map cleanly, and disk_info reports volume stats" {
+    provide { deslop_platform.MockPlatform } {
+        setup_home_base()
+        deslop_platform.MockFsCtrl.add_file_sized(
+            "$TEST_HOME/.claude/logs/fresh.log",
+            1_000u64,
+            4_096u64,
+        )
+        // Result Ok(()) while file still exists -> Recreated with freed = before - remaining
+        let rec = classify_removal(
+            "$TEST_HOME/.claude/logs",
+            .Ok(()),
+            .Some(12_288u64),
+            .Macos,
+        )
+        assert rec.status == .Recreated
+        assert rec.freed == 8_192u64
+        assert rec.remaining == 4_096u64
+        assert !rec.size_unknown
+
+        // ProcessProbe error classification
+        deslop_platform.MockProcessCtrl.set_snapshot_error(
+            .Some(.Timeout { program: "/bin/ps", timeout_ms: 3_000u64 }),
+        )
+        let cache = ProbeCache.new(.None)
+        assert cache.owner_state("Slack", TEST_HOME, deslop_rules.RuleEnv.empty())
+            is .Unknown { reason_code: .ProcessProbeTimeout, .. }
+
+        deslop_platform.MockProcessCtrl.set_snapshot_error(
+            .Some(.Unsupported { detail: "unsupported platform" }),
+        )
+        cache.invalidate()
+        assert cache.owner_state("Slack", TEST_HOME, deslop_rules.RuleEnv.empty())
+            is .Unknown { reason_code: .ProcessProbeUnsupported, .. }
+
+        // DiskInfo & free_space_delta
+        deslop_platform.MockVolumeCtrl.set_volume_stats(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 1_000_000_000_000u64,
+            free: 250_000_000_000u64,
+        })
+        deslop_platform.MockVolumeCtrl.set_purgeable_bytes(.Some(5_000_000_000u64))
+        deslop_platform.MockVolumeCtrl.set_local_snapshot_count(.Some(2u64))
+        let di = disk_info(TEST_HOME)
+        assert di.total == 1_000_000_000_000u64
+        assert di.free == 250_000_000_000u64
+        assert di.purgeable_bytes == .Some(5_000_000_000u64)
+        assert di.local_snapshot_count == .Some(2u64)
+        assert free_space_delta(.Some(100u64), .Some(150u64)) == .Some(50i64)
+        assert free_space_delta(.Some(150u64), .Some(100u64)) == .Some(-50i64)
+        assert free_space_delta(.None, .Some(100u64)) == .None
+    }
+}

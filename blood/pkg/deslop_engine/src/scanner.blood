@@ -1,0 +1,1967 @@
+/// Staged candidate discovery, native tool detection/execution, project artifact guards,
+/// hardlink/nested-deduped APFS block measurement, and volume-relative breakdown snapshots.
+namespace deslop_engine
+
+/// Resolved executable discovered on the augmented search `PATH`.
+@derive(Eq, Show)
+pub struct ResolvedExecutable {
+    /// Original path on `PATH` (preserved as `argv[0]` for shims such as Corepack/asdf/mise).
+    pub invocation: str,
+    /// Canonical target binary path pinned to `identity`.
+    pub canonical: str,
+    pub identity: deslop_model.FileIdentity,
+}
+
+/// Inspection summary for a candidate project build artifact directory.
+@derive(Copy, Eq, Show)
+pub struct ProjectArtifactInspection {
+    pub newest_modified_secs: i64,
+}
+
+// ============================================================================
+// Default Project Roots & Measurement Helpers
+// ============================================================================
+
+/// Returns existing safe default project roots under `home` (`Documents`, `Developer`, `code`,
+/// `Projects`) for `platform`.
+pub fn default_roots_for(
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> Vec<str> needs { deslop_model.PlatformFs } {
+    let raw: Vec<str> = [
+        deslop_rules.path_join(home, "Documents", platform),
+        deslop_rules.path_join(home, "Developer", platform),
+        deslop_rules.path_join(home, "code", platform),
+        deslop_rules.path_join(home, "Projects", platform),
+    ]
+    let (roots, _) = canonical_roots(raw.view_of(), home, platform)
+    roots
+}
+
+/// Returns existing safe default project roots under `home` using the active platform.
+pub fn default_roots(home: str) -> Vec<str>
+    needs { deslop_model.PlatformFs, deslop_model.DesktopBridge }
+{
+    default_roots_for(home, deslop_model.DesktopBridge.platform())
+}
+
+/// Returns actual allocated disk bytes for `stat` (`0` for macOS `SF_DATALESS` cloud stubs).
+pub fn allocated_file_bytes(stat: deslop_model.FileStat) -> u64 {
+    if stat.is_dataless {
+        0u64
+    } else {
+        stat.allocated_bytes
+    }
+}
+
+/// Returns platform-appropriate disk bytes for `stat` (allocated blocks on Unix, logical size on
+/// Windows).
+pub fn entry_disk_bytes(
+    stat: deslop_model.FileStat,
+    platform: deslop_model.PlatformKind,
+) -> u64 {
+    match platform {
+        .Windows => stat.logical_bytes,
+        .Macos | .Linux => allocated_file_bytes(stat),
+    }
+}
+
+/// Measures bytes under `path` without following symlinks or crossing filesystems, deduplicating
+/// hardlinked files via `seen` (`FileIdentity` = `(volume, inode)`). Returns `(bytes, is_partial)`.
+pub fn logical_bytes_with_dedupe(
+    path: str,
+    mut seen: Set<deslop_model.FileIdentity>,
+    platform: deslop_model.PlatformKind,
+    cancelled: std.sync.Atomic<bool>,
+) -> (u64, bool) needs { deslop_model.PlatformFs } fails { EngineError } {
+    let root_meta = try { deslop_model.PlatformFs.lstat(path)? } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => return (0u64, true),
+    }
+    let root_dev = root_meta.identity.volume
+    let pending: Vec<str> = [path.clone()]
+    let bytes: u64 = 0u64
+    let partial = false
+    let visited: u64 = 0u64
+
+    while !pending.is_empty() {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let current = pending.pop() ?? ""
+        if current.is_empty() {
+            continue
+        }
+        visited += 1u64
+        if visited > MAX_SAFE_SIZE_ENTRIES {
+            partial = true
+            break
+        }
+        let meta = try { deslop_model.PlatformFs.lstat(current)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => {
+                partial = true
+                continue
+            },
+        }
+        if !(platform is .Windows) && meta.identity.volume != root_dev {
+            continue
+        }
+        if meta.kind == .Symlink {
+            continue
+        }
+        if meta.kind == .File {
+            let should_count = if platform is .Windows {
+                seen.insert(meta.identity)
+            } else if meta.nlink > 1u64 {
+                seen.insert(meta.identity)
+            } else {
+                true
+            }
+            if should_count {
+                bytes = saturating_add_u64(bytes, entry_disk_bytes(meta, platform))
+            }
+            continue
+        }
+        if meta.kind != .Dir {
+            continue
+        }
+        let entries = try { deslop_model.PlatformFs.list_dir(current)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => {
+                partial = true
+                continue
+            },
+        }
+        for item in entries {
+            pending.push(deslop_rules.path_join(current, item.name, platform))
+        }
+    }
+    (bytes, partial)
+}
+
+/// Measures allocated disk bytes under `path` immediately before or after a cleanup effect.
+/// Returns `.None` if the root cannot be inspected/listed or exceeds `MAX_SAFE_SIZE_ENTRIES`.
+pub fn walk_size(
+    path: str,
+    platform: deslop_model.PlatformKind,
+) -> Option<u64> needs { deslop_model.PlatformFs } {
+    let root_meta = try { deslop_model.PlatformFs.lstat(path)? } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => return .None,
+    }
+    let root_dev = root_meta.identity.volume
+    let seen: Set<deslop_model.FileIdentity> = Set.new()
+    let pending: Vec<str> = [path.clone()]
+    let bytes: u64 = 0u64
+    let visited: u64 = 0u64
+
+    while !pending.is_empty() {
+        let current = pending.pop() ?? ""
+        if current.is_empty() {
+            continue
+        }
+        visited += 1u64
+        if visited > MAX_SAFE_SIZE_ENTRIES {
+            return .None
+        }
+        let is_root = visited == 1u64
+        let meta = try { deslop_model.PlatformFs.lstat(current)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => {
+                if is_root {
+                    return .None
+                }
+                continue
+            },
+        }
+        if !is_root && !(platform is .Windows) && meta.identity.volume != root_dev {
+            continue
+        }
+        if meta.kind == .Symlink {
+            continue
+        }
+        if meta.kind == .File {
+            let should_count = if platform is .Windows {
+                seen.insert(meta.identity)
+            } else if meta.nlink > 1u64 {
+                seen.insert(meta.identity)
+            } else {
+                true
+            }
+            if should_count {
+                let add = entry_disk_bytes(meta, platform)
+                if bytes > std.u64.MAX - add {
+                    return .None
+                }
+                bytes += add
+            }
+            continue
+        }
+        if meta.kind != .Dir {
+            continue
+        }
+        let entries = try { deslop_model.PlatformFs.list_dir(current)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => {
+                if is_root {
+                    return .None
+                }
+                continue
+            },
+        }
+        for item in entries {
+            pending.push(deslop_rules.path_join(current, item.name, platform))
+        }
+    }
+    .Some(bytes)
+}
+
+priv fn sorted_candidate_ids_by_path(candidates: Map<str, CandidateInternal>) -> Vec<str> {
+    let pairs: Vec<(str, str)> = []
+    for key in candidates.keys_view() {
+        if candidates.get_view(key) is .Some(c) {
+            pairs.push((key.clone(), c.canonical_path.clone()))
+        }
+    }
+    pairs.sort_by { a, b =>
+        let (_, path_a) = a
+        let (_, path_b) = b
+        path_a.cmp(path_b)
+    }
+    let ids: Vec<str> = []
+    for pair in pairs {
+        let (id, _) = pair
+        ids.push(id.clone())
+    }
+    ids
+}
+
+priv fn measure_one_candidate(
+    mut candidates: Map<str, CandidateInternal>,
+    id: str,
+    platform: deslop_model.PlatformKind,
+    mut seen: Set<deslop_model.FileIdentity>,
+    mut measured_dirs: Vec<str>,
+    cancelled: std.sync.Atomic<bool>,
+) -> bool needs { deslop_model.PlatformFs } fails { EngineError } {
+    let .Some(cand_snap) = candidates.get_cloned(id) else {
+        return false
+    }
+    let path = cand_snap.canonical_path.clone()
+    if cand_snap.action == .NativeTool {
+        let updated = cand_snap
+        updated.size = 0u64
+        updated.size_known = false
+        candidates.insert(id.clone(), move updated)
+        return false
+    }
+    let is_nested = for root in measured_dirs {
+        if path != root && deslop_rules.path_starts_with_for(path, root, platform) {
+            break true
+        }
+    } else {
+        false
+    }
+    if is_nested {
+        let updated = cand_snap
+        updated.size = 0u64
+        updated.size_known = true
+        candidates.insert(id.clone(), move updated)
+        return false
+    }
+    let (bytes, was_partial) = logical_bytes_with_dedupe(path, mut seen, platform, cancelled)?
+    if cand_snap.identity.is_dir {
+        measured_dirs.push(path.clone())
+    }
+    let updated = cand_snap
+    updated.size = bytes
+    updated.size_known = !was_partial
+    candidates.insert(id.clone(), move updated)
+    was_partial
+}
+
+/// Measures every discovered candidate in ascending path order, deduplicating both hardlinks
+/// (`(volume, inode)`) and nested single-link candidates already enclosed by an ancestor
+/// candidate directory (Milestone 1.6 fix).
+pub fn assign_candidate_measurements_with_progress(
+    mut candidates: Map<str, CandidateInternal>,
+    platform: deslop_model.PlatformKind,
+    cancelled: std.sync.Atomic<bool>,
+    on_progress: (u64, u64, Option<str>) -> (),
+) -> bool needs { deslop_model.PlatformFs } fails { EngineError } {
+    let ids = sorted_candidate_ids_by_path(candidates)
+    let total_items = ids.len()
+    let partial = false
+    let seen: Set<deslop_model.FileIdentity> = Set.new()
+    let measured_dirs: Vec<str> = []
+
+    for index in 0u64..total_items {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let id = ids[index]
+        let owner_opt: Option<str> = match candidates.get_view(id) {
+            .Some(c) => .Some(c.owner.clone()),
+            .None => .None,
+        }
+        on_progress(index, total_items, owner_opt.clone())
+        let was_partial = measure_one_candidate(
+            mut candidates,
+            id,
+            platform,
+            mut seen,
+            mut measured_dirs,
+            cancelled,
+        )?
+        if was_partial {
+            partial = true
+        }
+        on_progress(index + 1u64, total_items, owner_opt)
+    }
+    partial
+}
+
+/// Computes the volume-relative `CleanupBreakdownSnapshot` excluding `RED` / `Manual` candidates
+/// from reclaimable totals and deduplicating nested roots.
+pub fn cleanup_breakdown_snapshot(
+    snapshot_id: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+    candidates: Map<str, CandidateInternal>,
+    skipped_roots: [str],
+    measurement_partial: bool,
+    completed_at: u64,
+) -> deslop_model.CleanupBreakdownSnapshot needs { deslop_model.VolumeInfo } {
+    let invalid_candidates: u64 = 0u64
+    let selected: Vec<CandidateInternal> = []
+    for key in candidates.keys_view() {
+        let .Some(candidate) = candidates.get_cloned(key) else { continue }
+        if candidate.policy_fingerprint != deslop_rules.POLICY_FINGERPRINT
+            || !deslop_rules.path_starts_with_for(candidate.canonical_path, home, platform)
+            || deslop_rules.is_protected_path_for(candidate.canonical_path, home, platform)
+        {
+            invalid_candidates += 1u64
+            continue
+        }
+        if candidate.tier == .Red || candidate.action == .Manual {
+            continue
+        }
+        selected.push(move candidate)
+    }
+
+    selected.sort_by { left, right =>
+        let lc = deslop_rules.path_components(left.canonical_path, platform is .Windows).len()
+        let rc = deslop_rules.path_components(right.canonical_path, platform is .Windows).len()
+        if lc < rc {
+            .Less
+        } else if lc > rc {
+            .Greater
+        } else {
+            let pcmp = left.canonical_path.cmp(right.canonical_path)
+            if pcmp != .Equal {
+                pcmp
+            } else {
+                let la: u8 = if left.action == .Delete { 0u8 } else { 1u8 }
+                let ra: u8 = if right.action == .Delete { 0u8 } else { 1u8 }
+                if la < ra {
+                    .Less
+                } else if la > ra {
+                    .Greater
+                } else if right.size < left.size {
+                    .Less
+                } else if right.size > left.size {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+        }
+    }
+
+    let accepted_roots: Vec<CandidateInternal> = []
+    for candidate in selected {
+        let covered = for root in accepted_roots {
+            if deslop_rules.path_starts_with_for(
+                candidate.canonical_path,
+                root.canonical_path,
+                platform,
+            ) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            accepted_roots.push(candidate.clone())
+        }
+    }
+
+    let totals: Map<deslop_model.CleanupCategoryId, (u64, u64)> = Map.new()
+    for candidate in accepted_roots {
+        let .Some(cat_id) = deslop_rules.cleanup_category_id(candidate.rule_id) else {
+            continue
+        }
+        let (prev_count, prev_bytes) = totals.get_cloned(cat_id) ?? (0u64, 0u64)
+        totals.insert(
+            cat_id,
+            (prev_count + 1u64, saturating_add_u64(prev_bytes, candidate.size)),
+        )
+    }
+
+    let ordered_cats: [deslop_model.CleanupCategoryId; 7] = [
+        .AgentCaches,
+        .EditorCaches,
+        .ApplicationCaches,
+        .PackageCaches,
+        .DeveloperCaches,
+        .ModelCaches,
+        .ProjectArtifacts,
+    ]
+    let breakdown_categories: Vec<deslop_model.CleanupBreakdownCategory> = []
+    for cat_id in ordered_cats {
+        if totals.get_cloned(cat_id) is .Some((candidate_count, measured_bytes)) {
+            breakdown_categories.push(deslop_model.CleanupBreakdownCategory {
+                category_id: cat_id,
+                candidate_count,
+                measured_bytes,
+            })
+        }
+    }
+
+    let volume = volume_stats(home)
+    let measurement_kind: deslop_model.MeasurementKind = match platform {
+        .Windows => .LogicalFallback,
+        .Macos | .Linux => .Allocated,
+    }
+    deslop_model.CleanupBreakdownSnapshot {
+        snapshot_id: snapshot_id.clone(),
+        volume_id: volume.id,
+        volume_capacity_bytes: volume.total,
+        volume_available_bytes: volume.free,
+        measurement_kind,
+        completed_at,
+        scope: "exactRuleEngineHome",
+        is_partial: skipped_roots.len > 0u64 || invalid_candidates > 0u64 || measurement_partial,
+        skipped_roots: std.slice.to_vec<str>(skipped_roots),
+        categories: breakdown_categories,
+    }
+}
+
+// ============================================================================
+// Native CLI Tools (`pnpm store prune`, `uv cache prune`)
+// ============================================================================
+
+/// Extracts the last non-empty path-like line from tool scope output (skipping update banners).
+pub fn parse_scope_output_line(stdout: str) -> Option<str> {
+    let lines: Vec<str> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            lines.push(move trimmed)
+        }
+    }
+    let idx = lines.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let line = lines[idx]
+        let is_drive = line.len() >= 3u64
+            && std.text.is_ascii_alpha(line.byte(0u64))
+            && line.byte(1u64) == ':'
+            && (line.byte(2u64) == '\\' || line.byte(2u64) == '/')
+        if line.starts_with("/")
+            || line.starts_with("~")
+            || line.starts_with("\\\\")
+            || is_drive
+        {
+            return .Some(line.clone())
+        }
+    }
+    if lines.is_empty() {
+        .None
+    } else {
+        .Some(lines[lines.len() - 1u64].clone())
+    }
+}
+
+/// Resolves `program` against a `:`-separated `path_env`, verifying the canonical target is a
+/// non-symlink regular file with POSIX execute bits (`0o111`) set.
+pub fn resolve_executable(
+    program: str,
+    path_env: str,
+    platform: deslop_model.PlatformKind,
+) -> Option<ResolvedExecutable> needs { deslop_model.PlatformFs } {
+    if program.is_empty() {
+        return .None
+    }
+    let sep = if platform is .Windows { ";" } else { ":" }
+    for dir in path_env.split(sep) {
+        if dir.is_empty() {
+            continue
+        }
+        let candidate = deslop_rules.path_join(dir, program, platform)
+        let canonical_raw = try { deslop_model.PlatformFs.canonicalize(candidate)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => continue,
+        }
+        let meta_res = try safe_metadata(canonical_raw, platform)
+        let .Ok((canonical, meta)) = meta_res else { continue }
+        if meta.kind != .File {
+            continue
+        }
+        if !(platform is .Windows) && (meta.mode & 0x49u32) == 0u32 {
+            continue
+        }
+        return .Some(ResolvedExecutable {
+            invocation: candidate,
+            canonical,
+            identity: meta.identity,
+        })
+    }
+    .None
+}
+
+/// Captures executable identity, optional `--version`, and safe HOME-bounded cache scope for a
+/// native package-manager prune tool.
+pub fn native_tool_snapshot_with_options(
+    kind: NativeToolKind,
+    home: str,
+    platform: deslop_model.PlatformKind,
+    include_version: bool,
+) -> NativeToolSnapshot
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { EngineError }
+{
+    let path_env = deslop_model.ProcessProbe.augmented_path(home)
+    let .Some(resolved) = resolve_executable(kind.program(), path_env, platform) else {
+        fail .ToolFailed { message: "${kind.program()} is not installed" }
+    }
+    let version = if include_version {
+        let ver_args: [str; 1] = ["--version"]
+        let ver_out = try {
+            deslop_model.ProcessProbe.run_command(
+                resolved.invocation,
+                ver_args,
+                EXTERNAL_PROBE_TIMEOUT_MS,
+                .Some(path_env.clone()),
+            )?
+        } catch {
+            deslop_model.ProcessError.Unavailable { .. }
+            | deslop_model.ProcessError.Timeout { .. }
+            | deslop_model.ProcessError.Unsupported { .. }
+            | deslop_model.ProcessError.Failed { .. } => {
+                fail .ToolFailed { message: "${kind.program()} version check failed" }
+            },
+        }
+        if ver_out.exit_code != 0i32 {
+            fail .ToolFailed { message: "${kind.program()} version check failed" }
+        }
+        let parsed = ""
+        for line in ver_out.stdout.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                parsed = trimmed
+            }
+        }
+        if parsed.is_empty() {
+            fail .ToolFailed { message: "${kind.program()} version is unavailable" }
+        }
+        parsed
+    } else {
+        ""
+    }
+
+    let scope_args = kind.scope_args()
+    let scope_out = try {
+        deslop_model.ProcessProbe.run_command(
+            resolved.invocation,
+            scope_args.view_of(),
+            EXTERNAL_PROBE_TIMEOUT_MS,
+            .Some(path_env),
+        )?
+    } catch {
+        deslop_model.ProcessError.Unavailable { .. }
+        | deslop_model.ProcessError.Timeout { .. }
+        | deslop_model.ProcessError.Unsupported { .. }
+        | deslop_model.ProcessError.Failed { .. } => {
+            fail .ToolFailed { message: "${kind.label()} scope check failed" }
+        },
+    }
+    if scope_out.exit_code != 0i32 {
+        fail .ToolFailed { message: "${kind.label()} scope check failed" }
+    }
+    let .Some(scope_text) = parse_scope_output_line(scope_out.stdout) else {
+        fail .ToolFailed { message: "${kind.label()} did not report a cache scope" }
+    }
+    let scope_path = expand_under_home(scope_text, home, platform)
+    let (scope, scope_meta) = try { safe_metadata(scope_path, platform)? } catch {
+        err => {
+            let msg = err.message()
+            fail .ToolFailed { message: "${kind.label()} scope is not safe: $msg" }
+        },
+    }
+    if !deslop_rules.path_starts_with_for(scope, home, platform) || scope_meta.kind != .Dir {
+        fail .ToolFailed { message: "${kind.label()} scope is outside the safe HOME boundary" }
+    }
+    NativeToolSnapshot {
+        kind,
+        invocation: resolved.invocation,
+        executable: resolved.canonical,
+        executable_identity: resolved.identity,
+        scope,
+        scope_identity: scope_meta.identity,
+        version,
+    }
+}
+
+priv fn try_add_one_native_tool(
+    mut state: EngineState,
+    snapshot_id: str,
+    kind: NativeToolKind,
+    mut candidates: Map<str, CandidateInternal>,
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } {
+    let .Some(rule) = deslop_rules.rule_for_id("pkg") else {
+        return
+    }
+    let snap_res = try native_tool_snapshot_with_options(kind, state.home, state.platform, true)
+    let .Ok(native_tool) = snap_res else {
+        return
+    }
+    let already_owned = for k in candidates.keys_view() {
+        if candidates.get_view(k) is .Some(existing) {
+            if existing.canonical_path == native_tool.scope {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if already_owned {
+        return
+    }
+    let id = state.next_id("candidate")
+    let scope_path = native_tool.scope.clone()
+    let scope_identity = native_tool.scope_identity
+    let tool_version = native_tool.version.clone()
+    candidates.insert(id.clone(), CandidateInternal {
+        id,
+        snapshot_id: snapshot_id.clone(),
+        rule_id: rule.id_str.clone(),
+        owner: kind.owner(),
+        tier: .Yellow,
+        action: .NativeTool,
+        required_probe: .Owner,
+        native_tool: .Some(move native_tool),
+        project_root: .None,
+        project_git_root: .None,
+        project_artifact: .None,
+        canonical_path: scope_path.clone(),
+        identity: scope_identity,
+        size: 0u64,
+        size_known: false,
+        size_approximate: false,
+        reason: "${kind.label()} runs the installed tool's own prune operation; it may affect unused data across this reported store.",
+        scope: "${kind.label()} $tool_version — reported store: $scope_path",
+        restore: .Some("Run the package tool again to download any pruned data."),
+        policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+    })
+}
+
+/// Discovers native CLI tool candidates (`pnpm`, `uv`), skipping any scope already owned by an
+/// exact `Delete` cache candidate so measured bytes are never duplicated or evicted.
+pub fn add_native_tool_candidates(
+    mut state: EngineState,
+    snapshot_id: str,
+    mut candidates: Map<str, CandidateInternal>,
+    cancelled: std.sync.Atomic<bool>,
+    on_tool: (u64, u64, str) -> (),
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { EngineError } {
+    let kinds: [NativeToolKind; 2] = [.PnpmStorePrune, .UvCachePrune]
+    let total: u64 = 2u64
+    for index in 0u64..total {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let kind = kinds[index]
+        on_tool(index, total, kind.program())
+        try_add_one_native_tool(mut state, snapshot_id, kind, mut candidates)
+        on_tool(index + 1u64, total, kind.program())
+    }
+}
+
+/// Revalidates that a native tool candidate's binary identity and cache scope have not changed
+/// since scan time.
+pub fn validate_native_tool(
+    candidate: CandidateInternal,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { EngineError } {
+    let .Some(expected) = candidate.native_tool else {
+        fail .ToolFailed { message: "native tool snapshot is missing" }
+    }
+    let current = native_tool_snapshot_with_options(expected.kind, home, platform, false)?
+    if current.executable != expected.executable
+        || current.executable_identity != expected.executable_identity
+    {
+        fail .ToolFailed { message: "native tool executable changed since review" }
+    }
+    if current.scope != expected.scope || current.scope_identity != expected.scope_identity {
+        fail .ToolFailed { message: "native tool scope changed since review" }
+    }
+}
+
+/// Executes a validated native tool's prune command under `NATIVE_TOOL_TIMEOUT_MS`.
+pub fn execute_native_tool(
+    candidate: CandidateInternal,
+    home: str,
+) needs { deslop_model.ProcessProbe } fails { EngineError } {
+    let .Some(native) = candidate.native_tool else {
+        fail .ToolFailed { message: "native tool snapshot is missing" }
+    }
+    let path_env = deslop_model.ProcessProbe.augmented_path(home)
+    let args = native.kind.execute_args()
+    let out = try {
+        deslop_model.ProcessProbe.run_command(
+            native.invocation,
+            args.view_of(),
+            NATIVE_TOOL_TIMEOUT_MS,
+            .Some(path_env),
+        )?
+    } catch {
+        deslop_model.ProcessError.Timeout { .. } => {
+            fail .ToolFailed { message: "${native.kind.label()} timed out and was stopped" }
+        },
+        deslop_model.ProcessError.Unavailable { .. }
+        | deslop_model.ProcessError.Unsupported { .. }
+        | deslop_model.ProcessError.Failed { .. } => {
+            fail .ToolFailed { message: "${native.kind.label()} could not start" }
+        },
+    }
+    if out.exit_code == 0i32 {
+        return
+    }
+    let detail = out.stderr.trim()
+    if detail.is_empty() {
+        fail .ToolFailed { message: "${native.kind.label()} failed (exit ${out.exit_code})" }
+    } else {
+        fail .ToolFailed { message: "${native.kind.label()} failed: $detail" }
+    }
+}
+
+// ============================================================================
+// Project Artifacts (`node_modules`, `target`, `.next`)
+// ============================================================================
+
+/// Returns true if `<root>/<name>` exists as a non-symlink regular file.
+pub fn project_marker(
+    root: str,
+    name: str,
+    platform: deslop_model.PlatformKind,
+) -> bool needs { deslop_model.PlatformFs } {
+    let target = deslop_rules.path_join(root, name, platform)
+    match try safe_metadata(target, platform) {
+        .Ok((_, meta)) => meta.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Safely reads `<root>/package.json` via `open_nofollow` (bounded to 1 MiB) and checks whether
+/// `next` appears in `dependencies`, `devDependencies`, `peerDependencies`, or
+/// `optionalDependencies`.
+pub fn project_has_next_dependency(
+    root: str,
+    platform: deslop_model.PlatformKind,
+) -> bool needs { deslop_model.PlatformFs } fails { EngineError } {
+    let manifest = deslop_rules.path_join(root, "package.json", platform)
+    let (_, meta) = try { safe_metadata(manifest, platform)? } catch {
+        _ => fail .SafetyViolation { message: "package.json is unavailable" },
+    }
+    if meta.kind != .File {
+        fail .SafetyViolation { message: "package.json is unavailable" }
+    }
+    if meta.logical_bytes > MAX_MANIFEST_BYTES {
+        fail .SafetyViolation { message: "package.json exceeds the bounded project check" }
+    }
+    let fh = try { deslop_model.PlatformFs.open_nofollow(manifest)? } catch {
+        _ => fail .SafetyViolation { message: "package.json could not be read" },
+    }
+    defer deslop_model.PlatformFs.close_handle_quiet(move fh)
+    let opened_meta = try { deslop_model.PlatformFs.fstat_handle(fh)? } catch {
+        _ => fail .SafetyViolation { message: "package.json could not be read" },
+    }
+    if opened_meta.kind != .File {
+        fail .SafetyViolation { message: "package.json is unavailable" }
+    }
+    if opened_meta.logical_bytes > MAX_MANIFEST_BYTES {
+        fail .SafetyViolation { message: "package.json exceeds the bounded project check" }
+    }
+    let bytes = try { deslop_model.PlatformFs.read_handle(fh, MAX_MANIFEST_BYTES)? } catch {
+        _ => fail .SafetyViolation { message: "package.json could not be read" },
+    }
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        fail .SafetyViolation { message: "package.json exceeds the bounded project check" }
+    }
+    let doc = try { std.json.Doc.parse_bytes(bytes.view_of())? } catch {
+        std.json.Bad { .. } => fail .InvalidInput { message: "package.json is not valid JSON" },
+    }
+    let root_node = doc.root()
+    let sections: [str; 4] = [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ]
+    for key in sections {
+        if root_node.get(key) is .Some(section) {
+            if section.is_object() && section.get("next").is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn run_secured_git(
+    dir: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+    extra_args: [str],
+) -> deslop_model.CommandOutput
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { EngineError }
+{
+    let path_env = deslop_model.ProcessProbe.augmented_path(home)
+    let .Some(git) = resolve_executable("git", path_env, platform) else {
+        fail .ToolFailed { message: "git is unavailable; project artifact cleanup is disabled" }
+    }
+    let args: Vec<str> = ["--no-optional-locks", "-C", dir.clone()]
+    for arg in extra_args {
+        args.push(arg.clone())
+    }
+    try {
+        deslop_model.ProcessProbe.run_command(
+            git.invocation,
+            args.view_of(),
+            EXTERNAL_PROBE_TIMEOUT_MS,
+            .Some(path_env),
+        )?
+    } catch {
+        deslop_model.ProcessError.Timeout { .. }
+        | deslop_model.ProcessError.Unavailable { .. }
+        | deslop_model.ProcessError.Unsupported { .. }
+        | deslop_model.ProcessError.Failed { .. } => {
+            fail .ToolFailed { message: "project Git check timed out or failed" }
+        },
+    }
+}
+
+/// Resolves the enclosing Git repository toplevel for `dir`, rejecting any Git configuration
+/// that resolves outside `home` or fails to enclose `dir`.
+pub fn find_git_toplevel(
+    dir: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> Option<str>
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { EngineError }
+{
+    let git_args: [str; 2] = ["rev-parse", "--show-toplevel"]
+    let out = run_secured_git(dir, home, platform, git_args)?
+    if out.exit_code != 0i32 {
+        return .None
+    }
+    let reported = ""
+    for line in out.stdout.lines() {
+        reported = line.trim()
+        break
+    }
+    if reported.is_empty() {
+        return .None
+    }
+    let (canonical, meta) = try { safe_metadata(reported, platform)? } catch {
+        _ => fail .SafetyViolation { message: "Git reported an unsafe project root" },
+    }
+    if meta.kind != .Dir
+        || !deslop_rules.path_starts_with_for(dir, canonical, platform)
+        || !deslop_rules.path_starts_with_for(canonical, home, platform)
+    {
+        fail .SafetyViolation {
+            message: "Git configuration resolves outside the safe HOME boundary",
+        }
+    }
+    .Some(canonical)
+}
+
+/// Checks via `git ls-files --full-name -- <relative>` whether `artifact` contains any
+/// Git-tracked files.
+pub fn project_artifact_has_tracked_files(
+    git_toplevel: str,
+    artifact: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> bool
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { EngineError }
+{
+    let .Some(relative) = strip_path_prefix(artifact, git_toplevel, platform) else {
+        fail .SafetyViolation { message: "artifact escaped the Git repository root" }
+    }
+    let git_args: [str; 4] = ["ls-files", "--full-name", "--", relative]
+    let out = run_secured_git(git_toplevel, home, platform, git_args)?
+    if out.exit_code != 0i32 {
+        fail .ToolFailed { message: "tracked-file check did not complete" }
+    }
+    !out.stdout.trim().is_empty()
+}
+
+priv fn is_top_level_artifact_env(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, ".env")
+        || std.text.eq_ignore_ascii_case(name, ".env.local")
+        || std.text.eq_ignore_ascii_case(name, ".env.production")
+}
+
+/// Verifies a candidate project artifact contains no Git-tracked files, nested `.git`
+/// repositories, or top-level `.env*` files, and returns its newest entry mtime.
+pub fn inspect_project_artifact(
+    git_toplevel: Option<str>,
+    artifact: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+    cancelled: std.sync.Atomic<bool>,
+) -> ProjectArtifactInspection
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { EngineError }
+{
+    if git_toplevel is .Some(toplevel) {
+        if project_artifact_has_tracked_files(toplevel, artifact, home, platform)? {
+            fail .SafetyViolation { message: "artifact contains Git-tracked files" }
+        }
+    }
+    let stack_paths: Vec<str> = [artifact.clone()]
+    let stack_depths: Vec<u64> = [0u64]
+    let visited: u64 = 0u64
+    let newest_modified: i64 = 0i64
+
+    while !stack_paths.is_empty() {
+        visited += 1u64
+        if (visited % 1_024u64) == 0u64 && cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let current = stack_paths.pop() ?? ""
+        let depth = stack_depths.pop() ?? 0u64
+        if current.is_empty() {
+            continue
+        }
+        let meta = try { deslop_model.PlatformFs.lstat(current)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => continue,
+        }
+        if meta.modified_secs > newest_modified {
+            newest_modified = meta.modified_secs
+        }
+        if meta.kind == .Symlink {
+            continue
+        }
+        let name = deslop_rules.path_file_name(current, platform) ?? ""
+        if depth > 0u64 && std.text.eq_ignore_ascii_case(name, ".git") {
+            fail .SafetyViolation { message: "artifact contains a nested .git repository marker" }
+        }
+        if depth == 1u64 && is_top_level_artifact_env(name) {
+            fail .SafetyViolation { message: "artifact contains a top-level .env file" }
+        }
+        if meta.kind == .Dir {
+            let entries = try { deslop_model.PlatformFs.list_dir(current)? } catch {
+                deslop_model.FsError.NotFound { .. }
+                | deslop_model.FsError.PermissionDenied { .. }
+                | deslop_model.FsError.IsSymlink { .. }
+                | deslop_model.FsError.NotEmpty { .. }
+                | deslop_model.FsError.StorageFull { .. }
+                | deslop_model.FsError.InvalidPath { .. }
+                | deslop_model.FsError.Io { .. } => continue,
+            }
+            for item in entries {
+                stack_paths.push(deslop_rules.path_join(current, item.name, platform))
+                stack_depths.push(depth + 1u64)
+            }
+        }
+    }
+    ProjectArtifactInspection { newest_modified_secs: newest_modified }
+}
+
+priv fn should_skip_project_search_dir(name: str) -> bool {
+    match name {
+        ".git"
+        | "node_modules"
+        | "target"
+        | ".next"
+        | ".venv"
+        | "venv"
+        | "vendor"
+        | ".pnpm-store"
+        | "dist"
+        | "build"
+        | "Library"
+        | ".Trash" => true,
+        _ => false,
+    }
+}
+
+/// Discovers project roots (`package.json` or `Cargo.toml`) via BFS up to depth 4 under `root`,
+/// never following symlinks or entering protected directories.
+pub fn discover_project_dirs(
+    root: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+    cancelled: std.sync.Atomic<bool>,
+) -> Vec<str> needs { deslop_model.PlatformFs } fails { EngineError } {
+    let max_depth: u64 = 4u64
+    let found: Vec<str> = []
+    let seen_found: Set<str> = Set.new()
+    let queue_paths: Vec<str> = [root.clone()]
+    let queue_depths: Vec<u64> = [0u64]
+    let head: u64 = 0u64
+    let visited: u64 = 0u64
+
+    while head < queue_paths.len() {
+        visited += 1u64
+        if (visited % 128u64) == 0u64 && cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let dir = queue_paths[head].clone()
+        let depth = queue_depths[head]
+        head += 1u64
+
+        if !deslop_rules.path_starts_with_for(dir, home, platform)
+            || deslop_rules.is_protected(dir, platform)
+        {
+            continue
+        }
+        if project_marker(dir, "package.json", platform)
+            || project_marker(dir, "Cargo.toml", platform)
+        {
+            if seen_found.insert(dir.clone()) {
+                found.push(dir.clone())
+            }
+        }
+        if depth >= max_depth {
+            continue
+        }
+        let entries = try { deslop_model.PlatformFs.list_dir(dir)? } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => continue,
+        }
+        for item in entries {
+            if item.kind != .Dir || should_skip_project_search_dir(item.name) {
+                continue
+            }
+            queue_paths.push(deslop_rules.path_join(dir, item.name, platform))
+            queue_depths.push(depth + 1u64)
+        }
+    }
+    found.sort_by { a, b => a.cmp(b) }
+    found
+}
+
+/// Formats a human-readable label for a project root (`parent / app` for generic subfolder names).
+pub fn format_project_label(root: str, platform: deslop_model.PlatformKind) -> str {
+    let base = deslop_rules.path_file_name(root, platform) ?? "selected project"
+    let generic = match base {
+        "app" | "src-tauri" | "web" | "landing" | "frontend" | "backend" | "client" | "server" => {
+            true
+        },
+        _ => false,
+    }
+    if generic {
+        if path_parent(root, platform) is .Some(parent_path) {
+            if deslop_rules.path_file_name(parent_path, platform) is .Some(parent_name) {
+                return "$parent_name / $base"
+            }
+        }
+    }
+    base
+}
+
+priv fn scan_one_project_root(
+    mut state: EngineState,
+    snapshot_id: str,
+    requested_root: str,
+    mut git_cache: Map<str, Option<str>>,
+    mut candidates: Map<str, CandidateInternal>,
+    mut skipped_roots: Vec<str>,
+    now_secs: u64,
+    cancelled: std.sync.Atomic<bool>,
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { EngineError } {
+    let .Some(rule) = deslop_rules.rule_for_id("project") else {
+        return
+    }
+    let seven_days_secs: u64 = 604_800u64
+    let (base_root, root_meta) = match try safe_metadata(requested_root, state.platform) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            skipped_roots.push("$requested_root: ${err.message()}")
+            return
+        },
+    }
+    if root_meta.kind != .Dir
+        || !deslop_rules.path_starts_with_for(base_root, state.home, state.platform)
+        || deslop_rules.is_protected(base_root, state.platform)
+    {
+        skipped_roots.push("$requested_root: outside HOME, protected, or not a directory")
+        return
+    }
+
+    let project_dirs = discover_project_dirs(base_root, state.home, state.platform, cancelled)?
+    let before_candidates = candidates.len()
+    let before_skipped = skipped_roots.len()
+
+    for root in project_dirs {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let cached_hit: Option<Option<str>> = .None
+        for gk in git_cache.keys_view() {
+            if deslop_rules.path_starts_with_for(root, gk, state.platform) {
+                if git_cache.get_cloned(gk) is .Some(v) {
+                    cached_hit = .Some(v)
+                    break
+                }
+            }
+        }
+        let git_toplevel: Option<str> = match cached_hit {
+            .Some(cached) => cached,
+            .None => {
+                match try find_git_toplevel(root, state.home, state.platform) {
+                    .Ok(.Some(toplevel)) => {
+                        git_cache.insert(toplevel.clone(), .Some(toplevel.clone()))
+                        .Some(toplevel)
+                    },
+                    .Ok(.None) => {
+                        git_cache.insert(root.clone(), .None)
+                        .None
+                    },
+                    .Err(err) => {
+                        skipped_roots.push("$root: ${err.message()}")
+                        continue
+                    },
+                }
+            },
+        }
+
+        let is_node = project_marker(root, "package.json", state.platform)
+        let is_rust = project_marker(root, "Cargo.toml", state.platform)
+        let is_next = if is_node {
+            match try project_has_next_dependency(root, state.platform) {
+                .Ok(has_next) => has_next,
+                .Err(_) => false,
+            }
+        } else {
+            false
+        }
+
+        let kinds: [ProjectArtifactKind; 3] = [.NodeModules, .CargoTarget, .NextBuild]
+        for kind in kinds {
+            let context_matches = match kind {
+                .NodeModules => is_node,
+                .CargoTarget => is_rust,
+                .NextBuild => is_next,
+            }
+            if !context_matches {
+                continue
+            }
+            let art_path = deslop_rules.path_join(root, kind.directory(), state.platform)
+            match try deslop_model.PlatformFs.lstat(art_path) {
+                .Ok(_) => {},
+                .Err(.NotFound { .. }) => continue,
+                .Err(err) => {
+                    skipped_roots.push("$art_path: ${fs_error_detail(err)}")
+                    continue
+                },
+            }
+            let (canonical_path, metadata) = match try safe_metadata(art_path, state.platform) {
+                .Ok(pair) => pair,
+                .Err(err) => {
+                    skipped_roots.push("$art_path: skipped (${err.message()})")
+                    continue
+                },
+            }
+            if metadata.kind != .Dir
+                || !deslop_rules.path_starts_with_for(canonical_path, root, state.platform)
+                || canonical_path == root
+            {
+                skipped_roots.push("$art_path: skipped (not a directory inside project)")
+                continue
+            }
+            let already_present = for ck in candidates.keys_view() {
+                if candidates.get_view(ck) is .Some(existing) {
+                    if existing.canonical_path == canonical_path {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if already_present {
+                continue
+            }
+            let inspection = match try inspect_project_artifact(
+                git_toplevel,
+                canonical_path,
+                state.home,
+                state.platform,
+                cancelled,
+            ) {
+                .Ok(insp) => insp,
+                .Err(.Cancelled { message }) => fail .Cancelled { message },
+                .Err(err) => {
+                    skipped_roots.push("$art_path: skipped (${err.message()})")
+                    continue
+                },
+            }
+            let newest_u64 = if inspection.newest_modified_secs > 0i64 {
+                inspection.newest_modified_secs.to_u64()
+            } else {
+                0u64
+            }
+            let recent = saturating_sub_u64(now_secs, newest_u64) < seven_days_secs
+            let has_git = git_toplevel.is_some()
+            let tier: deslop_model.Tier = if !has_git || recent { .Yellow } else { .Green }
+            let reason = if !has_git {
+                "Selected project is not inside a Git repository; verify no custom files live in this artifact before deleting."
+            } else if recent {
+                "This selected project artifact changed in the last 7 days, so it requires explicit review."
+            } else {
+                "Confirmed project build artifact under a selected Git project root."
+            }
+            let id = state.next_id("candidate")
+            candidates.insert(id.clone(), CandidateInternal {
+                id,
+                snapshot_id: snapshot_id.clone(),
+                rule_id: rule.id_str.clone(),
+                owner: kind.owner(),
+                tier,
+                action: .Delete,
+                required_probe: .Owner,
+                native_tool: .None,
+                project_root: .Some(root.clone()),
+                project_git_root: git_toplevel.clone(),
+                project_artifact: .Some(kind),
+                canonical_path,
+                identity: metadata.identity,
+                size: 0u64,
+                size_known: false,
+                size_approximate: false,
+                reason,
+                scope: "Selected project root: $root",
+                restore: .Some(kind.restore()),
+                policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+            })
+        }
+    }
+
+    if candidates.len() == before_candidates && skipped_roots.len() == before_skipped {
+        skipped_roots.push(
+            "$requested_root: no node_modules, target, or Next.js .next artifacts found",
+        )
+    }
+}
+
+/// Scans validated project roots for confirmed `node_modules`, Cargo `target`, and Next.js `.next`
+/// artifacts, enforcing Git tracked-file checks, symlink rejection, and 7-day recency YELLOW rules.
+pub fn add_project_artifact_candidates(
+    mut state: EngineState,
+    snapshot_id: str,
+    roots: [str],
+    mut candidates: Map<str, CandidateInternal>,
+    mut skipped_roots: Vec<str>,
+    now_secs: u64,
+    cancelled: std.sync.Atomic<bool>,
+    on_root: (u64, u64, str) -> (),
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { EngineError } {
+    let git_cache: Map<str, Option<str>> = Map.new()
+    let total_roots = roots.len
+    for root_index in 0u64..total_roots {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let requested_root = roots[root_index]
+        on_root(root_index, total_roots, requested_root)
+        scan_one_project_root(
+            mut state,
+            snapshot_id,
+            requested_root,
+            mut git_cache,
+            mut candidates,
+            mut skipped_roots,
+            now_secs,
+            cancelled,
+        )?
+    }
+}
+
+/// Revalidates a project artifact candidate right before preflight or deletion.
+pub fn validate_project_artifact(
+    candidate: CandidateInternal,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { EngineError } {
+    let .Some(root) = candidate.project_root else {
+        fail .SafetyViolation { message: "project root snapshot is missing" }
+    }
+    let .Some(kind) = candidate.project_artifact else {
+        fail .SafetyViolation { message: "project artifact type is missing" }
+    }
+    let (canonical_root, meta) = safe_metadata(root, platform)?
+    if meta.kind != .Dir
+        || canonical_root != root
+        || !deslop_rules.path_starts_with_for(root, home, platform)
+    {
+        fail .SafetyViolation { message: "selected project root changed since review" }
+    }
+    if candidate.project_git_root is .Some(expected_git) {
+        let current_git = find_git_toplevel(root, home, platform)?
+        if current_git != .Some(expected_git.clone()) {
+            fail .SafetyViolation { message: "Git repository root changed since review" }
+        }
+    }
+    let expected = deslop_rules.path_join(root, kind.directory(), platform)
+    if expected != candidate.canonical_path {
+        fail .SafetyViolation { message: "project artifact scope changed since review" }
+    }
+    let never_cancelled = std.sync.Atomic.new<bool>(false)
+    let _ = inspect_project_artifact(
+        candidate.project_git_root,
+        candidate.canonical_path,
+        home,
+        platform,
+        never_cancelled,
+    )?
+}
+
+// ============================================================================
+// Candidate Registration & Staged Scan Orchestration
+// ============================================================================
+
+priv fn add_candidate_with_skipped(
+    mut state: EngineState,
+    snapshot_id: str,
+    rule: deslop_rules.RuleSpec,
+    path: str,
+    mut candidates: Map<str, CandidateInternal>,
+    mut skipped: Vec<str>,
+    mut denied: Set<str>,
+) needs { deslop_model.PlatformFs } {
+    let (canonical_path, meta) = match try safe_metadata_typed(path, state.platform) {
+        .Ok(pair) => pair,
+        .Err(error) => {
+            if error.code == .ProjectLimitOrSymlink {
+                push_unique_str(mut skipped, "$path: symlink (skipped for safety)")
+            } else if error.code == .PermissionDenied {
+                let _ = denied.insert(path.clone())
+                push_unique_str(
+                    mut skipped,
+                    "$path: permission denied (Full Disk Access may be required)",
+                )
+            }
+            return
+        },
+    }
+    if !deslop_rules.path_starts_with_for(canonical_path, state.home, state.platform) {
+        push_unique_str(
+            mut skipped,
+            "$canonical_path: outside HOME (e.g. external volume; skipped for safety)",
+        )
+        return
+    }
+    if deslop_rules.is_protected_path_for(canonical_path, state.home, state.platform) {
+        return
+    }
+    for ck in candidates.keys_view() {
+        if candidates.get_view(ck) is .Some(existing) {
+            if existing.canonical_path == canonical_path {
+                return
+            }
+        }
+    }
+    // Avoid duplicating nested Sparkle caches when an enclosing app cache is already listed.
+    if deslop_rules.path_file_name(canonical_path, state.platform)
+        == .Some("org.sparkle-project.Sparkle")
+    {
+        for ck in candidates.keys_view() {
+            if candidates.get_view(ck) is .Some(existing) {
+                if deslop_rules.path_starts_with_for(
+                    canonical_path,
+                    existing.canonical_path,
+                    state.platform,
+                ) {
+                    return
+                }
+            }
+        }
+    }
+
+    let id = state.next_id("candidate")
+    let owner = deslop_rules.candidate_owner_with_env(rule, canonical_path, state.home, state.env)
+    let tier = deslop_rules.candidate_tier_with_env(rule, canonical_path, state.home, state.env)
+    let action: deslop_rules.ActionMethod = if tier == .Red { .Manual } else { rule.action }
+    let required_probe: deslop_rules.ProbeRequirement = if deslop_rules.is_cold_cache_leaf(canonical_path) {
+        .None
+    } else {
+        rule.required_probe
+    }
+    let size_approximate = deslop_rules.is_cow_approximate_cache(rule.id_str, owner)
+    let reason = deslop_rules.candidate_reason_with_env(rule, canonical_path, state.home, state.env)
+    let restore = deslop_rules.candidate_restore_with_env(rule, canonical_path, state.home, state.env)
+    candidates.insert(id.clone(), CandidateInternal {
+        id,
+        snapshot_id: snapshot_id.clone(),
+        rule_id: rule.id_str.clone(),
+        owner,
+        tier,
+        action,
+        required_probe,
+        native_tool: .None,
+        project_root: .None,
+        project_git_root: .None,
+        project_artifact: .None,
+        canonical_path,
+        identity: meta.identity,
+        size: 0u64,
+        size_known: false,
+        size_approximate,
+        reason,
+        scope: "Exact owned cache path",
+        restore,
+        policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+    })
+}
+
+priv fn max_entry_tier(entries: [deslop_model.Entry], fallback: deslop_model.Tier) -> deslop_model.Tier {
+    if entries.len == 0u64 {
+        return fallback
+    }
+    let best = entries[0u64].tier
+    for i in 1u64..entries.len {
+        let t = entries[i].tier
+        if t == .Red || (t == .Yellow && best == .Green) {
+            best = t
+        }
+    }
+    best
+}
+
+/// Runs a full staged cleanup scan (`discovering -> tools -> projects -> measuring -> finalizing`)
+/// at an explicit `now_secs` timestamp with `std.sync.Atomic<bool>` cancellation and progress
+/// reporting.
+pub fn scan_snapshot_with_progress_at(
+    mut state: EngineState,
+    roots: [str],
+    only: Option<Vec<str>>,
+    now_secs: u64,
+    cancelled: std.sync.Atomic<bool>,
+    on_progress: (ScanProgress) -> (),
+) -> deslop_model.ScanSnapshot
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+    }
+    fails { EngineError }
+{
+    let snapshot_id = state.next_id("snapshot")
+    let wanted_set: Option<Set<str>> = match only {
+        .Some(items) => {
+            let s: Set<str> = Set.new()
+            for item in items {
+                let _ = s.insert(item.clone())
+            }
+            .Some(s)
+        },
+        .None => .None,
+    }
+
+    let project_supported = match deslop_rules.rule_for_id("project") {
+        .Some(spec) => deslop_rules.rule_supports_platform(spec, state.platform),
+        .None => false,
+    }
+    let run_project_scan = match wanted_set {
+        .Some(ws) => ws.contains("project") && project_supported,
+        .None => false,
+    }
+
+    let (validated_roots, skipped_roots): (Vec<str>, Vec<str>) = if run_project_scan {
+        canonical_roots(roots, state.home, state.platform)
+    } else {
+        ([], [])
+    }
+
+    let candidates: Map<str, CandidateInternal> = Map.new()
+    let denied_set: Set<str> = Set.new()
+
+    let selected_rules: Vec<deslop_rules.RuleSpec> = []
+    for rule in deslop_rules.all_rules() {
+        if !deslop_rules.rule_supports_platform(rule, state.platform) {
+            continue
+        }
+        if rule.id == .Project && !run_project_scan {
+            continue
+        }
+        if wanted_set is .Some(ws) {
+            if !ws.contains(rule.id_str) {
+                continue
+            }
+        }
+        selected_rules.push(rule.clone())
+    }
+
+    let run_pkg_native = for r in selected_rules {
+        if r.id == .Pkg {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let total_rules = selected_rules.len()
+    for index in 0u64..total_rules {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let rule = selected_rules[index]
+        on_progress(ScanProgress {
+            stage: .Discovering,
+            completed_rules: index,
+            total_rules,
+            completed_items: index,
+            total_items: total_rules,
+            current_label: .Some(rule.id_str.clone()),
+            message: "Scanning ${rule.title}",
+        })
+
+        let discovered = deslop_rules.paths_for_with_env_at(
+            rule.id,
+            state.home,
+            state.env,
+            state.platform,
+            now_secs.to_i64(),
+        )
+        for denied_path in discovered.denied_paths {
+            let _ = denied_set.insert(denied_path.clone())
+            push_unique_str(
+                mut skipped_roots,
+                "$denied_path: permission denied (Full Disk Access may be required)",
+            )
+        }
+        for p in discovered.paths {
+            if cancelled.load(std.sync.Ordering.Acquire) {
+                fail .Cancelled { message: "scan cancelled" }
+            }
+            add_candidate_with_skipped(
+                mut state,
+                snapshot_id,
+                rule,
+                p,
+                mut candidates,
+                mut skipped_roots,
+                mut denied_set,
+            )
+        }
+
+        on_progress(ScanProgress {
+            stage: .Discovering,
+            completed_rules: index + 1u64,
+            total_rules,
+            completed_items: index + 1u64,
+            total_items: total_rules,
+            current_label: .Some(rule.id_str.clone()),
+            message: "Scanned ${rule.title}",
+        })
+    }
+
+    if run_pkg_native {
+        let kinds: [NativeToolKind; 2] = [.PnpmStorePrune, .UvCachePrune]
+        let total_tools: u64 = 2u64
+        for tool_idx in 0u64..total_tools {
+            if cancelled.load(std.sync.Ordering.Acquire) {
+                fail .Cancelled { message: "scan cancelled" }
+            }
+            let kind = kinds[tool_idx]
+            let prog = kind.program()
+            on_progress(ScanProgress {
+                stage: .Tools,
+                completed_rules: total_rules,
+                total_rules,
+                completed_items: tool_idx,
+                total_items: total_tools,
+                current_label: .Some(prog.clone()),
+                message: "Checking $prog",
+            })
+            try_add_one_native_tool(mut state, snapshot_id, kind, mut candidates)
+            on_progress(ScanProgress {
+                stage: .Tools,
+                completed_rules: total_rules,
+                total_rules,
+                completed_items: tool_idx + 1u64,
+                total_items: total_tools,
+                current_label: .Some(prog),
+                message: "Checked ${kind.program()}",
+            })
+        }
+    }
+
+    if run_project_scan {
+        let total_roots = validated_roots.len()
+        let git_cache: Map<str, Option<str>> = Map.new()
+        on_progress(ScanProgress {
+            stage: .Projects,
+            completed_rules: total_rules,
+            total_rules,
+            completed_items: 0u64,
+            total_items: total_roots,
+            current_label: .None,
+            message: "Scanning selected project folders",
+        })
+        for root_idx in 0u64..total_roots {
+            if cancelled.load(std.sync.Ordering.Acquire) {
+                fail .Cancelled { message: "scan cancelled" }
+            }
+            let root_path = validated_roots[root_idx]
+            let label = format_project_label(root_path, state.platform)
+            on_progress(ScanProgress {
+                stage: .Projects,
+                completed_rules: total_rules,
+                total_rules,
+                completed_items: root_idx,
+                total_items: total_roots,
+                current_label: .Some(label.clone()),
+                message: "Scanning project $label",
+            })
+            scan_one_project_root(
+                mut state,
+                snapshot_id,
+                root_path,
+                mut git_cache,
+                mut candidates,
+                mut skipped_roots,
+                now_secs,
+                cancelled,
+            )?
+        }
+        on_progress(ScanProgress {
+            stage: .Projects,
+            completed_rules: total_rules,
+            total_rules,
+            completed_items: total_roots,
+            total_items: total_roots,
+            current_label: .None,
+            message: "Scanned selected project folders",
+        })
+    }
+
+    // Measuring stage (direct calls to `on_progress` with hardlink & nested-dir dedupe).
+    let sorted_ids = sorted_candidate_ids_by_path(candidates)
+    let total_items = sorted_ids.len()
+    let measurement_partial = false
+    let seen_identities: Set<deslop_model.FileIdentity> = Set.new()
+    let measured_dirs: Vec<str> = []
+    for m_idx in 0u64..total_items {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            fail .Cancelled { message: "scan cancelled" }
+        }
+        let cid = sorted_ids[m_idx]
+        let owner_label: Option<str> = match candidates.get_view(cid) {
+            .Some(c) => .Some(c.owner.clone()),
+            .None => .None,
+        }
+        let msg_start = match owner_label {
+            .Some(owner) => "Measuring $owner ($m_idx/$total_items)",
+            .None => "Measuring candidates ($m_idx/$total_items)",
+        }
+        on_progress(ScanProgress {
+            stage: .Measuring,
+            completed_rules: total_rules,
+            total_rules,
+            completed_items: m_idx,
+            total_items,
+            current_label: owner_label.clone(),
+            message: msg_start,
+        })
+        let was_partial = measure_one_candidate(
+            mut candidates,
+            cid,
+            state.platform,
+            mut seen_identities,
+            mut measured_dirs,
+            cancelled,
+        )?
+        if was_partial {
+            measurement_partial = true
+        }
+        let done_count = m_idx + 1u64
+        let msg_done = match owner_label {
+            .Some(owner) => "Measuring $owner ($done_count/$total_items)",
+            .None => "Measuring candidates ($done_count/$total_items)",
+        }
+        on_progress(ScanProgress {
+            stage: .Measuring,
+            completed_rules: total_rules,
+            total_rules,
+            completed_items: done_count,
+            total_items,
+            current_label: owner_label,
+            message: msg_done,
+        })
+    }
+
+    let categories: Vec<deslop_model.Category> = []
+    for rule in deslop_rules.all_rules() {
+        if rule.id == .Project {
+            let root_keys: Vec<str> = []
+            let by_root: Map<str, Vec<deslop_model.Entry>> = Map.new()
+            for ck in candidates.keys_view() {
+                if candidates.get_view(ck) is .Some(c) {
+                    if c.rule_id == rule.id_str {
+                        if c.project_root is .Some(proot) {
+                            let group = by_root.remove(proot) ?? []
+                            if group.is_empty() {
+                                root_keys.push(proot.clone())
+                            }
+                            group.push(c.to_entry())
+                            by_root.insert(proot.clone(), move group)
+                        }
+                    }
+                }
+            }
+            root_keys.sort_by { a, b => a.cmp(b) }
+            for proot in root_keys {
+                let .Some(entries) = by_root.remove(proot) else { continue }
+                entries.sort_by { a, b =>
+                    if b.size < a.size {
+                        .Less
+                    } else if b.size > a.size {
+                        .Greater
+                    } else {
+                        a.path.cmp(b.path)
+                    }
+                }
+                let total: u64 = 0u64
+                for e in entries {
+                    total = saturating_add_u64(total, e.size)
+                }
+                let tier = max_entry_tier(entries.view_of(), rule.tier)
+                let label = format_project_label(proot, state.platform)
+                categories.push(deslop_model.Category {
+                    id: "project:$proot",
+                    title: "Project artifacts — $label",
+                    tier,
+                    note: rule.note.clone(),
+                    manual: rule.restore.clone(),
+                    entries,
+                    total,
+                })
+            }
+            continue
+        }
+
+        let entries: Vec<deslop_model.Entry> = []
+        for ck in candidates.keys_view() {
+            if candidates.get_view(ck) is .Some(c) {
+                if c.rule_id == rule.id_str {
+                    entries.push(c.to_entry())
+                }
+            }
+        }
+        if !entries.is_empty() {
+            entries.sort_by { a, b =>
+                if b.size < a.size {
+                    .Less
+                } else if b.size > a.size {
+                    .Greater
+                } else {
+                    a.path.cmp(b.path)
+                }
+            }
+            let total: u64 = 0u64
+            for e in entries {
+                total = saturating_add_u64(total, e.size)
+            }
+            let tier = max_entry_tier(entries.view_of(), rule.tier)
+            categories.push(deslop_model.Category {
+                id: rule.id_str.clone(),
+                title: rule.title.clone(),
+                tier,
+                note: rule.note.clone(),
+                manual: rule.restore.clone(),
+                entries,
+                total,
+            })
+        }
+    }
+
+    if cancelled.load(std.sync.Ordering.Acquire) {
+        fail .Cancelled { message: "scan cancelled" }
+    }
+    let total_candidates = candidates.len()
+    on_progress(ScanProgress {
+        stage: .Finalizing,
+        completed_rules: total_rules,
+        total_rules,
+        completed_items: total_candidates,
+        total_items: total_candidates,
+        current_label: .None,
+        message: "Finalizing scan results",
+    })
+
+    let fda = deslop_model.DesktopBridge.probe_full_disk_access(state.home)
+    if !run_project_scan {
+        for denied_path in fda.denied_paths {
+            let _ = denied_set.insert(denied_path.clone())
+            push_unique_str(
+                mut skipped_roots,
+                "$denied_path: permission denied (Full Disk Access may be required)",
+            )
+        }
+    }
+    let denied_paths: Vec<str> = []
+    for d in denied_set.items_view() {
+        denied_paths.push(d.clone())
+    }
+    denied_paths.sort_by { a, b => a.cmp(b) }
+
+    let breakdown = cleanup_breakdown_snapshot(
+        snapshot_id,
+        state.home,
+        state.platform,
+        candidates,
+        skipped_roots.view_of(),
+        measurement_partial,
+        now_secs,
+    )
+
+    if cancelled.load(std.sync.Ordering.Acquire) {
+        fail .Cancelled { message: "scan cancelled" }
+    }
+
+    let seq = state.next_seq()
+    state.snapshots.insert(snapshot_id.clone(), SnapshotInternal { candidates, seq })
+    state.evict_stale()
+
+    deslop_model.ScanSnapshot {
+        id: snapshot_id,
+        policy_fingerprint: deslop_rules.POLICY_FINGERPRINT,
+        categories,
+        skipped_roots,
+        denied_paths,
+        full_disk_access: fda.state,
+        breakdown,
+    }
+}
+
+/// Clock-backed staged scan with `std.sync.Atomic<bool>` cancellation and progress callbacks.
+pub fn scan_snapshot_with_progress(
+    mut state: EngineState,
+    roots: [str],
+    only: Option<Vec<str>>,
+    cancelled: std.sync.Atomic<bool>,
+    on_progress: (ScanProgress) -> (),
+) -> deslop_model.ScanSnapshot
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+        std.sys.Clock,
+    }
+    fails { EngineError }
+{
+    scan_snapshot_with_progress_at(
+        mut state,
+        roots,
+        only,
+        current_unix_secs(),
+        cancelled,
+        on_progress,
+    )?
+}
+
+/// Deterministic non-cancellable scan at explicit `now_secs`.
+pub fn scan_snapshot_at(
+    mut state: EngineState,
+    roots: [str],
+    only: Option<Vec<str>>,
+    now_secs: u64,
+) -> deslop_model.ScanSnapshot
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+    }
+    fails { EngineError }
+{
+    let never = std.sync.Atomic.new<bool>(false)
+    scan_snapshot_with_progress_at(mut state, roots, only, now_secs, never, { _ => {} })?
+}
+
+/// Clock-backed non-cancellable scan convenience wrapper.
+pub fn scan_snapshot(
+    mut state: EngineState,
+    roots: [str],
+    only: Option<Vec<str>>,
+) -> deslop_model.ScanSnapshot
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        deslop_model.DesktopBridge,
+        std.sys.Clock,
+    }
+    fails { EngineError }
+{
+    scan_snapshot_at(mut state, roots, only, current_unix_secs())?
+}

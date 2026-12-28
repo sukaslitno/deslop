@@ -1,0 +1,486 @@
+/// Candidate revalidation, admission policy, and two-phase Preflight / Recheck evaluation
+/// (100% parity with Rust `validate_candidate_classified`, `candidate_admission`,
+/// `evaluate_preflight_candidates`, `finalize_preflight`, and `commit_recheck_preflight`).
+namespace deslop_engine
+
+/// Aggregated result of evaluating all candidates selected for a preflight or recheck.
+@derive(Eq, Show)
+pub struct EvaluatedPreflight {
+    pub entries: Vec<deslop_model.Entry>,
+    pub warnings: Vec<str>,
+    pub running_apps: Vec<str>,
+    pub blocked_entries: Vec<deslop_model.Admission>,
+    pub allowed_ids: Vec<str>,
+    pub yellow_count: u64,
+}
+
+priv fn admission_allowed(candidate: CandidateInternal) -> deslop_model.Admission {
+    deslop_model.Admission {
+        id: candidate.id.clone(),
+        path: candidate.canonical_path.clone(),
+        owner: candidate.owner.clone(),
+        state: .Allowed,
+        reason_code: .Allowed,
+        detail: "Ready to clean after current safety checks.",
+        size: candidate.size,
+        size_known: candidate.size_known,
+    }
+}
+
+priv fn admission_blocked(
+    candidate: CandidateInternal,
+    state: deslop_model.AdmissionState,
+    reason_code: deslop_model.AdmissionReasonCode,
+    detail: str,
+) -> deslop_model.Admission {
+    deslop_model.Admission {
+        id: candidate.id.clone(),
+        path: candidate.canonical_path.clone(),
+        owner: candidate.owner.clone(),
+        state,
+        reason_code,
+        detail: detail.clone(),
+        size: candidate.size,
+        size_known: candidate.size_known,
+    }
+}
+
+/// Validates a pinned candidate against policy fingerprint, symlink safety, HOME boundary,
+/// hard protection perimeter, `FileIdentity` TOCTOU stability, native tool binding, and project
+/// artifact invariants.
+pub fn validate_candidate_classified(
+    candidate: CandidateInternal,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { ValidationError } {
+    if candidate.policy_fingerprint != deslop_rules.POLICY_FINGERPRINT {
+        fail ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "policy changed since scan",
+        }
+    }
+    if candidate.snapshot_id.is_empty() || candidate.rule_id.is_empty() {
+        fail ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "invalid snapshot candidate",
+        }
+    }
+    let (canonical, meta) = safe_metadata_typed(candidate.canonical_path, platform)?
+    if canonical != candidate.canonical_path {
+        fail ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "path changed since scan",
+        }
+    }
+    if !deslop_rules.path_starts_with_for(canonical, home, platform)
+        || deslop_rules.is_protected_path_for(canonical, home, platform)
+    {
+        fail ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "outside safe HOME policy or protected",
+        }
+    }
+    let .Some(leaf_name) = deslop_rules.path_file_name(canonical, platform) else {
+        fail ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "protected name",
+        }
+    }
+    if deslop_rules.is_never_name(leaf_name, platform) {
+        fail ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "protected name",
+        }
+    }
+    if meta.identity != candidate.identity {
+        fail ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "file identity changed since scan",
+        }
+    }
+    if candidate.action == .NativeTool {
+        try { validate_native_tool(candidate, home, platform)? } catch {
+            err => fail ValidationError { code: .ToolUnavailable, detail: err.message() },
+        }
+    }
+    if candidate.project_root.is_some() {
+        try { validate_project_artifact(candidate, home, platform)? } catch {
+            err => {
+                let raw_detail = err.message()
+                let lower = std.text.ascii_lower_str(raw_detail)
+                let code: deslop_model.AdmissionReasonCode = if lower.contains("symlink")
+                    || lower.contains("limit")
+                    || lower.contains("exceed")
+                {
+                    .ProjectLimitOrSymlink
+                } else if lower.contains("permission") || lower.contains("denied") {
+                    .PermissionDenied
+                } else if lower.contains("not found")
+                    || lower.contains("no such file")
+                    || lower.contains("no longer exists")
+                {
+                    .NotFound
+                } else {
+                    .IdentityOrScopeChanged
+                }
+                let detail = if code == .NotFound { "Path no longer exists" } else { raw_detail }
+                fail ValidationError { code, detail }
+            },
+        }
+    }
+}
+
+/// Convenience wrapper over `validate_candidate_classified` returning `EngineError`.
+pub fn validate_candidate(
+    candidate: CandidateInternal,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } fails { EngineError } {
+    try { validate_candidate_classified(candidate, home, platform)? } catch {
+        ValidationError { code, detail } => {
+            match code {
+                .NotFound => fail .NotFound { message: detail },
+                .ToolUnavailable => fail .ToolFailed { message: detail },
+                _ => fail .SafetyViolation { message: detail },
+            }
+        },
+    }
+}
+
+/// Returns true when `candidate` is matched by an active exclusion in `exclusions`.
+pub fn is_excluded(
+    candidate: CandidateInternal,
+    exclusions: deslop_model.ExclusionsDocument,
+    platform: deslop_model.PlatformKind,
+) -> bool {
+    for excl in exclusions.entries {
+        if excl.rule_id == candidate.rule_id
+            && excl.owner == candidate.owner
+            && (deslop_rules.path_starts_with_for(candidate.canonical_path, excl.path, platform)
+                || deslop_rules.path_starts_with_for(excl.path, candidate.canonical_path, platform))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates full safety admission for one candidate: identity/scope validation, user exclusions,
+/// RED/Manual guard, owner process probe, Chromium `SingletonLock` probe, and SQLite `lsof` probe.
+pub fn candidate_admission(
+    candidate: CandidateInternal,
+    home: str,
+    env: deslop_rules.RuleEnv,
+    platform: deslop_model.PlatformKind,
+    exclusions: deslop_model.ExclusionsDocument,
+    mut probe_cache: ProbeCache,
+) -> deslop_model.Admission needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } {
+    match try validate_candidate_classified(candidate, home, platform) {
+        .Ok(_) => {},
+        .Err(error) => {
+            return admission_blocked(candidate, .Protected, error.code, error.detail)
+        },
+    }
+    if is_excluded(candidate, exclusions, platform) {
+        return admission_blocked(
+            candidate,
+            .Protected,
+            .Excluded,
+            "Protected by your cleanup exclusion.",
+        )
+    }
+    if candidate.action == .Manual || candidate.tier == .Red {
+        return admission_blocked(
+            candidate,
+            .Protected,
+            .ManualOnly,
+            "This path needs manual review and is not deleted by Deslop.",
+        )
+    }
+    if candidate.required_probe == .None {
+        return admission_allowed(candidate)
+    }
+
+    match probe_cache.owner_state(candidate.owner, home, env) {
+        .Idle => {},
+        .Busy { holders } => {
+            let joined = std.text.join(holders, ", ")
+            return admission_blocked(
+                candidate,
+                .Busy,
+                .OwnerRunning,
+                "${candidate.owner} is running ($joined)",
+            )
+        },
+        .Unknown { reason_code, detail } => {
+            return admission_blocked(candidate, .Unknown, reason_code, detail)
+        },
+    }
+
+    if candidate.required_probe == .OwnerAndSqlite {
+        match probe_cache.singleton_lock_state(
+            candidate.owner,
+            candidate.canonical_path,
+            home,
+            env,
+        ) {
+            .Idle => {},
+            .Busy { holders } => {
+                let joined = std.text.join(holders, ", ")
+                return admission_blocked(
+                    candidate,
+                    .Busy,
+                    .SingletonLockLive,
+                    "${candidate.owner} is running ($joined)",
+                )
+            },
+            .Unknown { reason_code, detail } => {
+                return admission_blocked(candidate, .Unknown, reason_code, detail)
+            },
+        }
+        match probe_cache.sqlite_state(candidate.canonical_path) {
+            .Idle => {},
+            .Busy { holders } => {
+                let joined = std.text.join(holders, ", ")
+                return admission_blocked(candidate, .Busy, .SqliteInUse, joined)
+            },
+            .Unknown { reason_code, detail } => {
+                return admission_blocked(candidate, .Unknown, reason_code, detail)
+            },
+        }
+    }
+
+    admission_allowed(candidate)
+}
+
+/// Evaluates all candidates in a preflight/recheck selection using a single shared `ProbeCache`.
+pub fn evaluate_preflight_candidates(
+    candidates: [CandidateInternal],
+    home: str,
+    env: deslop_rules.RuleEnv,
+    platform: deslop_model.PlatformKind,
+    exclusions: deslop_model.ExclusionsDocument,
+    mut probe_cache: ProbeCache,
+) -> EvaluatedPreflight needs { deslop_model.PlatformFs, deslop_model.ProcessProbe } {
+    let entries: Vec<deslop_model.Entry> = []
+    let warnings: Vec<str> = []
+    let running_set: Set<str> = Set.new()
+    let running_apps: Vec<str> = []
+    let blocked_entries: Vec<deslop_model.Admission> = []
+    let allowed_ids: Vec<str> = []
+    let yellow_count: u64 = 0u64
+
+    for candidate in candidates {
+        let admission = candidate_admission(
+            candidate,
+            home,
+            env,
+            platform,
+            exclusions,
+            mut probe_cache,
+        )
+        if admission.state != .Allowed {
+            if admission.state == .Busy {
+                if running_set.insert(candidate.owner.clone()) {
+                    running_apps.push(candidate.owner.clone())
+                }
+            }
+            warnings.push("${candidate.canonical_path}: ${admission.detail}")
+            blocked_entries.push(move admission)
+            continue
+        }
+        if candidate.tier == .Yellow {
+            yellow_count += 1u64
+        }
+        allowed_ids.push(candidate.id.clone())
+        entries.push(candidate.to_entry())
+    }
+    running_apps.sort_by { a, b => a.cmp(b) }
+
+    EvaluatedPreflight {
+        entries,
+        warnings,
+        running_apps,
+        blocked_entries,
+        allowed_ids,
+        yellow_count,
+    }
+}
+
+/// Commits an evaluated preflight into `state`, checking exclusion revision consistency, computing
+/// totals (excluding `.NotFound` from `blocked_total` to avoid double-counting), and evicting
+/// stale entries.
+pub fn finalize_preflight(
+    mut state: EngineState,
+    snapshot_id: str,
+    requested: Vec<str>,
+    exclusion_revision: u64,
+    evaluated: EvaluatedPreflight,
+) -> deslop_model.Preflight fails { EngineError } {
+    if state.exclusions_error is .Some(err_msg) {
+        fail .ExclusionsCorrupt { message: err_msg.clone() }
+    }
+    if state.exclusions.revision != exclusion_revision {
+        fail .StateConflict {
+            message: "cleanup exclusions changed during review; review the selection again",
+        }
+    }
+    let id = state.next_id("preflight")
+    let total: u64 = 0u64
+    for entry in evaluated.entries {
+        total = saturating_add_u64(total, entry.size)
+    }
+    let all_blocked_total: u64 = 0u64
+    let blocked_total: u64 = 0u64
+    for admission in evaluated.blocked_entries {
+        all_blocked_total = saturating_add_u64(all_blocked_total, admission.size)
+        if admission.reason_code != .NotFound {
+            blocked_total = saturating_add_u64(blocked_total, admission.size)
+        }
+    }
+    let requested_count = evaluated.entries.len() + evaluated.blocked_entries.len()
+    let requested_total = saturating_add_u64(total, all_blocked_total)
+    let has_entries = !evaluated.entries.is_empty()
+    let seq = state.next_seq()
+
+    state.preflights.insert(id.clone(), PreflightInternal {
+        snapshot_id: snapshot_id.clone(),
+        requested_candidate_ids: requested.clone(),
+        candidate_ids: evaluated.allowed_ids.clone(),
+        blocked_entries: evaluated.blocked_entries.clone(),
+        exclusion_revision,
+        seq,
+    })
+    state.evict_stale()
+
+    deslop_model.Preflight {
+        id,
+        snapshot_id: snapshot_id.clone(),
+        entries: evaluated.entries.clone(),
+        total,
+        requested_count,
+        requested_total,
+        blocked_total,
+        yellow_count: evaluated.yellow_count,
+        warnings: evaluated.warnings.clone(),
+        running_apps: evaluated.running_apps.clone(),
+        blocked_entries: evaluated.blocked_entries.clone(),
+        requires_yellow_confirmation: evaluated.yellow_count > 0u64 && has_entries,
+    }
+}
+
+/// Atomically replaces an open preflight with its rechecked evaluation, refusing if `preflight_id`
+/// was already consumed by `clean` (`DESLOP-35` race protection).
+pub fn commit_recheck_preflight(
+    mut state: EngineState,
+    preflight_id: str,
+    snapshot_id: str,
+    requested: Vec<str>,
+    exclusion_revision: u64,
+    evaluated: EvaluatedPreflight,
+) -> deslop_model.Preflight fails { EngineError } {
+    if !state.preflights.contains(preflight_id) {
+        fail .StateConflict { message: "preflight is unavailable or already used" }
+    }
+    let next = finalize_preflight(
+        mut state,
+        snapshot_id,
+        requested,
+        exclusion_revision,
+        evaluated,
+    )?
+    let _ = state.preflights.remove(preflight_id)
+    next
+}
+
+/// Evaluates `candidate_ids` from `snapshot_id` using a single cached process snapshot and
+/// registers a single-use `Preflight` in `state`.
+pub fn create_preflight(
+    mut state: EngineState,
+    snapshot_id: str,
+    candidate_ids: [str],
+) -> deslop_model.Preflight
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { EngineError }
+{
+    if state.exclusions_error is .Some(err_msg) {
+        fail .ExclusionsCorrupt { message: err_msg.clone() }
+    }
+    if candidate_ids.len == 0u64 {
+        fail .InvalidInput { message: "select at least one scanned entry" }
+    }
+    let seen: Set<str> = Set.new()
+    let requested: Vec<str> = []
+    for cid in candidate_ids {
+        if !seen.insert(cid.clone()) {
+            fail .InvalidInput { message: "duplicate candidate ids" }
+        }
+        requested.push(cid.clone())
+    }
+    requested.sort_by { a, b => a.cmp(b) }
+
+    let .Some(snapshot) = state.snapshots.get_view(snapshot_id) else {
+        fail .NotFound { message: "scan snapshot is unavailable; rescan before cleaning" }
+    }
+    let candidates: Vec<CandidateInternal> = []
+    for cid in requested {
+        let .Some(candidate) = snapshot.candidates.get_cloned(cid) else {
+            fail .NotFound { message: "candidate $cid was not in this snapshot" }
+        }
+        candidates.push(move candidate)
+    }
+
+    let probe_cache = ProbeCache.new(state.local_hostname)
+    let evaluated = evaluate_preflight_candidates(
+        candidates.view_of(),
+        state.home,
+        state.env,
+        state.platform,
+        state.exclusions,
+        mut probe_cache,
+    )
+    let revision = state.exclusions.revision
+    finalize_preflight(mut state, snapshot_id, requested, revision, evaluated)?
+}
+
+/// Re-evaluates the full originally requested candidate set of an open `preflight_id` so the user
+/// can quit blocking apps and click Recheck without losing their selection. Rejects already-used
+/// preflights (`DESLOP-35`).
+pub fn recheck_preflight(
+    mut state: EngineState,
+    preflight_id: str,
+) -> deslop_model.Preflight
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe }
+    fails { EngineError }
+{
+    if state.exclusions_error is .Some(err_msg) {
+        fail .ExclusionsCorrupt { message: err_msg.clone() }
+    }
+    let .Some(existing) = state.preflights.get_cloned(preflight_id) else {
+        fail .StateConflict { message: "preflight is unavailable or already used" }
+    }
+    let snapshot_id = existing.snapshot_id.clone()
+    let requested = existing.requested_candidate_ids.clone()
+    let .Some(snapshot) = state.snapshots.get_view(snapshot_id) else {
+        fail .NotFound { message: "scan snapshot is unavailable; rescan before cleaning" }
+    }
+    let candidates: Vec<CandidateInternal> = []
+    for cid in requested {
+        let .Some(candidate) = snapshot.candidates.get_cloned(cid) else {
+            fail .NotFound { message: "candidate $cid was not in this snapshot" }
+        }
+        candidates.push(move candidate)
+    }
+
+    let probe_cache = ProbeCache.new(state.local_hostname)
+    let evaluated = evaluate_preflight_candidates(
+        candidates.view_of(),
+        state.home,
+        state.env,
+        state.platform,
+        state.exclusions,
+        mut probe_cache,
+    )
+    let revision = state.exclusions.revision
+    commit_recheck_preflight(mut state, preflight_id, snapshot_id, requested, revision, evaluated)?
+}

@@ -1,0 +1,9 @@
+/// Pure EN/RU localization catalog, pluralization, byte formatting, human-readable app cache names,
+/// blocker/restore guidance, and screen-state/result summary helpers (`caps: []`, zero FFI).
+Package {
+    name: "deslop_i18n"
+    caps: []
+    deps: [
+        Dep { name: "deslop_model" },
+    ]
+}

@@ -1,0 +1,296 @@
+/// Pure number, byte-size, and EN/RU pluralization formatters (`caps: []`).
+namespace deslop_i18n
+
+/// Typographic minus sign (`U+2212`) matching Deslop UI copy.
+pub const MINUS_SIGN: str = "−"
+
+/// Non-breaking space (`U+00A0`) used as the Russian thousands separator.
+priv const RU_THOUSANDS_SEP: str = " "
+
+/// Formats an unsigned integer with locale-appropriate thousands grouping
+/// (`,` in English, non-breaking space in Russian).
+pub fn format_number(n: u64, locale: deslop_model.SupportedLocale) -> str {
+    let digits = ""
+    std.text.push_u64(mut digits, n)
+    let len = digits.len()
+    if len <= 3u64 {
+        return digits
+    }
+    let sep = match locale {
+        .En => ",",
+        .Ru => RU_THOUSANDS_SEP,
+    }
+    let first_group = len % 3u64
+    let out = std.text.with_capacity(len + (len / 3u64) * sep.len())
+    let idx: u64 = 0u64
+    if first_group > 0u64 {
+        out.push(digits[0u64..first_group].clone())
+        idx = first_group
+    }
+    while idx < len {
+        if idx > 0u64 {
+            out.push(sep)
+        }
+        out.push(digits[idx..idx + 3u64].clone())
+        idx += 3u64
+    }
+    out
+}
+
+/// Formats a signed integer with locale-appropriate thousands grouping and typographic minus.
+pub fn format_signed_number(n: i64, locale: deslop_model.SupportedLocale) -> str {
+    if n < 0i64 {
+        let abs = abs_i64_to_u64(n)
+        "${MINUS_SIGN}${format_number(abs, locale)}"
+    } else {
+        format_number(n.to_u64(), locale)
+    }
+}
+
+priv fn abs_i64_to_u64(n: i64) -> u64 {
+    if n >= 0i64 {
+        n.to_u64()
+    } else if n == std.i64.MIN {
+        9223372036854775808u64
+    } else {
+        (0i64 - n).to_u64()
+    }
+}
+
+priv fn format_tenths(tenths: u64, locale: deslop_model.SupportedLocale) -> str {
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    let whole_str = format_number(whole, locale)
+    if frac == 0u64 {
+        return whole_str
+    }
+    let dec = match locale {
+        .En => ".",
+        .Ru => ",",
+    }
+    let out = whole_str
+    out.push(dec)
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+priv fn byte_unit_label(units: deslop_model.SizeUnits, idx: u64) -> str {
+    match units {
+        .Binary => match idx {
+            0u64 => "B",
+            1u64 => "KiB",
+            2u64 => "MiB",
+            3u64 => "GiB",
+            4u64 => "TiB",
+            5u64 => "PiB",
+            _ => "EiB",
+        },
+        .Decimal => match idx {
+            0u64 => "B",
+            1u64 => "KB",
+            2u64 => "MB",
+            3u64 => "GB",
+            4u64 => "TB",
+            5u64 => "PB",
+            _ => "EB",
+        },
+    }
+}
+
+/// Formats a byte count using binary (`KiB`/`MiB`/`GiB`, base 1024) or decimal
+/// (`KB`/`MB`/`GB`, base 1000) units with up to 1 fractional digit, matching `utils.ts`.
+pub fn format_bytes(
+    bytes: u64,
+    units: deslop_model.SizeUnits,
+    locale: deslop_model.SupportedLocale,
+) -> str {
+    let base_u64: u64 = match units {
+        .Binary => 1024u64,
+        .Decimal => 1000u64,
+    }
+    if bytes < base_u64 {
+        return "${format_number(bytes, locale)} B"
+    }
+    let base_f = base_u64.to_f64()
+    let val = bytes.to_f64()
+    let unit_idx: u64 = 0u64
+    while val >= base_f && unit_idx < 6u64 {
+        val = val / base_f
+        unit_idx += 1u64
+    }
+    let tenths = std.f64.round(val * 10.0).to_u64()
+    // Promote e.g. 1023.96 KiB -> 1024.0 KiB -> 1 MiB.
+    if tenths >= base_u64 * 10u64 && unit_idx < 6u64 {
+        tenths = 10u64
+        unit_idx += 1u64
+    }
+    "${format_tenths(tenths, locale)} ${byte_unit_label(units, unit_idx)}"
+}
+
+/// Formats a signed byte delta (`+1.5 GiB`, `−512 MiB`, or `0 B`).
+pub fn format_signed_bytes(
+    delta: i64,
+    units: deslop_model.SizeUnits,
+    locale: deslop_model.SupportedLocale,
+) -> str {
+    if delta == 0i64 {
+        return "0 B"
+    }
+    let formatted = format_bytes(abs_i64_to_u64(delta), units, locale)
+    if delta > 0i64 {
+        "+${formatted}"
+    } else {
+        "${MINUS_SIGN}${formatted}"
+    }
+}
+
+/// Formats a total byte size that may include unmeasured candidates (`Unknown` or `≥ 1.5 GiB`).
+pub fn format_bytes_total(
+    bytes: u64,
+    has_unknown: bool,
+    units: deslop_model.SizeUnits,
+    locale: deslop_model.SupportedLocale,
+) -> str {
+    if has_unknown && bytes == 0u64 {
+        return msg(.SizeUnknown, locale)
+    }
+    let formatted = format_bytes(bytes, units, locale)
+    if has_unknown {
+        format_msg_1(.AtLeastBytes, locale, "bytes", formatted)
+    } else {
+        formatted
+    }
+}
+
+/// East Slavic (Russian) CLDR plural form selector:
+/// - `one`: 1, 21, 31, 101, ... (excluding 11, 111, ...)
+/// - `few`: 2..4, 22..24, ... (excluding 12..14, 112..114, ...)
+/// - `many`: 0, 5..20, 25..30, ...
+pub fn plural_ru(n: u64, one: str, few: str, many: str) -> str {
+    let mod100 = n % 100u64
+    let mod10 = n % 10u64
+    if mod100 >= 11u64 && mod100 <= 14u64 {
+        many.clone()
+    } else if mod10 == 1u64 {
+        one.clone()
+    } else if mod10 >= 2u64 && mod10 <= 4u64 {
+        few.clone()
+    } else {
+        many.clone()
+    }
+}
+
+/// English plural form selector (`one` for 1, `other` otherwise).
+pub fn plural_en(n: u64, one: str, other: str) -> str {
+    if n == 1u64 {
+        one.clone()
+    } else {
+        other.clone()
+    }
+}
+
+/// Formats `<number> <noun>` with proper Russian pluralization.
+pub fn format_count_ru(n: u64, one: str, few: str, many: str) -> str {
+    "${format_number(n, .Ru)} ${plural_ru(n, one, few, many)}"
+}
+
+/// Formats `<number> <noun>` with proper English pluralization.
+pub fn format_count_en(n: u64, one: str, other: str) -> str {
+    "${format_number(n, .En)} ${plural_en(n, one, other)}"
+}
+
+/// Grouped EN/RU noun plural forms for `format_count`.
+@derive(Eq, Show)
+pub struct PluralForms {
+    pub en_one: str,
+    pub en_other: str,
+    pub ru_one: str,
+    pub ru_few: str,
+    pub ru_many: str,
+}
+
+/// Formats `<number> <noun>` localized with proper EN/RU plural rules.
+pub fn format_count(
+    n: u64,
+    locale: deslop_model.SupportedLocale,
+    forms: PluralForms,
+) -> str {
+    match locale {
+        .En => format_count_en(n, forms.en_one, forms.en_other),
+        .Ru => format_count_ru(n, forms.ru_one, forms.ru_few, forms.ru_many),
+    }
+}
+
+/// Formats an item count without `"1 элементов"` / `"1 items"` bugs.
+pub fn format_items_count(n: u64, locale: deslop_model.SupportedLocale) -> str {
+    format_count(
+        n,
+        locale,
+        PluralForms {
+            en_one: "item",
+            en_other: "items",
+            ru_one: "элемент",
+            ru_few: "элемента",
+            ru_many: "элементов",
+        },
+    )
+}
+
+/// Formats a cleanup candidate count with proper EN/RU pluralization.
+pub fn format_candidates_count(n: u64, locale: deslop_model.SupportedLocale) -> str {
+    format_count(
+        n,
+        locale,
+        PluralForms {
+            en_one: "candidate",
+            en_other: "candidates",
+            ru_one: "кандидат",
+            ru_few: "кандидата",
+            ru_many: "кандидатов",
+        },
+    )
+}
+
+/// Formats an error count with proper EN/RU pluralization.
+pub fn format_errors_count(n: u64, locale: deslop_model.SupportedLocale) -> str {
+    format_count(
+        n,
+        locale,
+        PluralForms {
+            en_one: "error",
+            en_other: "errors",
+            ru_one: "ошибка",
+            ru_few: "ошибки",
+            ru_many: "ошибок",
+        },
+    )
+}
+
+/// Formats an APFS snapshot count with proper EN/RU pluralization.
+pub fn format_snapshots_count(n: u64, locale: deslop_model.SupportedLocale) -> str {
+    format_count(
+        n,
+        locale,
+        PluralForms {
+            en_one: "snapshot",
+            en_other: "snapshots",
+            ru_one: "снимок",
+            ru_few: "снимка",
+            ru_many: "снимков",
+        },
+    )
+}
+
+/// Formats relative elapsed minutes (`just now` / `1 minute ago` / `16 minutes ago`).
+pub fn format_minutes_ago(minutes: u64, locale: deslop_model.SupportedLocale) -> str {
+    if minutes == 0u64 {
+        return match locale {
+            .En => "just now",
+            .Ru => "только что",
+        }
+    }
+    match locale {
+        .En => "${format_count_en(minutes, "minute", "minutes")} ago",
+        .Ru => "${format_count_ru(minutes, "минуту", "минуты", "минут")} назад",
+    }
+}

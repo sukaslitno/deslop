@@ -1,0 +1,1376 @@
+/// Comprehensive unit tests for `deslop_i18n`, porting every scenario from
+/// `app/scripts/*.test.mjs` plus byte formatting and EN/RU pluralization parity.
+namespace deslop_i18n
+
+priv fn make_entry(
+    id: str,
+    path: str,
+    owner: str,
+    tier: deslop_model.Tier,
+    size: u64,
+    size_known: bool,
+) -> deslop_model.Entry {
+    deslop_model.Entry {
+        id: id.clone(),
+        path: path.clone(),
+        owner: owner.clone(),
+        tier,
+        size,
+        size_known,
+        reason: "cache",
+        scope: path.clone(),
+    }
+}
+
+priv fn make_category(
+    id: str,
+    tier: deslop_model.Tier,
+    entries: Vec<deslop_model.Entry>,
+    total: u64,
+) -> deslop_model.Category {
+    deslop_model.Category {
+        id: id.clone(),
+        title: id.clone(),
+        tier,
+        note: "",
+        entries: entries.clone(),
+        total,
+    }
+}
+
+priv fn make_admission(
+    id: str,
+    path: str,
+    owner: str,
+    state: deslop_model.AdmissionState,
+    reason_code: deslop_model.AdmissionReasonCode,
+    detail: str,
+) -> deslop_model.Admission {
+    deslop_model.Admission {
+        id: id.clone(),
+        path: path.clone(),
+        owner: owner.clone(),
+        state,
+        reason_code,
+        detail: detail.clone(),
+    }
+}
+
+priv fn make_outcome(
+    status: deslop_model.CandidateOutcomeStatus,
+    freed: u64,
+    remaining: u64,
+    measurement: deslop_model.MeasurementKind,
+    reason_code: deslop_model.AdmissionReasonCode,
+) -> deslop_model.CandidateOutcome {
+    deslop_model.CandidateOutcome {
+        id: "c",
+        path: "/tmp/c",
+        status,
+        detail: "",
+        freed,
+        remaining,
+        measurement,
+        reason_code,
+    }
+}
+
+priv fn make_clean_result(
+    freed: u64,
+    freed_size_unknown: bool,
+    free_space_delta: Option<i64>,
+    outcomes: Vec<deslop_model.CandidateOutcome>,
+    deleted: Vec<str>,
+    skipped: Vec<str>,
+    errors: Vec<str>,
+    record_error: Option<str>,
+) -> deslop_model.CleanResult {
+    deslop_model.CleanResult {
+        record_error: record_error.clone(),
+        freed,
+        freed_size_unknown,
+        free_space_delta,
+        outcomes: outcomes.clone(),
+        deleted: deleted.clone(),
+        skipped: skipped.clone(),
+        errors: errors.clone(),
+    }
+}
+
+priv fn make_snapshot(categories: Vec<deslop_model.Category>) -> deslop_model.ScanSnapshot {
+    deslop_model.ScanSnapshot {
+        id: "snap-1",
+        policy_fingerprint: "fp-1",
+        categories: categories.clone(),
+        skipped_roots: [],
+        breakdown: deslop_model.CleanupBreakdownSnapshot {
+            snapshot_id: "snap-1",
+            volume_id: "vol-1",
+            volume_capacity_bytes: 500000000000u64,
+            volume_available_bytes: 100000000000u64,
+            measurement_kind: .Allocated,
+            completed_at: 1700000000u64,
+            scope: "full",
+            is_partial: false,
+            skipped_roots: [],
+            categories: [],
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. i18n Catalog Parity & Template Safety (`i18n-catalog.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "catalog has 100% EN/RU non-empty text, unique IDs, and matching placeholders" {
+    let keys = all_msg_keys()
+    assert keys.len() == 420u64
+    let seen_ids = Set.new<str>()
+    for key in keys {
+        let id = msg_key_id(key)
+        assert !id.is_empty()
+        assert seen_ids.insert(move id)
+
+        let en_text = msg_en(key)
+        let ru_text = msg_ru(key)
+        assert !en_text.is_empty()
+        assert !ru_text.is_empty()
+        assert msg(key, .En) == en_text
+        assert msg(key, .Ru) == ru_text
+
+        let en_ph = template_placeholders(en_text)
+        let ru_ph = template_placeholders(ru_text)
+        assert en_ph == ru_ph
+
+        // Clean natural Russian copy: no untranslated jargon leaks.
+        assert !ru_text.contains("Git-корни")
+        assert !ru_text.contains("RuleEngine")
+        assert !ru_text.contains("Выбранный scope")
+    }
+}
+
+test "workspace navigation and Phase D route labels are localized" {
+    assert msg(.Clean, .En) == "Clean"
+    assert msg(.DiskMap, .En) == "Disk Map"
+    assert msg(.Automations, .En) == "Automations"
+    assert msg(.Assistant, .En) == "Assistant"
+
+    assert msg(.Clean, .Ru) == "Очистка"
+    assert msg(.DiskMap, .Ru) == "Карта диска"
+    assert msg(.Automations, .Ru) == "Автоматизации"
+    assert msg(.Assistant, .Ru) == "Помощник"
+
+    assert msg(.ReadOnlyPreview, .En) == "Read-only preview"
+    assert msg(.ReadOnlyPreview, .Ru) == "Предпросмотр только для чтения"
+    assert msg(.ConnectAgent, .En) == "Connect an agent"
+    assert msg(.ConnectAgent, .Ru) == "Подключите агента"
+    assert std.text.lower(msg(.SelectedFolderOnly, .En)).contains("manifest")
+    assert std.text.lower(msg(.SelectedFolderOnly, .Ru)).contains("манифест")
+}
+
+test "format_template does single-pass substitution and keeps unknown placeholders" {
+    let params: Vec<(str, str)> = [("a", "{b}"), ("b", "SHOULD_NOT_EXPAND")]
+    assert format_template("{a} and {b} and {missing}", params) == "{b} and SHOULD_NOT_EXPAND and {missing}"
+    assert format_msg_1(.ReasonOwnerRunning, .Ru, "owner", "Cursor")
+        == "Cursor запущен — закройте приложение и повторите"
+    assert format_msg_2(.AvailableOf, .En, ("available", "50 GiB"), ("capacity", "500 GiB"))
+        == "50 GiB available of 500 GiB"
+    assert format_msg_3(.CleanupOutcomeSummary, .En, ("deleted", "3"), ("skipped", "1"), ("errors", "0"))
+        == "3 deleted · 1 skipped · 0 errors"
+    assert format_msg(.HistoryEntry, .Ru, [("date", "2026-12-28"), ("deleted", "4"), ("errors", "0")])
+        == "2026-12-28 · удалено: 4 · ошибок: 0"
+    assert !msg(.ReasonAppRunning, .Ru).contains("{owner}")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Formatting & Pluralization (`format.blood` + `utils.ts`)
+// ---------------------------------------------------------------------------
+
+test "format_bytes handles binary and decimal units in EN and RU" {
+    let kib: u64 = 1024u64
+    let mib: u64 = kib * 1024u64
+    let gib: u64 = mib * 1024u64
+    let tib: u64 = gib * 1024u64
+    let pib: u64 = tib * 1024u64
+
+    assert format_bytes(0u64, .Binary, .En) == "0 B"
+    assert format_bytes(512u64, .Binary, .En) == "512 B"
+    assert format_bytes(1000u64, .Binary, .En) == "1,000 B"
+    assert format_bytes(1000u64, .Binary, .Ru) == "1 000 B"
+    assert format_bytes(kib, .Binary, .En) == "1 KiB"
+    assert format_bytes(1536u64, .Binary, .En) == "1.5 KiB"
+    assert format_bytes(1536u64, .Binary, .Ru) == "1,5 KiB"
+    assert format_bytes(mib, .Binary, .En) == "1 MiB"
+    assert format_bytes(gib + gib / 2u64, .Binary, .En) == "1.5 GiB"
+    assert format_bytes(gib + gib / 2u64, .Binary, .Ru) == "1,5 GiB"
+    assert format_bytes(tib, .Binary, .En) == "1 TiB"
+    assert format_bytes(pib, .Binary, .En) == "1 PiB"
+    // Rounding promotion: 1023.96 KiB -> 1 MiB instead of 1,024 KiB.
+    assert format_bytes(mib - 40u64, .Binary, .En) == "1 MiB"
+
+    assert format_bytes(0u64, .Decimal, .En) == "0 B"
+    assert format_bytes(999u64, .Decimal, .En) == "999 B"
+    assert format_bytes(1000u64, .Decimal, .En) == "1 KB"
+    assert format_bytes(1500u64, .Decimal, .En) == "1.5 KB"
+    assert format_bytes(1500u64, .Decimal, .Ru) == "1,5 KB"
+    assert format_bytes(1000000u64, .Decimal, .En) == "1 MB"
+    assert format_bytes(1500000000u64, .Decimal, .En) == "1.5 GB"
+    assert format_bytes(1500000000u64, .Decimal, .Ru) == "1,5 GB"
+    assert format_bytes(1000000000000u64, .Decimal, .En) == "1 TB"
+}
+
+test "format_signed_bytes and format_bytes_total handle signs, i64::MIN, and unknown sizes" {
+    let mib: i64 = 1048576i64
+    assert format_signed_bytes(0i64, .Binary, .En) == "0 B"
+    assert format_signed_bytes(512i64 * mib, .Binary, .En) == "+512 MiB"
+    assert format_signed_bytes(-512i64 * mib, .Binary, .En) == "−512 MiB"
+    assert format_signed_bytes(-1536i64, .Binary, .Ru) == "−1,5 KiB"
+    assert format_signed_bytes(std.i64.MIN, .Binary, .En) == "−8 EiB"
+
+    assert format_bytes_total(0u64, true, .Binary, .En) == "Unknown"
+    assert format_bytes_total(0u64, true, .Binary, .Ru) == "Неизвестно"
+    assert format_bytes_total(1048576u64, true, .Binary, .En) == "≥ 1 MiB"
+    assert format_bytes_total(1048576u64, false, .Binary, .En) == "1 MiB"
+    assert format_number(1234567u64, .En) == "1,234,567"
+    assert format_number(1234567u64, .Ru) == "1 234 567"
+    assert format_signed_number(-4200i64, .En) == "−4,200"
+}
+
+test "Russian and English pluralization rules cover 0, 1, 2, 5, 11..14, 21, 22, 25, 101, 111" {
+    let one = "элемент"
+    let few = "элемента"
+    let many = "элементов"
+
+    assert plural_ru(0u64, one, few, many) == many
+    assert plural_ru(1u64, one, few, many) == one
+    assert plural_ru(2u64, one, few, many) == few
+    assert plural_ru(3u64, one, few, many) == few
+    assert plural_ru(4u64, one, few, many) == few
+    assert plural_ru(5u64, one, few, many) == many
+    assert plural_ru(10u64, one, few, many) == many
+    assert plural_ru(11u64, one, few, many) == many
+    assert plural_ru(12u64, one, few, many) == many
+    assert plural_ru(13u64, one, few, many) == many
+    assert plural_ru(14u64, one, few, many) == many
+    assert plural_ru(15u64, one, few, many) == many
+    assert plural_ru(20u64, one, few, many) == many
+    assert plural_ru(21u64, one, few, many) == one
+    assert plural_ru(22u64, one, few, many) == few
+    assert plural_ru(24u64, one, few, many) == few
+    assert plural_ru(25u64, one, few, many) == many
+    assert plural_ru(101u64, one, few, many) == one
+    assert plural_ru(111u64, one, few, many) == many
+    assert plural_ru(112u64, one, few, many) == many
+    assert plural_ru(121u64, one, few, many) == one
+
+    assert format_items_count(1u64, .Ru) == "1 элемент"
+    assert format_items_count(2u64, .Ru) == "2 элемента"
+    assert format_items_count(5u64, .Ru) == "5 элементов"
+    assert format_items_count(11u64, .Ru) == "11 элементов"
+    assert format_items_count(21u64, .Ru) == "21 элемент"
+    assert format_items_count(1u64, .En) == "1 item"
+    assert format_items_count(2u64, .En) == "2 items"
+    assert format_items_count(0u64, .En) == "0 items"
+
+    assert format_candidates_count(1u64, .Ru) == "1 кандидат"
+    assert format_candidates_count(3u64, .Ru) == "3 кандидата"
+    assert format_candidates_count(5u64, .Ru) == "5 кандидатов"
+    assert format_errors_count(1u64, .Ru) == "1 ошибка"
+    assert format_errors_count(2u64, .Ru) == "2 ошибки"
+    assert format_errors_count(11u64, .Ru) == "11 ошибок"
+    assert format_snapshots_count(1u64, .Ru) == "1 снимок"
+    assert format_snapshots_count(4u64, .Ru) == "4 снимка"
+    assert format_snapshots_count(5u64, .Ru) == "5 снимков"
+    assert format_minutes_ago(0u64, .En) == "just now"
+    assert format_minutes_ago(1u64, .En) == "1 minute ago"
+    assert format_minutes_ago(16u64, .En) == "16 minutes ago"
+    assert format_minutes_ago(0u64, .Ru) == "только что"
+    assert format_minutes_ago(1u64, .Ru) == "1 минуту назад"
+    assert format_minutes_ago(2u64, .Ru) == "2 минуты назад"
+    assert format_minutes_ago(16u64, .Ru) == "16 минут назад"
+}
+
+// ---------------------------------------------------------------------------
+// 3. App Cache Name Resolution (`app-cache-name.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "app_cache_name resolves known Library cache components and never account names" {
+    assert app_cache_name("/Users/marcus/Library/Caches/com.openai.chat", "Other application") == "ChatGPT"
+    assert app_cache_name("/Users/marcus/Library/Caches/com.figma.Desktop.ShipIt", "Other application") == "Figma"
+    assert app_cache_name("/Users/marcus/Library/Caches/company.thebrowser.dia", "Other application") == "Dia"
+    assert app_cache_name("/Users/marcus/Library/Caches/company.thebrowser.Browser", "Other application") == "Arc"
+    assert app_cache_name(
+        "/Users/marcus/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-1/postbox/media",
+        "Other application",
+    ) == "Telegram"
+    assert app_cache_name("/Users/marcus/Library/Application Support/Google/DriveFS/Logs", "Other application") == "Google Drive"
+    assert app_cache_name(r"C:\Users\marcus\AppData\Roaming\Slack\Cache", "Other application") == "Slack"
+    assert app_cache_name("/Users/clark/Library/Caches/unlisted-app", "Other application") == "Other application"
+    assert app_cache_name(r"C:\Users\lark\Library\Caches\unlisted-app", "Другое приложение") == "Другое приложение"
+}
+
+test "app_cache_name resolves sandboxed containers via user Library, not nested Data/Library or username" {
+    assert app_cache_name("/Users/alice/Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches", "Other application") == "Telegram"
+    assert app_cache_name("/Users/alice/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/Library/Caches", "Other application") == "Telegram"
+    assert app_cache_name("/Users/alice/Library/Containers/com.microsoft.teams2/Data/Library/Caches", "Other application") == "Microsoft Teams"
+    assert app_cache_name("/Users/alice/Library/Group Containers/UBF8T346G9.com.microsoft.teams/Library/Caches", "Other application") == "Microsoft Teams"
+    assert app_cache_name("/Users/library/Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches", "Other application") == "Telegram"
+    assert app_cache_name("/Users/telegram/Library/Caches/com.unknown.app", "Other application") == "Other application"
+    assert app_cache_name(r"C:\Users\library\AppData\Roaming\Slack\Cache", "Other application") == "Slack"
+    assert app_cache_name(r"\\?\C:\Users\library\AppData\Roaming\Slack\Cache", "Other application") == "Slack"
+    assert app_cache_name("/Users/alice/Library/Caches/com.apple.Safari", "Other application") == "Safari"
+    assert app_cache_name("/Users/alice/Library/Caches/com.google.Chrome", "Other application") == "Google Chrome"
+}
+
+test "resolve_app_group_name prefers explicit owner and ignores generic placeholders" {
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.unknown.app", "Other", .Some("Linear")) == "Linear"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.openai.chat", "Other", .Some("  Custom App  ")) == "Custom App"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.openai.chat", "Other", .Some("Application")) == "ChatGPT"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.unknown.app", "Other", .Some("application")) == "Other"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.unknown.app", "Other", .Some("Browser")) == "Other"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.unknown.app", "Other", .Some("Developer data")) == "Other"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.unknown.app", "Other", .Some("Package tools")) == "Other"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.unknown.app", "Other", .Some("Developer tools")) == "Other"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.unknown.app", "Other", .Some("Editor")) == "Other"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.unknown.app", "Other", .Some("Local models")) == "Other"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.openai.chat", "Other", .Some("   ")) == "ChatGPT"
+    assert resolve_app_group_name("/Users/alice/Library/Caches/com.openai.chat", "Other", .None) == "ChatGPT"
+}
+
+// ---------------------------------------------------------------------------
+// 4. Admission Reasons & Outcome Labels (`admission-reason.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "every backend admission reason code maps to valid EN and RU messages" {
+    let raw_codes: Vec<str> = [
+        "allowed",
+        "identity_or_scope_changed",
+        "not_found",
+        "permission_denied",
+        "project_limit_or_symlink",
+        "tool_unavailable",
+        "excluded",
+        "manual_only",
+        "owner_running",
+        "singleton_lock_live",
+        "sqlite_in_use",
+        "process_probe_unavailable",
+        "process_probe_timeout",
+        "process_probe_unsupported",
+        "sqlite_probe_unavailable",
+        "sqlite_probe_timeout",
+        "sqlite_probe_unsupported",
+        "sqlite_family_incomplete",
+        "probe_timeout",
+        "lock_unreadable",
+    ]
+    let owners: Vec<Option<str>> = [.Some("Cursor"), .Some(""), .None]
+    for code in raw_codes {
+        for owner in owners {
+            let key = admission_reason_key_raw(.Some(code.clone()), .Some(.Unknown), owner)
+            assert !msg(key, .En).is_empty()
+            assert !msg(key, .Ru).is_empty()
+        }
+    }
+
+    assert admission_reason_key(.OwnerRunning, "Cursor") == .ReasonOwnerRunning
+    assert admission_reason_key(.SingletonLockLive, "Arc") == .ReasonOwnerRunning
+    assert admission_reason_key(.OwnerRunning, "") == .ReasonAppRunning
+    assert admission_reason_text(.OwnerRunning, "Cursor", .Ru)
+        == "Cursor запущен — закройте приложение и повторите"
+    assert !admission_reason_text(.OwnerRunning, "", .Ru).contains("{owner}")
+
+    assert admission_reason_key(.IdentityOrScopeChanged, "") == .ReasonIdentityChanged
+    assert admission_reason_key(.NotFound, "") == .ReasonNotFound
+    assert admission_reason_key(.PermissionDenied, "") == .ReasonPermissionDenied
+    assert admission_reason_key(.ProjectLimitOrSymlink, "") == .ReasonProjectLimitOrSymlink
+    assert admission_reason_key(.ToolUnavailable, "") == .ReasonToolUnavailable
+    assert admission_reason_key(.Excluded, "") == .ReasonExcluded
+    assert admission_reason_key(.ManualOnly, "") == .ReasonManualOnly
+    assert admission_reason_key(.SqliteInUse, "") == .ReasonSqliteInUse
+    assert admission_reason_key(.ProcessProbeUnavailable, "") == .ReasonProbeFailed
+    assert admission_reason_key(.SqliteProbeTimeout, "") == .ReasonProbeTimeout
+    assert admission_reason_key(.SqliteFamilyIncomplete, "") == .ReasonProbeTimeout
+    assert admission_reason_key(.LockUnreadable, "") == .ReasonLockUnreadable
+
+    // Unknown/future raw codes fall back by suffix or state, never raw text.
+    assert admission_reason_key_raw(.Some("future_probe_timeout"), .Some(.Unknown), .None) == .ReasonProbeTimeout
+    assert admission_reason_key_raw(.Some("something_new"), .Some(.Unknown), .None) == .ReasonProbeFailed
+    assert admission_reason_key_raw(.Some("something_new"), .Some(.Protected), .None) == .ReasonProtected
+    assert admission_reason_key_raw(.Some("something_new"), .Some(.Busy), .Some("Slack")) == .ReasonOwnerRunning
+    assert admission_reason_key_raw(.None, .None, .None) == .ReasonNotIncluded
+}
+
+test "outcome labels map deleted, completed, partial, recreated, skipped, error, unknown" {
+    assert outcome_label_key(.Deleted, .None, "") == .OutcomeDeleted
+    assert outcome_label_key(.Completed, .None, "") == .OutcomeCompleted
+    assert outcome_label_key(.Partial, .None, "") == .OutcomePartial
+    assert outcome_label_key(.Recreated, .None, "") == .OutcomeRecreated
+    assert outcome_label_key(.Skipped, .None, "") == .OutcomeSkipped
+    assert outcome_label_key(.Skipped, .Some(.Allowed), "") == .OutcomeSkipped
+    assert outcome_label_key(.Skipped, .Some(.OwnerRunning), "Cursor") == .ReasonOwnerRunning
+    assert outcome_label_key(.Error, .None, "") == .OutcomeError
+    assert outcome_label_key(.Unknown, .None, "") == .OutcomeUnknown
+
+    assert outcome_label_key_raw("skipped", .Some("allowed"), .None) == .OutcomeSkipped
+    assert outcome_label_key_raw("skipped", .Some("owner_running"), .Some("Cursor")) == .ReasonOwnerRunning
+
+    let partial = make_outcome(.Partial, 1048576u64, 524288u64, .Allocated, .Allowed)
+    assert outcome_label_text(partial, .Binary, .En) == "Partially removed: 1 MiB, 512 KiB left"
+    let recreated_unknown = make_outcome(.Recreated, 0u64, 0u64, .Unknown, .Allowed)
+    assert outcome_label_text(recreated_unknown, .Binary, .Ru)
+        == "Удалено, приложение сразу пересоздало кэш (размер измерить не удалось)"
+}
+
+// ---------------------------------------------------------------------------
+// 5. Blocker Guidance & Process Parsing (`blocker-guidance.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "blocker_hint_key classifies busy owners and returns None for non-busy reasons" {
+    assert blocker_hint_key("Cursor", .NotFound, "") is .None
+    assert blocker_hint_key("Cursor", .Excluded, "") is .None
+    assert blocker_hint_key("Cursor", .PermissionDenied, "") is .None
+    assert blocker_hint_key_raw(.Some("Cursor"), .None, .None) is .None
+
+    let menu_apps: Vec<str> = [
+        "Google Drive",
+        "Dropbox",
+        "OneDrive",
+        "Raycast",
+        "Docker",
+        "OrbStack",
+        "Colima",
+    ]
+    for app in menu_apps {
+        assert blocker_hint_key(app, .OwnerRunning, "") == .Some(.BlockerHintMenuBar)
+    }
+
+    let cli_tools: Vec<str> = [
+        "uv",
+        "Playwright",
+        "cargo",
+        "pnpm",
+        "npm",
+        "yarn",
+        "pip",
+        "go",
+        "rustup",
+        "Gradle",
+        "Package tools",
+        "Developer tools",
+        "Codex CLI",
+        "Claude Code",
+        "PyTorch",
+        "Prisma",
+        "Puppeteer",
+        "Whisper",
+    ]
+    for tool in cli_tools {
+        assert blocker_hint_key(tool, .SingletonLockLive, "") == .Some(.BlockerHintCli)
+    }
+
+    let browsers: Vec<str> = [
+        "Safari",
+        "Arc",
+        "Dia",
+        "Google Chrome",
+        "Google Chrome Canary",
+        "Brave Browser",
+        "Microsoft Edge",
+        "Chromium",
+        "Vivaldi",
+        "Opera",
+        "Firefox",
+        "Zen",
+        "Orion",
+    ]
+    for browser in browsers {
+        assert blocker_hint_key(browser, .SqliteInUse, "") == .Some(.BlockerHintBrowser)
+    }
+
+    assert blocker_hint_key("Google Chrome", .OwnerRunning, "Google Chrome is running (Google Chrome)")
+        == .Some(.BlockerHintBrowser)
+    assert blocker_hint_key("Project Rust build", .OwnerRunning, "Project Rust build is running (cargo, rustc)")
+        == .Some(.BlockerHintCli)
+    assert blocker_hint_key("", .OwnerRunning, "held by uv") == .Some(.BlockerHintCli)
+    assert blocker_hint_key("Cursor", .OwnerRunning, "Cursor is running (Cursor)") == .Some(.BlockerHintApp)
+    assert blocker_hint_key("", .OwnerRunning, "") == .Some(.BlockerHintApp)
+    // Word-boundary guard: "Google" must NOT trigger CLI tool "go".
+    assert blocker_hint_key("CustomApp", .OwnerRunning, "Google Helper is running") == .Some(.BlockerHintApp)
+}
+
+test "parse_blocker_processes extracts, trims, and deduplicates process names including bare sqlite_in_use" {
+    assert parse_blocker_processes("Cursor is running (Cursor Helper, Cursor, Cursor)", .None)
+        == ["Cursor Helper", "Cursor"]
+    assert parse_blocker_processes(
+        "Cursor is running (Cursor Helper (Renderer), Cursor Helper (GPU), Cursor)",
+        .None,
+    ) == ["Cursor Helper (Renderer)", "Cursor Helper (GPU)", "Cursor"]
+    assert parse_blocker_processes("Lock held by pid 1234", .None) == ["pid 1234"]
+    assert parse_blocker_processes("Database open by sqlite3, Cursor, .", .None) == ["sqlite3", "Cursor"]
+    assert parse_blocker_processes("Blocked by processes: node, pnpm, node.", .None) == ["node", "pnpm"]
+    assert parse_blocker_processes("Lock held by processes: node, pnpm", .None) == ["node", "pnpm"]
+    assert parse_blocker_processes("Cursor is running ()", .None).is_empty()
+    assert parse_blocker_processes("Cursor is running", .None).is_empty()
+    assert parse_blocker_processes("Protected by your cleanup exclusion.", .None).is_empty()
+    assert parse_blocker_processes("Google Chrome, Dia", .Some(.SqliteInUse)) == ["Google Chrome", "Dia"]
+    assert parse_blocker_processes("Dia, Browser Helper (Aperitif)", .Some(.SqliteInUse))
+        == ["Dia", "Browser Helper (Aperitif)"]
+    assert parse_blocker_processes("SQLite database in /tmp/foo", .Some(.SqliteInUse)).is_empty()
+    assert parse_blocker_processes("", .None).is_empty()
+}
+
+test "format_process_preview, split_admissions, is_raw_os_detail, and blocker_guidance" {
+    let p2 = format_process_preview(["a", "b"], 3u64)
+    assert p2.visible == ["a", "b"]
+    assert p2.hidden_count == 0u64
+
+    let p5 = format_process_preview(["a", "b", "c", "d", "e"], 3u64)
+    assert p5.visible == ["a", "b", "c"]
+    assert p5.hidden_count == 2u64
+
+    let p1 = format_process_preview(["a", "b", "c"], 1u64)
+    assert p1.visible == ["a"]
+    assert p1.hidden_count == 2u64
+
+    let p0 = format_process_preview(["a", "b"], 0u64)
+    assert p0.visible.is_empty()
+    assert p0.hidden_count == 2u64
+
+    assert is_already_removed_code(.NotFound)
+    assert !is_already_removed_code(.OwnerRunning)
+    assert is_already_removed_code_raw(.Some(" not_found "))
+    assert !is_already_removed_code_raw(.None)
+
+    let split = split_admissions([
+        make_admission("1", "/a", "Arc", .Busy, .OwnerRunning, "Arc is running (Arc)"),
+        make_admission("2", "/b", "Arc", .Protected, .NotFound, "metadata failed: No such file or directory (os error 2)"),
+        make_admission("3", "/c", "Slack", .Protected, .NotFound, "no such file or directory"),
+        make_admission("4", "/d", "Dia", .Busy, .SqliteInUse, "Dia, Browser Helper (Aperitif)"),
+    ])
+    assert split.active_blocked.len() == 2u64
+    assert split.active_blocked[0u64].id == "1"
+    assert split.active_blocked[1u64].id == "4"
+    assert split.already_removed.len() == 2u64
+    assert split.already_removed[0u64].id == "2"
+    assert split.already_removed[1u64].id == "3"
+
+    assert is_raw_os_detail("metadata failed: No such file or directory (os error 2)")
+    assert is_raw_os_detail("os error 13")
+    assert is_raw_os_detail("metadata failed: boom")
+    assert is_raw_os_detail("no such file or directory")
+    assert !is_raw_os_detail("Cursor is running (Cursor)")
+    assert !is_raw_os_detail("")
+
+    // End-to-end blocker_guidance hides raw OS errors on NotFound and surfaces hints on busy.
+    let gone_guidance = blocker_guidance(split.already_removed[0u64], .Ru)
+    assert gone_guidance.is_already_removed
+    assert !gone_guidance.can_show_details
+    assert gone_guidance.hint_key is .None
+    assert gone_guidance.reason_key == .ReasonNotFound
+
+    let dia_guidance = blocker_guidance(split.active_blocked[1u64], .En)
+    assert !dia_guidance.is_already_removed
+    assert dia_guidance.can_show_details
+    assert dia_guidance.hint_key == .Some(.BlockerHintBrowser)
+    assert dia_guidance.processes == ["Dia", "Browser Helper (Aperitif)"]
+}
+
+// ---------------------------------------------------------------------------
+// 6. Restore Guidance (`restore-guidance.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "every known backend restore instruction maps to its exact kind and key" {
+    let cases: Vec<(str, RestoreKind, MsgKey)> = [
+        ("Run your package install command in this project.", .Project, .RestoreProjectNode),
+        ("Run cargo build in this project.", .Project, .RestoreProjectCargo),
+        ("Run the project's Next.js build command.", .Project, .RestoreProjectNext),
+        ("Open the owning application after cleanup; it may recreate cache data.", .Other, .RestoreAppRecreate),
+        ("Reopen the browser; it recreates its caches while you browse.", .Other, .RestoreBrowserRecreate),
+        ("The tool rebuilds its cache on the next run.", .Other, .RestoreToolRebuild),
+        ("Run Codex again to download required runtimes.", .Other, .RestoreCodex),
+        ("Re-run the model or dataset download.", .Other, .RestoreHf),
+        ("Xcode rebuilds derived data on next build", .Other, .RestoreXcodeDerived),
+        ("Reconnect the device; Xcode downloads the symbols again.", .Other, .RestoreXcodeDevice),
+        ("Recreate needed simulators in Xcode → Devices and Simulators.", .Other, .RestoreXcodeSim),
+        ("Open a SwiftUI preview in Xcode to recreate its simulator.", .Other, .RestoreXcodePreview),
+        ("Reconnect the device in Xcode to rebuild CoreDevice caches.", .Other, .RestoreXcodeCoreDevice),
+        ("The browser downloads the models again on demand.", .Other, .RestoreBrowserModels),
+        ("Safari rebuilds its cache while you browse.", .Other, .RestoreSafari),
+        ("Adobe apps rebuild the media cache on next open; large projects take time.", .Other, .RestoreAdobe),
+        ("Open the sync client; it rebuilds its cache.", .Other, .RestoreSyncClient),
+        ("Open Telegram; cloud media is downloaded again as you view chats.", .Other, .RestoreTelegram),
+        ("Launch Steam; missing shader caches are downloaded or compiled again.", .Other, .RestoreSteam),
+        ("Open Spotify to re-download any offline playlists.", .Other, .RestoreSpotify),
+        ("Run pnpm install in a project to repopulate needed packages.", .Other, .RestorePnpm),
+        ("Run cargo build; crates are downloaded again.", .Other, .RestoreCargo),
+        ("Run rustup update if you need to resume an interrupted install.", .Other, .RestoreRustup),
+        ("Run go mod download or go build to restore modules.", .Other, .RestoreGo),
+        ("Run your Gradle build; it repopulates the cache.", .Other, .RestoreGradle),
+        ("Run the tool again to re-download its cached assets.", .Other, .RestoreToolAssets),
+        ("macOS recreates the shared pasteboard automatically when you copy again.", .Other, .RestorePasteboard),
+        ("New crash reports are written automatically when an app crashes.", .Other, .RestoreCrashReports),
+        ("npx playwright install", .Other, .RestorePlaywright),
+        ("Reopen the JetBrains IDE; it rebuilds its indexes.", .Other, .RestoreJetbrains),
+        ("Run the package tool again to download any pruned data.", .Other, .RestorePackageTool),
+        ("Review and remove them yourself in Finder or the owning application.", .Other, .RestoreManual),
+        ("Remove models yourself with the owning app (for example `ollama rm`).", .Other, .RestoreManualModels),
+    ]
+    assert cases.len() == 33u64
+    for pair in cases {
+        let hints = [deslop_model.ReinstallHint { owner: "/tmp/unknown/path", instruction: pair.0.clone() }]
+        let grouped = dedupe_restore_hints_simple(hints)
+        assert grouped.total_count == 1u64
+        match pair.1 {
+            .Project => {
+                assert grouped.project.len() == 1u64
+                assert grouped.project[0u64].key == .Some(pair.2)
+                assert grouped.project[0u64].raw_text == pair.0
+            }
+            .Other => {
+                assert grouped.other.len() == 1u64
+                assert grouped.other[0u64].key == .Some(pair.2)
+                assert grouped.other[0u64].raw_text == pair.0
+            }
+        }
+    }
+}
+
+test "restore hints deduplicate, merge sorted owners, skip generic owners, and switch to named keys" {
+    let generic_app = "Open the owning application after cleanup; it may recreate cache data."
+    let generic_browser = "Reopen the browser; it recreates its caches while you browse."
+    let generic_tool = "The tool rebuilds its cache on the next run."
+
+    let owners = Map.new<str, str>()
+    owners.insert("/Users/a/Library/Caches/com.tinyspeck.slackmacgap", "Slack")
+    owners.insert("/Users/a/Library/Caches/com.unknown.app", "Application")
+    owners.insert("/Users/a/Library/Caches/arc", "Arc")
+    owners.insert("/Users/a/Library/Caches/chrome", "Browser")
+    owners.insert("/Users/a/Library/Caches/macos-log", "macOS")
+    owners.insert("/Users/a/.cache/ruff", "Developer tools")
+
+    let grouped = dedupe_restore_hints(
+        [
+            deslop_model.ReinstallHint { owner: "/Users/a/Library/Caches/com.tinyspeck.slackmacgap", instruction: generic_app.clone() },
+            deslop_model.ReinstallHint { owner: "/Users/a/Library/Caches/com.figma.Desktop", instruction: generic_app.clone() },
+            deslop_model.ReinstallHint { owner: "/Users/a/Library/Caches/com.unknown.app", instruction: generic_app.clone() },
+            deslop_model.ReinstallHint { owner: "/Users/a/Library/Caches/macos-log", instruction: generic_app },
+            deslop_model.ReinstallHint { owner: "/Users/a/Library/Caches/arc", instruction: generic_browser.clone() },
+            deslop_model.ReinstallHint { owner: "/Users/a/Library/Caches/chrome", instruction: generic_browser },
+            deslop_model.ReinstallHint { owner: "/Users/a/.cache/ruff", instruction: generic_tool },
+        ],
+        owners,
+    )
+    assert grouped.project.is_empty()
+    assert grouped.other.len() == 3u64
+    assert grouped.total_count == 3u64
+
+    let app_group = grouped.other[0u64]
+    assert app_group.key == .Some(.RestoreAppRecreateNamed)
+    assert app_group.owners == ["Figma", "Slack"]
+    assert app_group.count == 4u64
+    assert format_restore_group(app_group, .En) == "Figma, Slack will recreate their cache when reopened"
+    assert format_restore_group(app_group, .Ru) == "Приложения (Figma, Slack) сами пересоздадут кэш при запуске"
+
+    let browser_group = grouped.other[1u64]
+    assert browser_group.key == .Some(.RestoreBrowserRecreateNamed)
+    assert browser_group.owners == ["Arc"]
+    assert browser_group.count == 2u64
+
+    let tool_group = grouped.other[2u64]
+    assert tool_group.key == .Some(.RestoreToolRebuild)
+    assert tool_group.owners.is_empty()
+    assert tool_group.count == 1u64
+}
+
+test "project restore instructions stay per-path and unknown instructions deduplicate by raw text" {
+    let node = "Run your package install command in this project."
+    let cargo = "Run cargo build in this project."
+    let grouped = dedupe_restore_hints_simple([
+        deslop_model.ReinstallHint { owner: "/Users/a/proj/web/node_modules", instruction: node.clone() },
+        deslop_model.ReinstallHint { owner: "/Users/a/proj/web/node_modules", instruction: node.clone() },
+        deslop_model.ReinstallHint { owner: "/Users/a/proj/api/node_modules", instruction: node },
+        deslop_model.ReinstallHint { owner: "/Users/a/proj/api/target", instruction: cargo },
+    ])
+    assert grouped.project.len() == 3u64
+    assert grouped.other.is_empty()
+    assert grouped.total_count == 3u64
+    assert grouped.project[0u64].paths == ["/Users/a/proj/web/node_modules"]
+    assert grouped.project[1u64].paths == ["/Users/a/proj/api/node_modules"]
+    assert grouped.project[2u64].paths == ["/Users/a/proj/api/target"]
+
+    let unknown = dedupe_restore_hints_simple([
+        deslop_model.ReinstallHint { owner: "/tmp/a", instruction: "Run custom-tool --rebuild." },
+        deslop_model.ReinstallHint { owner: "/tmp/b", instruction: "Run custom-tool --rebuild." },
+    ])
+    assert unknown.other.len() == 1u64
+    assert unknown.other[0u64].key is .None
+    assert unknown.other[0u64].raw_text == "Run custom-tool --rebuild."
+    assert unknown.other[0u64].count == 2u64
+    assert format_restore_group(unknown.other[0u64], .Ru) == "Run custom-tool --rebuild."
+}
+
+// ---------------------------------------------------------------------------
+// 7. Cleanup Display, Noise Filtering & Disambiguation (`cleanup-display.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "cache_leaf, tier_category_key, is_noise_entry, and filter_noise_categories" {
+    let mb: u64 = 1024u64 * 1024u64
+    assert cache_leaf("/Users/alice/Library/Caches/com.foo.bar") == "Caches / com.foo.bar"
+    assert cache_leaf("/Users/alice/Library/Application Support/Google/DriveFS/112499313732020120551/content_cache")
+        == "content_cache"
+    assert cache_leaf("/Users/alice/123456789/cache") == "123456789 / cache"
+    assert cache_leaf(r"C:\Users\alice\AppData\Local\Slack\Cache") == "Slack / Cache"
+    assert cache_leaf("/single") == "single"
+    assert cache_leaf("/") == "/"
+
+    assert tier_category_key(.Green, "appcache") == "GREEN:appcache"
+    assert tier_category_key(.Yellow, "appcache") == "YELLOW:appcache"
+    assert tier_category_key(.Red, "review_dev") == "RED:review_dev"
+
+    assert REVIEW_DEV_MIN_BYTES == 10u64 * mb
+    assert is_noise_entry("appcache", make_entry("a", "/a", "", .Green, 0u64, true))
+    assert !is_noise_entry("appcache", make_entry("b", "/b", "", .Green, 0u64, false))
+    assert !is_noise_entry("appcache", make_entry("c", "/c", "", .Green, 1u64, true))
+    assert is_noise_entry("review_dev", make_entry("d", "/d", "", .Red, 10u64 * mb - 1u64, true))
+    assert !is_noise_entry("review_dev", make_entry("e", "/e", "", .Red, 10u64 * mb, true))
+    assert !is_noise_entry("review_dev", make_entry("f", "/f", "", .Red, 100u64, false))
+
+    let categories = [
+        make_category(
+            "appcache",
+            .Green,
+            [
+                make_entry("a", "/a", "", .Green, 0u64, true),
+                make_entry("b", "/b", "", .Green, 200u64, true),
+                make_entry("c", "/c", "", .Green, 0u64, false),
+            ],
+            300u64,
+        ),
+        make_category(
+            "review_dev",
+            .Red,
+            [
+                make_entry("d", "/d", "", .Red, 2u64 * mb, true),
+                make_entry("e", "/e", "", .Red, 13u64 * mb, true),
+            ],
+            15u64 * mb,
+        ),
+        make_category(
+            "empty_cat",
+            .Green,
+            [make_entry("f", "/f", "", .Green, 0u64, true)],
+            0u64,
+        ),
+    ]
+    let filtered = filter_noise_categories(categories)
+    assert filtered.len() == 2u64
+    assert filtered[0u64].entries.len() == 2u64
+    assert filtered[0u64].entries[0u64].id == "b"
+    assert filtered[0u64].entries[1u64].id == "c"
+    assert filtered[0u64].total == 200u64
+    assert filtered[1u64].entries.len() == 1u64
+    assert filtered[1u64].entries[0u64].id == "e"
+    assert filtered[1u64].total == 13u64 * mb
+}
+
+test "split_categories_by_tier partitions entries by per-entry tier and drops empties" {
+    let categories = [
+        make_category(
+            "appcache",
+            .Green,
+            [
+                make_entry("g1", "/g1", "", .Green, 100u64, true),
+                make_entry("y1", "/y1", "", .Yellow, 200u64, true),
+                make_entry("g2", "/g2", "", .Green, 300u64, true),
+            ],
+            600u64,
+        ),
+        make_category(
+            "review_dev",
+            .Red,
+            [make_entry("r1", "/r1", "", .Red, 500u64, true)],
+            500u64,
+        ),
+    ]
+    let green = split_categories_by_tier(categories, .Green)
+    assert green.len() == 1u64
+    assert green[0u64].tier == .Green
+    assert green[0u64].total == 400u64
+    assert green[0u64].entries.len() == 2u64
+    assert green[0u64].entries[0u64].id == "g1"
+    assert green[0u64].entries[1u64].id == "g2"
+
+    let yellow = split_categories_by_tier(categories, .Yellow)
+    assert yellow.len() == 1u64
+    assert yellow[0u64].tier == .Yellow
+    assert yellow[0u64].total == 200u64
+    assert yellow[0u64].entries[0u64].id == "y1"
+
+    let red = split_categories_by_tier(categories, .Red)
+    assert red.len() == 1u64
+    assert red[0u64].total == 500u64
+}
+
+test "describe_entry_path maps macOS/dev cache patterns, bundle IDs, and omit_owner" {
+    let default_opts = DescribePathOptions {}
+    let omit_opts = DescribePathOptions { omit_owner: true }
+
+    let tg_media = describe_entry_path(
+        "/Users/a/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-1/postbox/media",
+        default_opts,
+    )
+    assert tg_media == ResolvedPathLabel {
+        key: .Some(.PathLabelMediaCache),
+        fallback: "postbox / media",
+        owner: .Some("Telegram"),
+    }
+    assert describe_entry_path("/Users/a/Library/Application Support/Telegram Desktop/tdata/user_data/cache", default_opts).key
+        == .Some(.PathLabelMediaCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Telegram Desktop/tdata/user_data/media_cache", default_opts).key
+        == .Some(.PathLabelMediaCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Slack/Service Worker/CacheStorage", default_opts).key
+        == .Some(.PathLabelServiceWorker)
+    assert describe_entry_path("/Users/a/Library/Application Support/Slack/Service Worker/ScriptCache", default_opts).key
+        == .Some(.PathLabelServiceWorker)
+    assert describe_entry_path("/Users/a/Library/Logs/DiagnosticReports", default_opts).key
+        == .Some(.PathLabelCrashReports)
+    assert describe_entry_path("/Users/a/Library/Application Support/Arc/Crashpad/pending", default_opts).key
+        == .Some(.PathLabelCrashDumps)
+    assert describe_entry_path("/Users/a/Library/Application Support/Arc/Crashpad/completed", default_opts).key
+        == .Some(.PathLabelCrashDumps)
+    assert describe_entry_path("/Users/a/Library/Caches/com.apple.coreservices.useractivityd/shared-pasteboard", default_opts).key
+        == .Some(.PathLabelSharedPasteboard)
+
+    let drive = describe_entry_path(
+        "/Users/a/Library/Application Support/Google/DriveFS/112499313732020120551/content_cache",
+        default_opts,
+    )
+    assert drive == ResolvedPathLabel {
+        key: .Some(.PathLabelDriveContentCache),
+        fallback: "content_cache",
+        owner: .Some("Google Drive"),
+    }
+    assert describe_entry_path("/Users/a/Library/Application Support/Google/DriveFS/thumbnails_cache", default_opts).key
+        == .Some(.PathLabelThumbnailsCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel", default_opts).key
+        == .Some(.PathLabelOnDeviceModels)
+    assert describe_entry_path("/Users/a/Library/Application Support/Google/Chrome/optimization_guide_model_store", default_opts).key
+        == .Some(.PathLabelOnDeviceModels)
+    assert describe_entry_path("/Users/a/Library/Application Support/Adobe/Common/Media Cache Files", default_opts).key
+        == .Some(.PathLabelAdobeMediaCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Adobe/Common/Media Cache", default_opts).key
+        == .Some(.PathLabelAdobeMediaCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Steam/steamapps/shadercache", default_opts).key
+        == .Some(.PathLabelSteamShaders)
+    assert describe_entry_path("/Users/a/Library/Application Support/Steam/depotcache", default_opts).key
+        == .Some(.PathLabelSteamShaders)
+    assert describe_entry_path("/Users/a/Library/Application Support/Spotify/PersistentCache", default_opts).key
+        == .Some(.PathLabelSpotifyOffline)
+    assert describe_entry_path("/Users/a/Library/Developer/Xcode/DerivedData", default_opts).key
+        == .Some(.PathLabelDerivedData)
+    assert describe_entry_path("/Users/a/Library/Developer/Xcode/Archives", default_opts).key
+        == .Some(.PathLabelXcodeArchives)
+    assert describe_entry_path("/Users/a/Library/Developer/Xcode/iOS DeviceSupport", default_opts).key
+        == .Some(.PathLabelDeviceSupport)
+    assert describe_entry_path("/Users/a/Library/Developer/CoreSimulator/Devices", default_opts).key
+        == .Some(.PathLabelSimulators)
+    assert describe_entry_path("/Users/a/Library/Developer/Xcode/UserData/Previews/Simulator Devices", default_opts).key
+        == .Some(.PathLabelSimulators)
+    assert describe_entry_path("/Users/a/Library/Application Support/MobileSync/Backup", default_opts).key
+        == .Some(.PathLabelIosBackups)
+    assert describe_entry_path("/Users/a/Library/Caches/ms-playwright", default_opts).key
+        == .Some(.PathLabelPlaywrightBrowsers)
+    assert describe_entry_path("/Users/a/Library/pnpm/store", default_opts).key
+        == .Some(.PathLabelPnpmStore)
+    assert describe_entry_path("/Users/a/Library/pnpm/store/v3", default_opts).key
+        == .Some(.PathLabelPnpmStore)
+    assert describe_entry_path("/Users/a/.android/avd", default_opts).key
+        == .Some(.PathLabelAndroidEmulator)
+    assert describe_entry_path("/Users/a/projects/web/node_modules", default_opts).key
+        == .Some(.PathLabelNodeModules)
+    assert describe_entry_path("/Users/a/projects/web/.next", default_opts).key
+        == .Some(.PathLabelNextBuild)
+    assert describe_entry_path("/Users/a/projects/rust-app/target", default_opts).key
+        == .Some(.PathLabelCargoTarget)
+    assert describe_entry_path("/Users/a/Library/Caches/foo/target", default_opts).key is .None
+    assert describe_entry_path(
+        "/Users/a/Library/Caches/foo/target",
+        DescribePathOptions { owner: .Some("Project Rust build") },
+    ).key == .Some(.PathLabelCargoTarget)
+    assert describe_entry_path("/Users/a/Library/Caches/com.figma.Desktop.ShipIt", default_opts).key
+        == .Some(.PathLabelUpdaterCache)
+    assert describe_entry_path("/Users/a/Library/Caches/app-updater", default_opts).key
+        == .Some(.PathLabelUpdaterCache)
+    assert describe_entry_path("/Users/a/Library/Caches/org.sparkle-project.Sparkle", default_opts).key
+        == .Some(.PathLabelUpdaterCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Cursor/CachedExtensionVSIXs", default_opts).key
+        == .Some(.PathLabelUpdaterCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Cursor/Code Cache", default_opts).key
+        == .Some(.PathLabelCodeCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Cursor/Code Cache/js", default_opts).key
+        == .Some(.PathLabelCodeCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Cursor/Code Cache/wasm", default_opts).key
+        == .Some(.PathLabelCodeCache)
+
+    let gpu_dirs: Vec<str> = [
+        "GPUCache",
+        "DawnCache",
+        "DawnGraphiteCache",
+        "DawnWebGPUCache",
+        "GrShaderCache",
+        "ShaderCache",
+    ]
+    for gpu in gpu_dirs {
+        assert describe_entry_path("/Users/a/Library/Application Support/Cursor/${gpu}", default_opts).key
+            == .Some(.PathLabelGpuCache)
+    }
+    assert describe_entry_path("/Users/a/.rustup/tmp", default_opts).key == .Some(.PathLabelTempDownloads)
+    assert describe_entry_path("/Users/a/.rustup/downloads", default_opts).key == .Some(.PathLabelTempDownloads)
+    assert describe_entry_path("/Users/a/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/temp", default_opts).key
+        == .Some(.PathLabelTempDownloads)
+    assert describe_entry_path("/Users/a/work/tmp", default_opts).key == .Some(.PathLabelTempDownloads)
+
+    // Owned vs un-owned & omit_owner
+    assert describe_entry_path("/Users/a/Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches", default_opts)
+        == ResolvedPathLabel {
+            key: .Some(.PathLabelContainerCacheOwned),
+            fallback: "Library / Caches",
+            owner: .Some("Telegram"),
+        }
+    assert describe_entry_path("/Users/a/Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches", omit_opts)
+        == ResolvedPathLabel {
+            key: .Some(.PathLabelContainerCache),
+            fallback: "Library / Caches",
+            owner: .Some("Telegram"),
+        }
+    assert describe_entry_path("/Users/a/Library/Group Containers/UBF8T346G9.com.microsoft.teams/Library/Caches", default_opts)
+        == ResolvedPathLabel {
+            key: .Some(.PathLabelContainerCacheOwned),
+            fallback: "Library / Caches",
+            owner: .Some("Microsoft Teams"),
+        }
+    assert describe_entry_path("/Users/a/Library/Containers/com.unknown.app/Data/Library/Caches", default_opts).key
+        == .Some(.PathLabelContainerCache)
+    assert describe_entry_path("/Users/a/Library/Caches/com.apple.Safari", default_opts)
+        == ResolvedPathLabel {
+            key: .Some(.PathLabelHttpCacheOwned),
+            fallback: "Caches / com.apple.Safari",
+            owner: .Some("Safari"),
+        }
+    assert describe_entry_path("/Users/a/Library/Caches/com.apple.Safari", omit_opts).key
+        == .Some(.PathLabelHttpCache)
+    assert describe_entry_path("/Users/a/Library/Application Support/Slack/Cache/Cache_Data", default_opts)
+        == ResolvedPathLabel {
+            key: .Some(.PathLabelAppCacheOwned),
+            fallback: "Cache / Cache_Data",
+            owner: .Some("Slack"),
+        }
+    assert describe_entry_path("/Users/a/Library/Caches/company.thebrowser.dia", default_opts)
+        == ResolvedPathLabel {
+            key: .Some(.PathLabelAppCacheOwned),
+            fallback: "Caches / company.thebrowser.dia",
+            owner: .Some("Dia"),
+        }
+    assert format_entry_label("/Users/a/Library/Caches/company.thebrowser.dia", omit_opts, .Ru) == "Кэш приложения"
+    assert format_entry_label("/Users/a/Library/Caches/company.thebrowser.dia", omit_opts, .En) == "App cache"
+    assert format_entry_label("/Users/a/Library/Caches/company.thebrowser.dia", default_opts, .Ru) == "Кэш Dia"
+    assert format_entry_label("/Users/a/Library/Caches/company.thebrowser.dia", default_opts, .En) == "Dia cache"
+
+    assert describe_entry_path("/Users/a/Library/Application Support/Google/DriveFS/Logs", default_opts)
+        == ResolvedPathLabel {
+            key: .Some(.PathLabelLogsOwned),
+            fallback: "DriveFS / Logs",
+            owner: .Some("Google Drive"),
+        }
+    assert describe_entry_path("/Users/a/Library/Logs/unlisted-app", default_opts).key == .Some(.PathLabelLogs)
+    assert describe_entry_path(
+        "/Users/a/Library/Logs/unlisted-app",
+        DescribePathOptions { owner: .Some("CustomTool") },
+    ) == ResolvedPathLabel {
+        key: .Some(.PathLabelLogsOwned),
+        fallback: "Logs / unlisted-app",
+        owner: .Some("CustomTool"),
+    }
+
+    // Inferred VM & package cache owners
+    assert describe_entry_path("/Users/a/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", default_opts).owner
+        == .Some("Docker")
+    assert describe_entry_path("/Users/a/.orbstack/data/data.img", default_opts).owner == .Some("OrbStack")
+    assert describe_entry_path("/Users/a/.colima/_lima/default/diffdisk", default_opts).owner == .Some("Colima")
+    assert describe_entry_path("/Users/a/Library/Application Support/Claude/vm_bundles", default_opts).owner
+        == .Some("Claude")
+    assert describe_entry_path("/Users/a/.orbstack/data/data.img", omit_opts).key == .Some(.PathLabelVmDisk)
+
+    let pkg_opts = DescribePathOptions { owner: .Some("Package tools") }
+    let pkg_cases: Vec<(str, str)> = [
+        ("/Users/a/Library/Caches/uv", "uv"),
+        ("/Users/a/.cache/uv", "uv"),
+        ("/Users/a/Library/Caches/Homebrew", "Homebrew"),
+        ("/Users/a/Library/Caches/pip", "pip"),
+        ("/Users/a/.cache/pip", "pip"),
+        ("/Users/a/.npm/_cacache", "npm"),
+        ("/Users/a/Library/Caches/Yarn", "Yarn"),
+        ("/Users/a/.cache/yarn", "Yarn"),
+        ("/Users/a/.cargo/registry/cache", "Cargo"),
+        ("/Users/a/.cargo/registry/src", "Cargo"),
+        ("/Users/a/.cargo/registry/index", "Cargo"),
+        ("/Users/a/.cargo/git/db", "Cargo"),
+        ("/Users/a/.cargo/git/checkouts", "Cargo"),
+        ("/Users/a/go/pkg/mod/cache", "Go"),
+        ("/Users/a/.gradle/caches/build-cache-1", "Gradle"),
+    ]
+    for pair in pkg_cases {
+        let res = describe_entry_path(pair.0, pkg_opts)
+        assert res.key == .Some(.PathLabelPackageCacheOwned)
+        assert res.owner == .Some(pair.1.clone())
+    }
+
+    assert describe_entry_path("/Users/a/Library/Caches/com.unknown.widget", default_opts)
+        == ResolvedPathLabel {
+            key: .None,
+            fallback: "Caches / com.unknown.widget",
+            owner: .None,
+        }
+    assert project_folder_name("/Users/a/projects/web/node_modules") == "web"
+    assert project_folder_name("/Users/a/projects/api/target") == "api"
+}
+
+test "disambiguate_labels keeps singletons, uses clean segments, and falls back to #1/#2" {
+    let result = disambiguate_labels([
+        LabelItem { id: "solo", label: "GPU cache", path: "/Users/a/Library/Application Support/Cursor/GPUCache" },
+        LabelItem { id: "p2", label: "App cache", path: "/Users/a/Library/Application Support/Chrome/Profile 1/Cache" },
+        LabelItem { id: "p1", label: "App cache", path: "/Users/a/Library/Application Support/Chrome/Default/Cache" },
+        LabelItem { id: "c2", label: "Container cache", path: "/Users/a/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/Library/Caches" },
+        LabelItem { id: "c1", label: "Container cache", path: "/Users/a/Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches" },
+        LabelItem { id: "m2", label: "Media cache", path: "/Users/a/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-67890/postbox/media" },
+        LabelItem { id: "m1", label: "Media cache", path: "/Users/a/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-12345/postbox/media" },
+        LabelItem { id: "u1", label: "Logs", path: "/Users/a/550e8400-e29b-41d4-a716-446655440000/Logs" },
+        LabelItem { id: "u2", label: "Logs", path: "/Users/a/660e8400-e29b-41d4-a716-446655440000/Logs" },
+    ])
+    assert result.get_cloned("solo") == .Some("GPU cache")
+    assert result.get_cloned("p1") == .Some("App cache (Default)")
+    assert result.get_cloned("p2") == .Some("App cache (Profile 1)")
+    assert result.get_cloned("c1") == .Some("Container cache (Containers)")
+    assert result.get_cloned("c2") == .Some("Container cache (Group Containers)")
+    assert result.get_cloned("m1") == .Some("Media cache #1")
+    assert result.get_cloned("m2") == .Some("Media cache #2")
+    assert result.get_cloned("u1") == .Some("Logs #1")
+    assert result.get_cloned("u2") == .Some("Logs #2")
+}
+
+test "group_entries_by_owner sorts largest first and keeps Other application last" {
+    let groups = group_entries_by_owner(
+        [
+            make_entry("1", "/Users/a/Library/Caches/com.unknown.widget", "", .Green, 9000u64, true),
+            make_entry("2", "/Users/a/Library/Caches/company.thebrowser.dia", "", .Green, 200u64, true),
+            make_entry("3", "/Users/a/Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches", "", .Green, 500u64, true),
+            make_entry("4", "/Users/a/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/Library/Caches", "", .Green, 600u64, true),
+        ],
+        .Ru,
+    )
+    assert groups.len() == 3u64
+    assert groups[0u64].owner == "Telegram"
+    assert groups[0u64].total == 1100u64
+    assert groups[1u64].owner == "Dia"
+    assert groups[1u64].total == 200u64
+    assert groups[2u64].owner == "Другое приложение"
+    assert groups[2u64].total == 9000u64
+}
+
+// ---------------------------------------------------------------------------
+// 8. Clean Result Summary (`clean-result-summary.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "summarize_clean_result tracks removed bytes vs free space delta, space_held, and negative deltas" {
+    let gb: u64 = 1073741824u64
+    let s1 = summarize_clean_result(make_clean_result(
+        3u64 * gb,
+        false,
+        .Some(3113851289i64),
+        [make_outcome(.Deleted, 3u64 * gb, 0u64, .Allocated, .Allowed)],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert s1.removed_bytes == 3u64 * gb
+    assert s1.free_space_delta == .Some(3113851289i64)
+    assert !s1.space_held
+    assert s1.title == .Finished
+
+    let s_held = summarize_clean_result(make_clean_result(
+        3u64 * gb,
+        false,
+        .Some(322122547i64),
+        [make_outcome(.Deleted, 3u64 * gb, 0u64, .Allocated, .Allowed)],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert s_held.space_held
+
+    let s_unmeasured = summarize_clean_result(make_clean_result(
+        gb,
+        false,
+        .None,
+        [make_outcome(.Deleted, gb, 0u64, .Allocated, .Allowed)],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert s_unmeasured.free_space_delta is .None
+    assert !s_unmeasured.space_held
+
+    let s_neg = summarize_clean_result(make_clean_result(
+        gb,
+        false,
+        .Some(-5i64),
+        [make_outcome(.Deleted, gb, 0u64, .Allocated, .Allowed)],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert s_neg.free_space_delta == .Some(-5i64)
+    assert s_neg.space_held
+}
+
+test "summarize_clean_result handles partial, recreated, completed, errors, and never double-counts not_found" {
+    let gb: u64 = 1073741824u64
+    let pr = summarize_clean_result(make_clean_result(
+        gb,
+        false,
+        .None,
+        [
+            make_outcome(.Partial, gb / 2u64, gb / 4u64, .Allocated, .Allowed),
+            make_outcome(.Recreated, gb / 2u64, 0u64, .ScanEstimate, .Allowed),
+        ],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert pr.succeeded == 0u64
+    assert pr.deleted == 0u64
+    assert pr.partial == 1u64
+    assert pr.recreated == 1u64
+    assert pr.failed == 0u64
+    assert pr.has_issues
+    assert pr.removed_is_estimate
+    assert pr.title == .FinishedWithIssues
+
+    let comp = summarize_clean_result(make_clean_result(
+        0u64,
+        false,
+        .None,
+        [make_outcome(.Completed, 0u64, 0u64, .Unknown, .Allowed)],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert comp.completed == 1u64
+    assert comp.deleted == 0u64
+    assert comp.succeeded == 1u64
+    assert comp.removed_unknown
+    assert !comp.has_issues
+    assert comp.title == .Finished
+
+    let errs = summarize_clean_result(make_clean_result(
+        0u64,
+        false,
+        .None,
+        [
+            make_outcome(.Skipped, 0u64, 0u64, .Unknown, .OwnerRunning),
+            make_outcome(.Error, 0u64, 0u64, .Unknown, .Allowed),
+            make_outcome(.Unknown, 0u64, 0u64, .Unknown, .Allowed),
+        ],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert errs.skipped == 1u64
+    assert errs.failed == 2u64
+    assert errs.title == .FinishedWithIssues
+
+    let empty = summarize_clean_result(make_clean_result(0u64, false, .None, [], [], [], [], .None))
+    assert empty.title == .NothingRemoved
+
+    // not_found does NOT trigger issues or count toward blocked_bytes
+    let gone = summarize_clean_result(make_clean_result(
+        gb,
+        false,
+        .None,
+        [
+            make_outcome(.Deleted, gb, 0u64, .Allocated, .Allowed),
+            make_outcome(.Skipped, 0u64, 500u64, .Allocated, .NotFound),
+        ],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert gone.skipped == 1u64
+    assert gone.already_removed == 1u64
+    assert gone.blocked_skipped == 0u64
+    assert gone.blocked_bytes == 0u64
+    assert !gone.has_issues
+    assert gone.title == .Finished
+
+    let only_gone = summarize_clean_result(make_clean_result(
+        0u64,
+        false,
+        .None,
+        [make_outcome(.Skipped, 0u64, 0u64, .Unknown, .NotFound)],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert only_gone.already_removed == 1u64
+    assert only_gone.blocked_skipped == 0u64
+    assert !only_gone.has_issues
+    assert only_gone.title == .NothingRemoved
+
+    // Mixed blocked + not_found + partial
+    let mixed = summarize_clean_result(make_clean_result(
+        100u64,
+        false,
+        .None,
+        [
+            make_outcome(.Deleted, 100u64, 0u64, .Allocated, .Allowed),
+            make_outcome(.Skipped, 0u64, 1024u64, .Allocated, .OwnerRunning),
+            make_outcome(.Skipped, 0u64, 2048u64, .Allocated, .SqliteInUse),
+            make_outcome(.Skipped, 0u64, 0u64, .Allocated, .Excluded),
+            make_outcome(.Skipped, 0u64, 9999u64, .Allocated, .NotFound),
+            make_outcome(.Partial, 10u64, 4096u64, .Allocated, .Allowed),
+        ],
+        [],
+        [],
+        [],
+        .None,
+    ))
+    assert mixed.skipped == 4u64
+    assert mixed.already_removed == 1u64
+    assert mixed.blocked_skipped == 3u64
+    assert mixed.blocked_bytes == 3072u64
+    assert mixed.has_issues
+    assert mixed.title == .FinishedWithIssues
+
+    // Legacy fallback without outcomes
+    let legacy = summarize_clean_result(make_clean_result(0u64, false, .None, [], [], ["/a", "/b"], [], .None))
+    assert legacy.skipped == 2u64
+    assert legacy.already_removed == 0u64
+    assert legacy.blocked_skipped == 2u64
+    assert legacy.blocked_bytes == 0u64
+    assert legacy.has_issues
+}
+
+// ---------------------------------------------------------------------------
+// 9. Initial Selection (`initial-selection.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "compute_initial_selection selects GREEN only in Automatic, none in Manual, and never YELLOW/RED" {
+    let categories: Vec<deslop_model.Category> = [
+        make_category(
+            "browsers",
+            .Green,
+            [
+                make_entry("arc-cache", "/a", "Arc", .Green, 100u64, true),
+                make_entry("arc-sw", "/b", "Arc", .Yellow, 200u64, true),
+                make_entry("arc-gpu", "/c", "Arc", .Green, 300u64, true),
+            ],
+            600u64,
+        ),
+        make_category(
+            "pkgcache",
+            .Yellow,
+            [
+                make_entry("pkg", "/d", "Cargo", .Yellow, 400u64, true),
+                make_entry("pkg-green", "/e", "uv", .Green, 500u64, true),
+            ],
+            900u64,
+        ),
+        make_category(
+            "review_dev",
+            .Red,
+            [make_entry("manual", "/f", "Docker", .Red, 1000u64, true)],
+            1000u64,
+        ),
+    ]
+    let snap = make_snapshot(categories)
+
+    let auto_sel = compute_initial_selection(snap, .Automatic)
+    assert auto_sel.len() == 3u64
+    assert auto_sel.contains("arc-cache")
+    assert auto_sel.contains("arc-gpu")
+    assert auto_sel.contains("pkg-green")
+    assert !auto_sel.contains("arc-sw")
+    assert !auto_sel.contains("pkg")
+    assert !auto_sel.contains("manual")
+
+    let manual_sel = compute_initial_selection(snap, .Manual)
+    assert manual_sel.len() == 0u64
+
+    let selectable = selectable_entries(categories)
+    assert selectable.len() == 5u64
+    for entry in selectable {
+        assert entry.id != "manual"
+    }
+    assert resolve_entry_tier(.Some(.Yellow), .Green) == .Yellow
+    assert resolve_entry_tier(.None, .Yellow) == .Yellow
+}
+
+// ---------------------------------------------------------------------------
+// 10. Clean & Map Screen States (`clean-screen-state.test.mjs`, `map-screen-state.test.mjs`)
+// ---------------------------------------------------------------------------
+
+test "clean_screen_state matches every CTA transition" {
+    assert clean_screen_state(CleanScreenInput { initializing: true }) == .None
+    assert clean_screen_state(CleanScreenInput {}) == .Center { label: .ScanMyMac }
+    assert clean_screen_state(CleanScreenInput { scanning: true }) == .Progress { label: .CancelScan }
+    assert clean_screen_state(CleanScreenInput { has_initial_scan_error: true }) == .Center { label: .Retry }
+    assert clean_screen_state(CleanScreenInput { scanned_once: true, result_count: 0u64 })
+        == .Center { label: .ScanAgain }
+    assert clean_screen_state(CleanScreenInput { scanned_once: true, result_count: 3u64 })
+        == .Header { label: .Rescan }
+    assert clean_screen_state(CleanScreenInput { scanning: true, scanned_once: true, result_count: 3u64 })
+        == .Header { label: .CancelScan }
+    assert scan_cta_label_key(.ScanMyMac) == .ScanMyMac
+    assert scan_cta_label_key(.CancelScan) == .CancelScan
+}
+
+test "map_screen_state matches every Disk Map visibility state" {
+    assert map_screen_state(MapScreenInput { has_snapshot: false, scanning: false }) == MapScreenState {
+        primary_action: .Some(.ViewMap),
+        shows_folder_scan: false,
+        retains_snapshot: false,
+        shows_progress: false,
+    }
+    assert map_screen_state(MapScreenInput { has_snapshot: false, scanning: true }) == MapScreenState {
+        primary_action: .None,
+        shows_folder_scan: false,
+        retains_snapshot: false,
+        shows_progress: true,
+    }
+    assert map_screen_state(MapScreenInput { has_snapshot: true, scanning: true }) == MapScreenState {
+        primary_action: .None,
+        shows_folder_scan: false,
+        retains_snapshot: true,
+        shows_progress: true,
+    }
+    assert map_screen_state(MapScreenInput { has_snapshot: true, scanning: false }) == MapScreenState {
+        primary_action: .None,
+        shows_folder_scan: false,
+        retains_snapshot: true,
+        shows_progress: false,
+    }
+    assert map_primary_action_key(.ViewMap) == .ViewDiskMap
+    assert rule_title_key("appcache") == .Some(.RuleAppCache)
+    assert breakdown_category_key(.AgentCaches) == .AgentCaches
+    assert clean_result_title_key(.FinishedWithIssues) == .CleanupFinishedWithIssues
+}

@@ -1,0 +1,211 @@
+/// Human-readable application owner resolution for macOS/Windows cache paths.
+///
+/// Exact parity port of `app/src/lib/app-cache-name.ts`:
+/// - Matches Dia before Arc (both live under `company.thebrowser.*`).
+/// - Resolves the FIRST `Library` (or `AppData`) after `/Users/<account>` so nested
+///   sandboxed `Data/Library/Caches` containers resolve cleanly and user account names
+///   like `/Users/library` or `/Users/telegram` are never misidentified.
+namespace deslop_i18n
+
+priv fn is_windows_drive_segment(segment: str) -> bool {
+    segment.len() == 2u64
+        && std.text.is_ascii_alpha(segment.byte(0u64))
+        && segment.byte(1u64) == ':'
+}
+
+/// Splits a POSIX or Windows path on `/` and `\`, omitting empty segments.
+pub fn split_path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (path.byte(i) == '/' || path.byte(i) == '\\') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && path.byte(i) != '/' && path.byte(i) != '\\' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(path[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn strip_win_extended_prefix(path: str) -> str {
+    if path.starts_with(r"\\?\") {
+        path[4u64..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn find_component_from(components: [str], target: str, start: u64) -> Option<u64> {
+    let i = start
+    while i < components.len() {
+        if components[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_any_component(components: [str], start: u64, identifiers: [str]) -> bool {
+    let i = start
+    while i < components.len() {
+        let comp = components[i]
+        for id in identifiers {
+            if comp == id {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn match_known_application(components: [str], start: u64) -> Option<str> {
+    if has_any_component(components, start, ["figma", "com.figma.desktop", "com.figma.desktop.shipit"]) {
+        return .Some("Figma")
+    }
+    if has_any_component(components, start, ["slack", "com.tinyspeck.slackmacgap"]) {
+        return .Some("Slack")
+    }
+    // Match Dia before Arc: both live under `company.thebrowser.*`.
+    if has_any_component(components, start, ["dia", "company.thebrowser.dia", "company.thebrowser.dia.helper"]) {
+        return .Some("Dia")
+    }
+    if has_any_component(components, start, ["arc", "company.thebrowser.browser"]) {
+        return .Some("Arc")
+    }
+    if has_any_component(components, start, ["claude", "com.anthropic.claudefordesktop"]) {
+        return .Some("Claude")
+    }
+    if has_any_component(components, start, ["codex", "com.openai.codex"]) {
+        return .Some("Codex")
+    }
+    if has_any_component(components, start, ["chatgpt", "com.openai.chat"]) {
+        return .Some("ChatGPT")
+    }
+    if has_any_component(components, start, ["lark", "larkinternational"]) {
+        return .Some("Lark")
+    }
+    if has_any_component(
+        components,
+        start,
+        [
+            "telegram",
+            "telegram desktop",
+            "ru.keepcoder.telegram",
+            "6n38vws5bx.ru.keepcoder.telegram",
+        ],
+    ) {
+        return .Some("Telegram")
+    }
+    if has_any_component(components, start, ["com.google.googledrive", "drivefs"]) {
+        return .Some("Google Drive")
+    }
+    if has_any_component(components, start, ["notion", "notion.id"]) {
+        return .Some("Notion")
+    }
+    if has_any_component(components, start, ["obsidian", "md.obsidian"]) {
+        return .Some("Obsidian")
+    }
+    if has_any_component(components, start, ["discord"]) {
+        return .Some("Discord")
+    }
+    if has_any_component(components, start, ["us.zoom.xos"]) {
+        return .Some("Zoom")
+    }
+    if has_any_component(components, start, ["spotify", "com.spotify.client"]) {
+        return .Some("Spotify")
+    }
+    if has_any_component(components, start, ["linear", "com.linear"]) {
+        return .Some("Linear")
+    }
+    if has_any_component(components, start, ["com.raycast.macos"]) {
+        return .Some("Raycast")
+    }
+    if has_any_component(components, start, ["steam"]) {
+        return .Some("Steam")
+    }
+    if has_any_component(
+        components,
+        start,
+        ["com.microsoft.teams2", "ubf8t346g9.com.microsoft.teams"],
+    ) {
+        return .Some("Microsoft Teams")
+    }
+    if has_any_component(components, start, ["adobe"]) {
+        return .Some("Adobe")
+    }
+    if has_any_component(components, start, ["com.getdropbox.dropbox"]) {
+        return .Some("Dropbox")
+    }
+    if has_any_component(components, start, ["com.microsoft.onedrive"]) {
+        return .Some("OneDrive")
+    }
+    if has_any_component(components, start, ["com.apple.safari"]) {
+        return .Some("Safari")
+    }
+    if has_any_component(components, start, ["com.google.chrome"]) {
+        return .Some("Google Chrome")
+    }
+    .None
+}
+
+priv fn is_generic_owner(lower: str) -> bool {
+    lower == "application"
+        || lower == "browser"
+        || lower == "developer data"
+        || lower == "package tools"
+        || lower == "developer tools"
+        || lower == "editor"
+        || lower == "local models"
+}
+
+/// Groups an app-cache candidate only by known application path components below
+/// the user's `Library` (or `AppData`), never by an arbitrary account name or parent dir.
+pub fn app_cache_name(path: str, fallback: str) -> str {
+    let cleaned = strip_win_extended_prefix(path)
+    let raw_components = split_path_segments(cleaned)
+    let components: Vec<str> = Vec.with_capacity<str>(raw_components.len())
+    for comp in raw_components {
+        components.push(std.text.lower(comp))
+    }
+    let search_start: u64 = if components.len() > 2u64 && components[0u64] == "users" {
+        2u64
+    } else if components.len() > 3u64
+        && is_windows_drive_segment(components[0u64])
+        && components[1u64] == "users"
+    {
+        3u64
+    } else {
+        0u64
+    }
+    let platform_root: Option<u64> = match find_component_from(components, "library", search_start) {
+        .Some(idx) => .Some(idx),
+        .None => find_component_from(components, "appdata", search_start),
+    }
+    let .Some(root_idx) = platform_root else {
+        return fallback.clone()
+    }
+    match match_known_application(components, root_idx + 1u64) {
+        .Some(name) => name,
+        .None => fallback.clone(),
+    }
+}
+
+/// Resolves the display group owner for a candidate: prefers an explicit non-generic
+/// `owner`, otherwise infers from `app_cache_name(path, fallback)`.
+pub fn resolve_app_group_name(path: str, fallback: str, owner: Option<str>) -> str {
+    if owner is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && !is_generic_owner(std.text.lower(trimmed)) {
+            return trimmed
+        }
+    }
+    app_cache_name(path, fallback)
+}

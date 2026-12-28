@@ -1,0 +1,778 @@
+/// Single-use preflight consumption, TOCTOU-revalidated deletion, post-removal classification,
+/// and crash-safe cleanup execution (`DESLOP-36` blocked-entry preservation & honest ENOSPC
+/// journaling).
+namespace deslop_engine
+
+/// Consumed, immutable execution plan extracted from a single-use `PreflightInternal`.
+@derive(Eq, Show)
+pub struct CleanPlan {
+    pub home: str,
+    pub platform: deslop_model.PlatformKind,
+    pub env: deslop_rules.RuleEnv,
+    pub local_hostname: Option<str>,
+    pub exclusions: deslop_model.ExclusionsDocument,
+    pub candidates: Vec<CandidateInternal>,
+    pub preflight_blocked: Vec<deslop_model.Admission>,
+    pub run_nonce: u64,
+}
+
+/// Honest post-removal classification judged from filesystem state after deletion returns.
+@derive(Eq, Show)
+pub struct RemovalReport {
+    pub status: deslop_model.CandidateOutcomeStatus,
+    pub detail: str,
+    pub freed: u64,
+    pub remaining: u64,
+    pub size_unknown: bool,
+}
+
+priv enum RemoveStep {
+    Enter { path: str },
+    RemoveDir { path: str },
+}
+
+/// Validates and consumes a single-use preflight into a `CleanPlan`.
+/// Does NOT consume `preflight_id` if `confirm_yellow` is missing for YELLOW entries, so the user
+/// can confirm without losing review. Second execution of the same `preflight_id` is rejected.
+pub fn take_clean_plan(
+    mut state: EngineState,
+    preflight_id: str,
+    confirm_yellow: bool,
+) -> CleanPlan fails { EngineError } {
+    if state.exclusions_error is .Some(err_msg) {
+        fail .ExclusionsCorrupt { message: err_msg.clone() }
+    }
+    let .Some(preflight) = state.preflights.get_cloned(preflight_id) else {
+        fail .StateConflict { message: "preflight is unavailable or already used" }
+    }
+    if preflight.exclusion_revision != state.exclusions.revision {
+        let _ = state.preflights.remove(preflight_id)
+        fail .StateConflict {
+            message: "cleanup exclusions changed after review; review the selection again",
+        }
+    }
+    if preflight.requested_candidate_ids.is_empty() {
+        let _ = state.preflights.remove(preflight_id)
+        fail .InvalidInput { message: "preflight has no reviewed candidates" }
+    }
+    let .Some(snapshot) = state.snapshots.get_view(preflight.snapshot_id) else {
+        fail .NotFound { message: "scan snapshot is unavailable; rescan before cleaning" }
+    }
+    let candidates: Vec<CandidateInternal> = []
+    for cid in preflight.candidate_ids {
+        if snapshot.candidates.get_cloned(cid) is .Some(cand) {
+            candidates.push(move cand)
+        }
+    }
+    if candidates.is_empty() {
+        fail .StateConflict {
+            message: "no selected entries are currently safe to clean; close the dialog and review again",
+        }
+    }
+    let has_yellow = for cand in candidates {
+        if cand.tier == .Yellow {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_yellow && !confirm_yellow {
+        fail .YellowConfirmationRequired {
+            message: "YELLOW entries require explicit preflight confirmation",
+        }
+    }
+
+    let consumed = state.preflights.remove(preflight_id)
+    let preflight_blocked = match consumed {
+        .Some(pf) => pf.blocked_entries,
+        .None => [],
+    }
+    let run_nonce = state.counter
+    state.counter += 1u64
+    CleanPlan {
+        home: state.home.clone(),
+        platform: state.platform,
+        env: state.env.clone(),
+        local_hostname: state.local_hostname.clone(),
+        exclusions: state.exclusions.clone(),
+        candidates,
+        preflight_blocked,
+        run_nonce,
+    }
+}
+
+priv fn make_entry_writable_quiet(path: str) needs { deslop_model.PlatformFs } {
+    match try deslop_model.PlatformFs.chmod_writable(path) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Unlinks a single non-directory entry (or symlink itself) without following symlinks, calling
+/// `chmod_writable` on the entry and parent directory on permission failure before retrying once.
+pub fn remove_leaf_best_effort(
+    path: str,
+    platform: deslop_model.PlatformKind,
+) needs { deslop_model.PlatformFs } fails { deslop_model.FsError } {
+    match try deslop_model.PlatformFs.unlink_nofollow(path) {
+        .Ok(_) => return,
+        .Err(.NotFound { .. }) => return,
+        .Err(first_err) => {
+            if (try deslop_model.PlatformFs.lstat(path)) is .Ok(meta) {
+                if meta.kind != .Symlink {
+                    make_entry_writable_quiet(path)
+                }
+                if path_parent(path, platform) is .Some(parent) {
+                    make_entry_writable_quiet(parent)
+                }
+                match try deslop_model.PlatformFs.unlink_nofollow(path) {
+                    .Ok(_) => return,
+                    .Err(.NotFound { .. }) => return,
+                    .Err(retry_err) => fail retry_err,
+                }
+            }
+            fail first_err
+        },
+    }
+}
+
+/// Iteratively removes an authorized candidate file or directory tree without EVER following
+/// symlinks. On permission errors, fixes read-only permissions via `chmod_writable` and continues
+/// removing every removable leaf so partial failures are reported honestly.
+pub fn remove_authorized_candidate(
+    path: str,
+    is_dir: bool,
+    platform: deslop_model.PlatformKind,
+) needs { deslop_model.PlatformFs } fails { EngineError } {
+    if !is_dir {
+        try { remove_leaf_best_effort(path, platform)? } catch {
+            err => fail .Storage { message: fs_error_detail(err), is_no_space: false },
+        }
+        return
+    }
+
+    let stack: Vec<RemoveStep> = [.Enter { path: path.clone() }]
+    let failed_count: u64 = 0u64
+    let first_error: Option<str> = .None
+
+    while !stack.is_empty() {
+        let .Some(step) = (try { .Some(stack.pop()?) } catch { NotFound => .None }) else {
+            break
+        }
+        match step {
+            .Enter { path: dir } => {
+                let meta = match try deslop_model.PlatformFs.lstat(dir) {
+                    .Ok(m) => m,
+                    .Err(.NotFound { .. }) => continue,
+                    .Err(err) => {
+                        failed_count += 1u64
+                        if first_error.is_none() {
+                            first_error = .Some("$dir: ${fs_error_detail(err)}")
+                        }
+                        continue
+                    },
+                }
+                // Never descend into a symlink; unlink only the link itself.
+                if meta.kind == .Symlink || meta.kind != .Dir {
+                    match try remove_leaf_best_effort(dir, platform) {
+                        .Ok(_) => {},
+                        .Err(err) => {
+                            failed_count += 1u64
+                            if first_error.is_none() {
+                                first_error = .Some("$dir: ${fs_error_detail(err)}")
+                            }
+                        },
+                    }
+                    continue
+                }
+                make_entry_writable_quiet(dir)
+                let entries = match try deslop_model.PlatformFs.list_dir(dir) {
+                    .Ok(list) => list,
+                    .Err(.NotFound { .. }) => continue,
+                    .Err(err) => {
+                        failed_count += 1u64
+                        if first_error.is_none() {
+                            first_error = .Some("$dir: ${fs_error_detail(err)}")
+                        }
+                        continue
+                    },
+                }
+                stack.push(.RemoveDir { path: dir.clone() })
+                for item in entries {
+                    let child = deslop_rules.path_join(dir, item.name, platform)
+                    if item.kind == .Dir {
+                        stack.push(.Enter { path: move child })
+                    } else {
+                        match try remove_leaf_best_effort(child, platform) {
+                            .Ok(_) => {},
+                            .Err(err) => {
+                                failed_count += 1u64
+                                if first_error.is_none() {
+                                    first_error = .Some("$child: ${fs_error_detail(err)}")
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+            .RemoveDir { path: dir } => {
+                match try deslop_model.PlatformFs.rmdir_nofollow(dir) {
+                    .Ok(_) => {},
+                    .Err(.NotFound { .. }) => {},
+                    .Err(_) => {
+                        make_entry_writable_quiet(dir)
+                        if path_parent(dir, platform) is .Some(parent) {
+                            make_entry_writable_quiet(parent)
+                        }
+                        match try deslop_model.PlatformFs.rmdir_nofollow(dir) {
+                            .Ok(_) => {},
+                            .Err(.NotFound { .. }) => {},
+                            .Err(retry_err) => {
+                                failed_count += 1u64
+                                if first_error.is_none() {
+                                    first_error = .Some("$dir: ${fs_error_detail(retry_err)}")
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    if first_error is .Some(detail) {
+        fail .Storage {
+            message: "$failed_count item(s) could not be removed (first: $detail)",
+            is_no_space: false,
+        }
+    }
+}
+
+/// Classifies the post-removal filesystem state of `path` into `.Deleted`, `.Partial` (with
+/// accurate `freed = before - remaining` and `remaining`), `.Recreated`, or `.Error`.
+pub fn classify_removal(
+    path: str,
+    result: Result<(), str>,
+    before: Option<u64>,
+    platform: deslop_model.PlatformKind,
+) -> RemovalReport needs { deslop_model.PlatformFs } {
+    let still_exists = match try deslop_model.PlatformFs.lstat(path) {
+        .Ok(_) => true,
+        .Err(.NotFound { .. }) => false,
+        .Err(_) => true,
+    }
+    match result {
+        .Ok(_) => {
+            if still_exists {
+                let remaining_opt = walk_size(path, platform)
+                match (before, remaining_opt) {
+                    (.Some(b), .Some(r)) => RemovalReport {
+                        status: .Recreated,
+                        detail: "the owning application recreated this cache immediately",
+                        freed: saturating_sub_u64(b, r),
+                        remaining: r,
+                        size_unknown: false,
+                    },
+                    (.None, .Some(r)) => RemovalReport {
+                        status: .Recreated,
+                        detail: "the owning application recreated this cache immediately",
+                        freed: 0u64,
+                        remaining: r,
+                        size_unknown: true,
+                    },
+                    (_, .None) => RemovalReport {
+                        status: .Recreated,
+                        detail: "the owning application recreated this cache immediately; remaining size could not be measured",
+                        freed: 0u64,
+                        remaining: 0u64,
+                        size_unknown: true,
+                    },
+                }
+            } else {
+                let detail = if before.is_some() {
+                    "deleted after safety and identity revalidation"
+                } else {
+                    "deleted after safety and identity revalidation; removed size was not measured"
+                }
+                RemovalReport {
+                    status: .Deleted,
+                    detail: detail.clone(),
+                    freed: before ?? 0u64,
+                    remaining: 0u64,
+                    size_unknown: before.is_none(),
+                }
+            }
+        },
+        .Err(error_msg) => {
+            if !still_exists {
+                RemovalReport {
+                    status: .Deleted,
+                    detail: "deleted; the system also reported: $error_msg",
+                    freed: before ?? 0u64,
+                    remaining: 0u64,
+                    size_unknown: before.is_none(),
+                }
+            } else {
+                let remaining_opt = walk_size(path, platform)
+                match (before, remaining_opt) {
+                    (.Some(b), .Some(r)) if r < b => RemovalReport {
+                        status: .Partial,
+                        detail: "partially removed; $r bytes remain because the system reported: $error_msg",
+                        freed: b - r,
+                        remaining: r,
+                        size_unknown: false,
+                    },
+                    (.Some(_), .None) => RemovalReport {
+                        status: .Partial,
+                        detail: "removal did not complete and remaining size could not be measured: $error_msg",
+                        freed: 0u64,
+                        remaining: 0u64,
+                        size_unknown: true,
+                    },
+                    (.Some(_), .Some(r)) => RemovalReport {
+                        status: .Error,
+                        detail: error_msg.clone(),
+                        freed: 0u64,
+                        remaining: r,
+                        size_unknown: false,
+                    },
+                    (.None, .Some(r)) => RemovalReport {
+                        status: .Error,
+                        detail: error_msg.clone(),
+                        freed: 0u64,
+                        remaining: r,
+                        size_unknown: true,
+                    },
+                    (.None, .None) => RemovalReport {
+                        status: .Error,
+                        detail: error_msg.clone(),
+                        freed: 0u64,
+                        remaining: 0u64,
+                        size_unknown: true,
+                    },
+                }
+            }
+        },
+    }
+}
+
+priv fn skipped_outcome(
+    candidate: CandidateInternal,
+    admission: deslop_model.Admission,
+) -> deslop_model.CandidateOutcome {
+    let remaining = if admission.reason_code == .NotFound { 0u64 } else { candidate.size }
+    let measurement: deslop_model.MeasurementKind = if candidate.size_known {
+        .ScanEstimate
+    } else {
+        .Unknown
+    }
+    deslop_model.CandidateOutcome {
+        id: candidate.id.clone(),
+        path: candidate.canonical_path.clone(),
+        status: .Skipped,
+        detail: admission.detail.clone(),
+        freed: 0u64,
+        remaining,
+        measurement,
+        reason_code: admission.reason_code,
+        owner: candidate.owner.clone(),
+    }
+}
+
+priv fn without_effect_outcome(
+    candidate: CandidateInternal,
+    status: deslop_model.CandidateOutcomeStatus,
+    detail: str,
+) -> deslop_model.CandidateOutcome {
+    deslop_model.CandidateOutcome {
+        id: candidate.id.clone(),
+        path: candidate.canonical_path.clone(),
+        status,
+        detail: detail.clone(),
+        freed: 0u64,
+        remaining: 0u64,
+        measurement: .Unknown,
+        reason_code: .Allowed,
+        owner: candidate.owner.clone(),
+    }
+}
+
+/// Executes a consumed `CleanPlan` at an explicit `now_secs` timestamp: revalidates each
+/// candidate immediately before deletion (TOCTOU + live probes), writes crash-safe `RunJournal`,
+/// preserves `preflight_blocked` outcomes without double-counting `not_found`, and measures
+/// volume free-space delta + APFS purgeable/snapshot hints.
+///
+/// Never fails on journal `StorageFull` (`ENOSPC`) or journal I/O errors — honestly populates
+/// `CleanResult.record_error`.
+pub fn execute_clean_plan_at(
+    plan: CleanPlan,
+    now_secs: u64,
+) -> deslop_model.CleanResult
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe, deslop_model.VolumeInfo }
+{
+    let home = plan.home
+    let platform = plan.platform
+    let env = plan.env
+    let exclusions = plan.exclusions
+
+    let (journal, record_error) = RunJournal.begin_for_clean(home, platform, plan.run_nonce, now_secs)
+    let free_space_before = free_space(home)
+    let probe_cache = ProbeCache.new(plan.local_hostname)
+
+    let freed_size_unknown = false
+    let outcomes: Vec<deslop_model.CandidateOutcome> = []
+    let deleted: Vec<str> = []
+    let completed: Vec<str> = []
+    let skipped: Vec<str> = []
+    let errors: Vec<str> = []
+    let reinstall_map: Map<str, str> = Map.new()
+    let journal_fatal = false
+
+    for candidate in plan.candidates {
+        let path = candidate.canonical_path.clone()
+        let admission = candidate_admission(
+            candidate,
+            home,
+            env,
+            platform,
+            exclusions,
+            mut probe_cache,
+        )
+        if admission.state != .Allowed {
+            if admission.reason_code != .NotFound {
+                skipped.push("$path — ${admission.detail}")
+            }
+            let outcome = skipped_outcome(candidate, admission)
+            if !journal.record_outcome_checked(home, platform, outcome, now_secs, mut record_error) {
+                journal_fatal = true
+                let unknown_out = outcome
+                unknown_out.status = .Unknown
+                unknown_out.detail = "cleanup journal could not record this skipped action"
+                outcomes.push(move unknown_out)
+                break
+            }
+            outcomes.push(move outcome)
+            continue
+        }
+
+        // Measure immediately before the effect; fall back to scan estimate if unavailable.
+        let (before_opt, measurement_kind): (Option<u64>, deslop_model.MeasurementKind) =
+            if candidate.action == .NativeTool {
+                (.None, .Unknown)
+            } else {
+                match walk_size(path, platform) {
+                    .Some(bytes) => {
+                        let kind: deslop_model.MeasurementKind = match platform {
+                            .Windows => .LogicalFallback,
+                            .Macos | .Linux => .Allocated,
+                        }
+                        (.Some(bytes), kind)
+                    },
+                    .None => {
+                        if candidate.size_known {
+                            (.Some(candidate.size), .ScanEstimate)
+                        } else {
+                            (.None, .Unknown)
+                        }
+                    },
+                }
+            }
+
+        // Measurement can take long enough for an app start, symlink swap, or TOCTOU replace.
+        // Invalidate cached process/lock snapshots and re-run full admission at the boundary.
+        probe_cache.invalidate()
+        let final_admission = candidate_admission(
+            candidate,
+            home,
+            env,
+            platform,
+            exclusions,
+            mut probe_cache,
+        )
+        if final_admission.state != .Allowed {
+            if final_admission.reason_code != .NotFound {
+                skipped.push("$path — ${final_admission.detail}")
+            }
+            let outcome = skipped_outcome(candidate, final_admission)
+            if !journal.record_outcome_checked(home, platform, outcome, now_secs, mut record_error) {
+                journal_fatal = true
+                let unknown_out = outcome
+                unknown_out.status = .Unknown
+                unknown_out.detail = "cleanup journal could not record this skipped action"
+                outcomes.push(move unknown_out)
+                break
+            }
+            outcomes.push(move outcome)
+            continue
+        }
+
+        // Persist durable intent before touching the filesystem.
+        if !journal.intent_checked(home, platform, candidate, now_secs, mut record_error) {
+            journal_fatal = true
+            let detail = "cleanup journal could not persist the action intent; nothing was deleted"
+            errors.push("$path — $detail")
+            outcomes.push(without_effect_outcome(candidate, .Error, detail))
+            break
+        }
+
+        let outcome: deslop_model.CandidateOutcome = match candidate.action {
+            .NativeTool => {
+                match try execute_native_tool(candidate, home) {
+                    .Ok(_) => without_effect_outcome(
+                        candidate,
+                        .Completed,
+                        "The installed tool completed its own prune operation; released space is not estimated.",
+                    ),
+                    .Err(err) => without_effect_outcome(candidate, .Error, err.message()),
+                }
+            },
+            .Manual => without_effect_outcome(
+                candidate,
+                .Error,
+                "manual-only candidates cannot be executed",
+            ),
+            .Delete => {
+                let del_res: Result<(), str> = match try remove_authorized_candidate(
+                    path,
+                    candidate.identity.is_dir,
+                    platform,
+                ) {
+                    .Ok(_) => .Ok(()),
+                    .Err(err) => .Err(err.message()),
+                }
+                let report = classify_removal(path, del_res, before_opt, platform)
+                let reported_measurement: deslop_model.MeasurementKind = if report.size_unknown {
+                    .Unknown
+                } else {
+                    measurement_kind
+                }
+                deslop_model.CandidateOutcome {
+                    id: candidate.id.clone(),
+                    path: path.clone(),
+                    status: report.status,
+                    detail: report.detail,
+                    freed: report.freed,
+                    remaining: report.remaining,
+                    measurement: reported_measurement,
+                    reason_code: .Allowed,
+                    owner: candidate.owner.clone(),
+                }
+            },
+        }
+
+        if !journal.record_outcome_checked(home, platform, outcome, now_secs, mut record_error) {
+            journal_fatal = true
+            freed_size_unknown = true
+            errors.push("$path — cleanup outcome is unknown because the journal write failed")
+            let unknown_out = outcome
+            unknown_out.status = .Unknown
+            unknown_out.detail = "The action may have completed, but its journal result could not be written."
+            unknown_out.freed = 0u64
+            unknown_out.remaining = 0u64
+            outcomes.push(move unknown_out)
+            break
+        }
+
+        // Omit confirmed 0 B deletions (empty dirs or zeroed nested candidates) from user results.
+        if outcome.status == .Deleted && outcome.freed == 0u64 && outcome.measurement != .Unknown {
+            continue
+        }
+
+        match outcome.status {
+            .Deleted => {
+                if outcome.measurement == .Unknown {
+                    freed_size_unknown = true
+                }
+                deleted.push(outcome.path.clone())
+            },
+            .Recreated => {
+                if outcome.measurement == .Unknown {
+                    freed_size_unknown = true
+                }
+            },
+            .Completed => {
+                freed_size_unknown = true
+                completed.push(outcome.path.clone())
+            },
+            .Partial | .Error => {
+                if outcome.measurement == .Unknown {
+                    freed_size_unknown = true
+                }
+                errors.push("$path — ${outcome.detail}")
+            },
+            .Skipped | .Unknown => {},
+        }
+
+        let affected = outcome.status == .Deleted
+            || outcome.status == .Recreated
+            || outcome.status == .Partial
+            || outcome.status == .Completed
+        if affected {
+            if candidate.restore is .Some(hint) {
+                reinstall_map.insert(outcome.path.clone(), hint.clone())
+            }
+        }
+        outcomes.push(move outcome)
+    }
+
+    // Preserve preflight-blocked entries as `skipped` outcomes without double-counting `not_found`
+    // (`DESLOP-36`).
+    if !journal_fatal {
+        for admission in plan.preflight_blocked {
+            let skipped_path = admission.path.clone()
+            let remaining = if admission.reason_code == .NotFound { 0u64 } else { admission.size }
+            let measurement: deslop_model.MeasurementKind = if admission.size_known {
+                .ScanEstimate
+            } else {
+                .Unknown
+            }
+            let outcome = deslop_model.CandidateOutcome {
+                id: admission.id.clone(),
+                path: admission.path.clone(),
+                status: .Skipped,
+                detail: admission.detail.clone(),
+                freed: 0u64,
+                remaining,
+                measurement,
+                reason_code: admission.reason_code,
+                owner: admission.owner.clone(),
+            }
+            if !journal.record_outcome_checked(home, platform, outcome, now_secs, mut record_error) {
+                journal_fatal = true
+                let unknown_out = outcome
+                unknown_out.status = .Unknown
+                unknown_out.detail = "cleanup journal could not record this skipped action"
+                outcomes.push(move unknown_out)
+                break
+            }
+            if outcome.reason_code != .NotFound {
+                skipped.push(skipped_path)
+            }
+            outcomes.push(move outcome)
+        }
+    }
+
+    let freed: u64 = 0u64
+    for out in outcomes {
+        if out.status == .Deleted || out.status == .Partial || out.status == .Recreated {
+            freed = saturating_add_u64(freed, out.freed)
+        }
+    }
+
+    let free_space_after = free_space(home)
+    let delta = free_space_delta(free_space_before, free_space_after)
+    let space_held = match delta {
+        .Some(d) => {
+            if freed == 0u64 {
+                false
+            } else if d <= 0i64 {
+                true
+            } else {
+                let d_u64 = d.to_u64()
+                let lhs = if d_u64 > std.u64.MAX / 10u64 { std.u64.MAX } else { d_u64 * 10u64 }
+                let rhs = if freed > std.u64.MAX / 7u64 { std.u64.MAX } else { freed * 7u64 }
+                lhs < rhs
+            }
+        },
+        .None => false,
+    }
+    let (purgeable_bytes, local_snapshot_count): (Option<u64>, Option<u64>) = if space_held {
+        let purgeable: Option<u64> = match free_space_after {
+            .Some(after_bytes) => deslop_model.VolumeInfo.apfs_purgeable_bytes(home, after_bytes),
+            .None => .None,
+        }
+        let snaps = deslop_model.VolumeInfo.apfs_local_snapshot_count()
+        (purgeable, snaps)
+    } else {
+        (.None, .None)
+    }
+
+    let reinstall_keys: Vec<str> = []
+    for rk in reinstall_map.keys_view() {
+        reinstall_keys.push(rk.clone())
+    }
+    reinstall_keys.sort_by { a, b => a.cmp(b) }
+    let reinstall: Vec<deslop_model.ReinstallHint> = []
+    for rk in reinstall_keys {
+        if reinstall_map.get_cloned(rk) is .Some(instr) {
+            reinstall.push(deslop_model.ReinstallHint { owner: rk.clone(), instruction: instr })
+        }
+    }
+
+    let result = deslop_model.CleanResult {
+        run_id: .Some(journal.record.id.clone()),
+        record_error,
+        freed,
+        freed_size_unknown,
+        free_space_before,
+        free_space_after,
+        free_space_delta: delta,
+        purgeable_bytes,
+        local_snapshot_count,
+        outcomes,
+        deleted,
+        completed,
+        skipped,
+        errors,
+        reinstall,
+    }
+
+    if !journal_fatal {
+        match try journal.finish(home, platform, result, now_secs) {
+            .Ok(_) => {
+                // If earlier journaling degraded due to ENOSPC, space has now been reclaimed and
+                // the full record is durably persisted.
+                result.record_error = .None
+            },
+            .Err(err) => {
+                result.record_error = .Some(err.message())
+            },
+        }
+    }
+    result
+}
+
+/// Clock-backed convenience wrapper for `execute_clean_plan_at`.
+pub fn execute_clean_plan(
+    plan: CleanPlan,
+) -> deslop_model.CleanResult
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        std.sys.Clock,
+    }
+{
+    execute_clean_plan_at(plan, current_unix_secs())
+}
+
+/// Consumes `preflight_id` and runs full TOCTOU-safe cleanup at an explicit `now_secs` timestamp.
+pub fn execute_clean_at(
+    mut state: EngineState,
+    preflight_id: str,
+    confirm_yellow: bool,
+    now_secs: u64,
+) -> deslop_model.CleanResult
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe, deslop_model.VolumeInfo }
+    fails { EngineError }
+{
+    let plan = take_clean_plan(mut state, preflight_id, confirm_yellow)?
+    execute_clean_plan_at(plan, now_secs)
+}
+
+/// Clock-backed convenience wrapper for `execute_clean_at`.
+pub fn execute_clean(
+    mut state: EngineState,
+    preflight_id: str,
+    confirm_yellow: bool,
+) -> deslop_model.CleanResult
+    needs {
+        deslop_model.PlatformFs,
+        deslop_model.ProcessProbe,
+        deslop_model.VolumeInfo,
+        std.sys.Clock,
+    }
+    fails { EngineError }
+{
+    execute_clean_at(mut state, preflight_id, confirm_yellow, current_unix_secs())?
+}

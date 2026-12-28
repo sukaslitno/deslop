@@ -1,0 +1,1160 @@
+/// Display labels, noise filtering, tier/owner grouping, cleanup result summaries,
+/// initial selection, and pure Clean/Map screen-state reducers.
+///
+/// Exact parity port of `cleanup-display.ts`, `clean-result-summary.ts`,
+/// `initial-selection.ts`, `clean-screen-state.ts`, and `map-screen-state.ts`.
+namespace deslop_i18n
+
+// ---------------------------------------------------------------------------
+// Cleanup Display & Path Labels (`cleanup-display.ts`)
+// ---------------------------------------------------------------------------
+
+/// Minimum byte size for `review_dev` entries to avoid surfacing tiny noise items (10 MiB).
+pub const REVIEW_DEV_MIN_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+
+/// Resolved human-readable path label description.
+@derive(Eq, Show)
+pub struct ResolvedPathLabel {
+    pub key: Option<MsgKey>,
+    pub fallback: str,
+    pub owner: Option<str>,
+}
+
+/// Options controlling path label resolution.
+@derive(Eq, Show)
+pub struct DescribePathOptions {
+    pub owner: Option<str> = .None,
+    pub omit_owner: bool = false,
+}
+
+/// One item passed into `disambiguate_labels`.
+@derive(Eq, Show)
+pub struct LabelItem {
+    pub id: str,
+    pub label: str,
+    pub path: str,
+}
+
+/// Entries grouped by resolved owning application name.
+@derive(Eq, Show)
+pub struct AppEntryGroup {
+    pub owner: str,
+    pub entries: Vec<deslop_model.Entry>,
+    pub total: u64,
+}
+
+priv fn is_long_numeric_id(segment: str) -> bool {
+    if segment.len() < 10u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < segment.len() {
+        if !std.text.is_ascii_digit(segment.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Keeps the last two path segments, dropping long numeric account IDs (e.g. Google DriveFS).
+pub fn cache_leaf(path: str) -> str {
+    let parts = split_path_segments(path)
+    let len = parts.len()
+    if len == 0u64 {
+        return path.clone()
+    }
+    if len == 1u64 {
+        return parts[0u64].clone()
+    }
+    let parent = parts[len - 2u64].clone()
+    let leaf = parts[len - 1u64].clone()
+    if is_long_numeric_id(parent) {
+        return leaf
+    }
+    "${parent} / ${leaf}"
+}
+
+/// Formats a stable tier+category key (`"GREEN:appcache"`, `"RED:review_dev"`).
+pub fn tier_category_key(tier: deslop_model.Tier, category_id: str) -> str {
+    let prefix = match tier {
+        .Green => "GREEN",
+        .Yellow => "YELLOW",
+        .Red => "RED",
+    }
+    "${prefix}:${category_id}"
+}
+
+/// Returns `true` for 0-byte noise entries (when size is known) or tiny `<10 MiB` `review_dev` entries.
+pub fn is_noise_entry(category_id: str, entry: deslop_model.Entry) -> bool {
+    if entry.size_known && entry.size == 0u64 {
+        return true
+    }
+    if category_id == "review_dev" && entry.size_known && entry.size < REVIEW_DEV_MIN_BYTES {
+        return true
+    }
+    false
+}
+
+/// Drops noise entries, recomputes category totals, and omits categories that become empty.
+pub fn filter_noise_categories(
+    categories: [deslop_model.Category],
+) -> Vec<deslop_model.Category> {
+    let filtered: Vec<deslop_model.Category> = []
+    for cat in categories {
+        let kept: Vec<deslop_model.Entry> = []
+        let total: u64 = 0u64
+        for entry in cat.entries {
+            if !is_noise_entry(cat.id, entry) {
+                total += entry.size
+                kept.push(entry.clone())
+            }
+        }
+        if !kept.is_empty() {
+            filtered.push(deslop_model.Category {
+                id: cat.id.clone(),
+                title: cat.title.clone(),
+                tier: cat.tier,
+                note: cat.note.clone(),
+                manual: cat.manual.clone(),
+                entries: kept,
+                total,
+            })
+        }
+    }
+    filtered
+}
+
+/// Splits categories by per-entry effective tier, recomputes totals, and drops empty groups.
+pub fn split_categories_by_tier(
+    categories: [deslop_model.Category],
+    target_tier: deslop_model.Tier,
+) -> Vec<deslop_model.Category> {
+    let out: Vec<deslop_model.Category> = []
+    for cat in categories {
+        let kept: Vec<deslop_model.Entry> = []
+        let total: u64 = 0u64
+        for entry in cat.entries {
+            if entry_tier(entry, cat) == target_tier {
+                total += entry.size
+                kept.push(entry.clone())
+            }
+        }
+        if !kept.is_empty() {
+            out.push(deslop_model.Category {
+                id: cat.id.clone(),
+                title: cat.title.clone(),
+                tier: target_tier,
+                note: cat.note.clone(),
+                manual: cat.manual.clone(),
+                entries: kept,
+                total,
+            })
+        }
+    }
+    out
+}
+
+priv fn has_subpath(normalized: str, subpath: str) -> bool {
+    normalized == subpath
+        || normalized.starts_with("${subpath}/")
+        || normalized.ends_with("/${subpath}")
+        || normalized.contains("/${subpath}/")
+}
+
+priv fn has_suffix(normalized: str, suffix: str) -> bool {
+    normalized == suffix || normalized.ends_with("/${suffix}")
+}
+
+priv fn normalize_path_for_match(path: str) -> str {
+    let replaced = path.replace("\\", "/")
+    let end = replaced.len()
+    while end > 0u64 && replaced.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    std.text.lower(replaced[0u64..end].clone())
+}
+
+priv fn is_gpu_cache_segment(segment: str) -> bool {
+    segment == "gpucache"
+        || segment == "dawncache"
+        || segment == "dawngraphitecache"
+        || segment == "dawnwebgpucache"
+        || segment == "grshadercache"
+        || segment == "shadercache"
+}
+
+priv fn match_package_cache_owner(normalized: str) -> Option<str> {
+    if has_subpath(normalized, "go/pkg/mod/cache") { return .Some("Go") }
+    if has_subpath(normalized, "registry/cache") { return .Some("Cargo") }
+    if has_subpath(normalized, "registry/src") { return .Some("Cargo") }
+    if has_subpath(normalized, "registry/index") { return .Some("Cargo") }
+    if has_subpath(normalized, "git/db") { return .Some("Cargo") }
+    if has_subpath(normalized, "git/checkouts") { return .Some("Cargo") }
+    if has_subpath(normalized, "caches/build-cache-1") { return .Some("Gradle") }
+    if has_subpath(normalized, ".cache/uv") { return .Some("uv") }
+    if has_subpath(normalized, "library/caches/uv") { return .Some("uv") }
+    if has_subpath(normalized, ".npm/_cacache") { return .Some("npm") }
+    if has_subpath(normalized, "library/caches/pip") { return .Some("pip") }
+    if has_subpath(normalized, ".cache/pip") { return .Some("pip") }
+    if has_subpath(normalized, "library/caches/yarn") { return .Some("Yarn") }
+    if has_subpath(normalized, ".cache/yarn") { return .Some("Yarn") }
+    if has_subpath(normalized, "library/caches/homebrew") { return .Some("Homebrew") }
+    .None
+}
+
+priv fn plain_label(key: Option<MsgKey>, fallback: str, owner: Option<str>) -> ResolvedPathLabel {
+    ResolvedPathLabel { key, fallback: fallback.clone(), owner: owner.clone() }
+}
+
+priv fn owned_label(
+    base_key: MsgKey,
+    owned_key: MsgKey,
+    fallback: str,
+    clean_owner: Option<str>,
+    inferred_owner: Option<str>,
+    omit_owner: bool,
+) -> ResolvedPathLabel {
+    let resolved_owner: Option<str> = match clean_owner {
+        .Some(o) => .Some(o.clone()),
+        .None => inferred_owner.clone(),
+    }
+    if !omit_owner {
+        if resolved_owner is .Some(o) {
+            return ResolvedPathLabel {
+                key: .Some(owned_key),
+                fallback: fallback.clone(),
+                owner: .Some(o.clone()),
+            }
+        }
+    }
+    ResolvedPathLabel { key: .Some(base_key), fallback: fallback.clone(), owner: resolved_owner }
+}
+
+/// Maps a candidate path to a structured human-readable label key, owner, and fallback leaf.
+///
+/// Exact parity port of `describeEntryPath` in `app/src/lib/cleanup-display.ts`.
+pub fn describe_entry_path(path: str, options: DescribePathOptions) -> ResolvedPathLabel {
+    let normalized = normalize_path_for_match(path)
+    let segments = split_path_segments(normalized)
+    let last = if segments.is_empty() {
+        ""
+    } else {
+        segments[segments.len() - 1u64].clone()
+    }
+    let fallback = cache_leaf(path)
+    let resolved_owner_str = resolve_app_group_name(path, "", options.owner)
+    let clean_owner: Option<str> = if resolved_owner_str.is_empty() {
+        .None
+    } else {
+        .Some(resolved_owner_str)
+    }
+    let omit_owner = options.omit_owner
+
+    if has_subpath(normalized, "postbox/media")
+        || has_subpath(normalized, "telegram desktop/tdata/user_data/cache")
+        || has_subpath(normalized, "telegram desktop/tdata/user_data/media_cache")
+    {
+        return plain_label(.Some(.PathLabelMediaCache), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "service worker/cachestorage")
+        || has_subpath(normalized, "service worker/scriptcache")
+    {
+        return plain_label(.Some(.PathLabelServiceWorker), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "logs/diagnosticreports") {
+        return plain_label(.Some(.PathLabelCrashReports), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "crashpad/pending") || has_subpath(normalized, "crashpad/completed") {
+        return plain_label(.Some(.PathLabelCrashDumps), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "shared-pasteboard") {
+        return plain_label(.Some(.PathLabelSharedPasteboard), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "google/drivefs") && has_subpath(normalized, "content_cache") {
+        return plain_label(.Some(.PathLabelDriveContentCache), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "thumbnails_cache") {
+        return plain_label(.Some(.PathLabelThumbnailsCache), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "optguideondevicemodel")
+        || has_subpath(normalized, "optimization_guide_model_store")
+    {
+        return plain_label(.Some(.PathLabelOnDeviceModels), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "adobe/common")
+        && (has_subpath(normalized, "media cache") || has_subpath(normalized, "media cache files"))
+    {
+        return plain_label(.Some(.PathLabelAdobeMediaCache), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "steam/steamapps/shadercache")
+        || has_subpath(normalized, "steam/depotcache")
+    {
+        return plain_label(.Some(.PathLabelSteamShaders), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "spotify/persistentcache") {
+        return plain_label(.Some(.PathLabelSpotifyOffline), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "xcode/deriveddata") {
+        return plain_label(.Some(.PathLabelDerivedData), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "xcode/archives") {
+        return plain_label(.Some(.PathLabelXcodeArchives), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "xcode") && last.ends_with("devicesupport") {
+        return plain_label(.Some(.PathLabelDeviceSupport), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "coresimulator/devices")
+        || has_subpath(normalized, "previews/simulator devices")
+    {
+        return plain_label(.Some(.PathLabelSimulators), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "mobilesync/backup") {
+        return plain_label(.Some(.PathLabelIosBackups), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "ms-playwright") {
+        return plain_label(.Some(.PathLabelPlaywrightBrowsers), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "pnpm/store") {
+        return plain_label(.Some(.PathLabelPnpmStore), fallback, clean_owner)
+    }
+
+    if has_subpath(normalized, "docker.raw")
+        || has_suffix(normalized, ".orbstack/data/data.img")
+        || has_subpath(normalized, ".colima/_lima")
+        || has_subpath(normalized, "vm_bundles")
+    {
+        let inferred_vm: Option<str> = if has_subpath(normalized, "docker.raw") {
+            .Some("Docker")
+        } else if has_subpath(normalized, ".orbstack") {
+            .Some("OrbStack")
+        } else if has_subpath(normalized, ".colima") {
+            .Some("Colima")
+        } else if has_subpath(normalized, "claude/vm_bundles") {
+            .Some("Claude")
+        } else {
+            .None
+        }
+        return owned_label(
+            .PathLabelVmDisk,
+            .PathLabelVmDiskOwned,
+            fallback,
+            clean_owner,
+            inferred_vm,
+            omit_owner,
+        )
+    }
+
+    if has_subpath(normalized, ".android/avd") {
+        return plain_label(.Some(.PathLabelAndroidEmulator), fallback, clean_owner)
+    }
+
+    if last == "node_modules" {
+        return plain_label(.Some(.PathLabelNodeModules), fallback, clean_owner)
+    }
+
+    if last == ".next" {
+        return plain_label(.Some(.PathLabelNextBuild), fallback, clean_owner)
+    }
+
+    if last == "target" {
+        let is_system_cache = has_subpath(normalized, "library/caches")
+            || has_subpath(normalized, "library/containers")
+            || has_subpath(normalized, "library/group containers")
+            || has_subpath(normalized, "appdata")
+            || has_subpath(normalized, ".cache")
+        let explicit_rust_owner = match options.owner {
+            .Some(o) => o.trim() == "Project Rust build",
+            .None => false,
+        }
+        if explicit_rust_owner || !is_system_cache {
+            return plain_label(.Some(.PathLabelCargoTarget), fallback, clean_owner)
+        }
+    }
+
+    if last.ends_with(".shipit")
+        || last.ends_with("-updater")
+        || last == "org.sparkle-project.sparkle"
+        || last == "cachedextensionvsixs"
+        || has_subpath(normalized, "org.sparkle-project.sparkle")
+    {
+        return plain_label(.Some(.PathLabelUpdaterCache), fallback, clean_owner)
+    }
+
+    if has_suffix(normalized, "code cache")
+        || has_suffix(normalized, "code cache/js")
+        || has_suffix(normalized, "code cache/wasm")
+    {
+        return plain_label(.Some(.PathLabelCodeCache), fallback, clean_owner)
+    }
+
+    if is_gpu_cache_segment(last) {
+        return plain_label(.Some(.PathLabelGpuCache), fallback, clean_owner)
+    }
+
+    if last == "httpcache"
+        || has_suffix(normalized, "network/cache")
+        || has_suffix(normalized, "library/caches/com.apple.safari")
+    {
+        let inferred_http: Option<str> = if has_suffix(normalized, "library/caches/com.apple.safari") {
+            .Some("Safari")
+        } else {
+            .None
+        }
+        return owned_label(
+            .PathLabelHttpCache,
+            .PathLabelHttpCacheOwned,
+            fallback,
+            clean_owner,
+            inferred_http,
+            omit_owner,
+        )
+    }
+
+    if (has_subpath(normalized, "library/containers") && has_suffix(normalized, "data/library/caches"))
+        || (has_subpath(normalized, "library/group containers")
+            && has_suffix(normalized, "library/caches"))
+    {
+        return owned_label(
+            .PathLabelContainerCache,
+            .PathLabelContainerCacheOwned,
+            fallback,
+            clean_owner,
+            .None,
+            omit_owner,
+        )
+    }
+
+    if match_package_cache_owner(normalized) is .Some(inferred_pkg) {
+        return owned_label(
+            .PathLabelPackageCache,
+            .PathLabelPackageCacheOwned,
+            fallback,
+            clean_owner,
+            .Some(inferred_pkg),
+            omit_owner,
+        )
+    }
+
+    if has_subpath(normalized, ".rustup/tmp")
+        || has_subpath(normalized, ".rustup/downloads")
+        || has_subpath(normalized, "appstore/temp")
+        || last == "tmp"
+        || last == "temp"
+    {
+        return plain_label(.Some(.PathLabelTempDownloads), fallback, clean_owner)
+    }
+
+    if last == "logs" || has_subpath(normalized, "library/logs") {
+        return owned_label(
+            .PathLabelLogs,
+            .PathLabelLogsOwned,
+            fallback,
+            clean_owner,
+            .None,
+            omit_owner,
+        )
+    }
+
+    if last == "cache" || last == "caches" || last == "cache_data" {
+        return owned_label(
+            .PathLabelAppCache,
+            .PathLabelAppCacheOwned,
+            fallback,
+            clean_owner,
+            .None,
+            omit_owner,
+        )
+    }
+
+    // Direct child of `Library/Caches/<bundle-or-app>` (e.g. `company.thebrowser.dia`).
+    if clean_owner is .Some(_)
+        && segments.len() >= 3u64
+        && segments[segments.len() - 3u64] == "library"
+        && segments[segments.len() - 2u64] == "caches"
+    {
+        return owned_label(
+            .PathLabelAppCache,
+            .PathLabelAppCacheOwned,
+            fallback,
+            clean_owner,
+            .None,
+            omit_owner,
+        )
+    }
+
+    plain_label(.None, fallback, clean_owner)
+}
+
+/// Renders a human-readable localized label for a candidate path.
+pub fn format_entry_label(
+    path: str,
+    options: DescribePathOptions,
+    locale: deslop_model.SupportedLocale,
+) -> str {
+    let described = describe_entry_path(path, options)
+    let .Some(key) = described.key else {
+        return described.fallback
+    }
+    match described.owner {
+        .Some(owner) => format_msg_1(key, locale, "owner", owner),
+        .None => msg(key, locale),
+    }
+}
+
+/// Returns the owning project directory name for `node_modules`, `target`, or `.next` artifacts.
+pub fn project_folder_name(path: str) -> str {
+    let parts = split_path_segments(path)
+    if parts.len() >= 2u64 {
+        let last = std.text.lower(parts[parts.len() - 1u64])
+        if last == "node_modules" || last == "target" || last == ".next" {
+            return parts[parts.len() - 2u64].clone()
+        }
+    }
+    cache_leaf(path)
+}
+
+priv fn is_drive_segment(segment: str) -> bool {
+    segment.len() == 2u64
+        && std.text.is_ascii_alpha(segment.byte(0u64))
+        && segment.byte(1u64) == ':'
+}
+
+priv fn is_numeric_or_account_segment(segment: str) -> bool {
+    let lower = std.text.ascii_lower_str(segment)
+    let rest = if lower.starts_with("account-") {
+        lower[8u64..lower.len()].clone()
+    } else if lower.starts_with("account_") {
+        lower[8u64..lower.len()].clone()
+    } else if lower.starts_with("account") {
+        lower[7u64..lower.len()].clone()
+    } else {
+        lower
+    }
+    let digits = if rest.starts_with("-") {
+        rest[1u64..rest.len()].clone()
+    } else {
+        rest
+    }
+    if digits.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_hex_or_uuid_segment(segment: str) -> bool {
+    if segment.len() < 8u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < segment.len() {
+        let b = segment.byte(i)
+        if !std.text.is_ascii_hexdigit(b) && b != '-' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_generic_disambiguation_segment(lower: str) -> bool {
+    lower == "data"
+        || lower == "library"
+        || lower == "caches"
+        || lower == "cache"
+        || lower == "cache_data"
+        || lower == "postbox"
+        || lower == "media"
+        || lower == "users"
+        || lower == "appdata"
+        || lower == "roaming"
+        || lower == "local"
+        || lower == "application support"
+        || lower == "logs"
+        || lower == "tmp"
+        || lower == "temp"
+}
+
+priv fn is_clean_disambiguation_segment(segment: str) -> bool {
+    if segment.is_empty() || segment.len() > 24u64 {
+        return false
+    }
+    if is_drive_segment(segment) {
+        return false
+    }
+    if is_numeric_or_account_segment(segment) {
+        return false
+    }
+    if is_hex_or_uuid_segment(segment) {
+        return false
+    }
+    !is_generic_disambiguation_segment(std.text.lower(segment))
+}
+
+priv fn pick_unique_segments(candidates: [Option<str>]) -> Option<Vec<str>> {
+    let seen = Set.new<str>()
+    let resolved: Vec<str> = Vec.with_capacity<str>(candidates.len())
+    for candidate in candidates {
+        let .Some(seg) = candidate else {
+            return .None
+        }
+        let lowered = std.text.lower(seg)
+        if !seen.insert(move lowered) {
+            return .None
+        }
+        resolved.push(seg.clone())
+    }
+    .Some(resolved)
+}
+
+/// Disambiguates duplicate human-readable labels using clean distinguishing path segments,
+/// falling back to `#1`, `#2`, ... when only numeric/UUID segments differ.
+pub fn disambiguate_labels(items: [LabelItem]) -> Map<str, str> {
+    let groups: Vec<Vec<LabelItem>> = []
+    let group_idx = Map.new<str, u64>()
+    for item in items {
+        match group_idx.get_cloned(item.label) {
+            .Some(idx) => groups[idx].push(item.clone()),
+            .None => {
+                let idx = groups.len()
+                group_idx.insert(item.label.clone(), idx)
+                groups.push([item.clone()])
+            }
+        }
+    }
+
+    let result = Map.new<str, str>()
+    for group in groups {
+        if group.len() == 1u64 {
+            result.insert(group[0u64].id.clone(), group[0u64].label.clone())
+            continue
+        }
+
+        let sorted = group.clone()
+        sorted.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+        let parsed: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(sorted.len())
+        let min_len: u64 = std.u64.MAX
+        for item in sorted {
+            let parts = split_path_segments(item.path)
+            if parts.len() < min_len {
+                min_len = parts.len()
+            }
+            parsed.push(move parts)
+        }
+        if min_len == std.u64.MAX {
+            min_len = 0u64
+        }
+
+        let prefix_len: u64 = 0u64
+        while prefix_len < min_len {
+            let first = parsed[0u64][prefix_len]
+            let all_match = true
+            let k: u64 = 1u64
+            while k < parsed.len() {
+                if parsed[k][prefix_len] != first {
+                    all_match = false
+                    break
+                }
+                k += 1u64
+            }
+            if !all_match {
+                break
+            }
+            prefix_len += 1u64
+        }
+
+        let suffix_len: u64 = 0u64
+        while suffix_len < min_len - prefix_len {
+            let first_len = parsed[0u64].len()
+            let first = parsed[0u64][first_len - 1u64 - suffix_len]
+            let all_match = true
+            let k: u64 = 1u64
+            while k < parsed.len() {
+                let p_len = parsed[k].len()
+                if parsed[k][p_len - 1u64 - suffix_len] != first {
+                    all_match = false
+                    break
+                }
+                k += 1u64
+            }
+            if !all_match {
+                break
+            }
+            suffix_len += 1u64
+        }
+
+        let first_clean: Vec<Option<str>> = Vec.with_capacity<Option<str>>(parsed.len())
+        let last_clean: Vec<Option<str>> = Vec.with_capacity<Option<str>>(parsed.len())
+        for parts in parsed {
+            let end = parts.len() - suffix_len
+            let first_seg: Option<str> = .None
+            let last_seg: Option<str> = .None
+            let i = prefix_len
+            while i < end {
+                let seg = parts[i]
+                if is_clean_disambiguation_segment(seg) {
+                    if first_seg is .None {
+                        first_seg = .Some(seg.clone())
+                    }
+                    last_seg = .Some(seg.clone())
+                }
+                i += 1u64
+            }
+            first_clean.push(move first_seg)
+            last_clean.push(move last_seg)
+        }
+
+        let chosen: Option<Vec<str>> = match pick_unique_segments(first_clean) {
+            .Some(segs) => .Some(segs),
+            .None => pick_unique_segments(last_clean),
+        }
+
+        let i: u64 = 0u64
+        while i < sorted.len() {
+            let item = sorted[i]
+            let disambiguated = match chosen {
+                .Some(segs) => "${item.label} (${segs[i]})",
+                .None => "${item.label} #${i + 1u64}",
+            }
+            result.insert(item.id.clone(), move disambiguated)
+            i += 1u64
+        }
+    }
+    result
+}
+
+/// Groups entries by resolved owning application name, sorting largest groups first
+/// while keeping the generic fallback bucket last.
+pub fn group_entries_by_owner(
+    entries: [deslop_model.Entry],
+    locale: deslop_model.SupportedLocale,
+) -> Vec<AppEntryGroup> {
+    let fallback = msg(.OtherApplication, locale)
+    let groups: Vec<AppEntryGroup> = []
+    let group_idx = Map.new<str, u64>()
+    for entry in entries {
+        let owner_opt: Option<str> = if entry.owner.trim().is_empty() {
+            .None
+        } else {
+            .Some(entry.owner.clone())
+        }
+        let owner = resolve_app_group_name(entry.path, fallback, owner_opt)
+        match group_idx.get_cloned(owner) {
+            .Some(idx) => {
+                groups[idx].total += entry.size
+                groups[idx].entries.push(entry.clone())
+            }
+            .None => {
+                let idx = groups.len()
+                group_idx.insert(owner.clone(), idx)
+                groups.push(AppEntryGroup {
+                    owner,
+                    entries: [entry.clone()],
+                    total: entry.size,
+                })
+            }
+        }
+    }
+    groups.sort_by { a, b =>
+        let a_other = a.owner == fallback
+        let b_other = b.owner == fallback
+        if a_other && !b_other {
+            .Greater
+        } else if !a_other && b_other {
+            .Less
+        } else if a.total > b.total {
+            .Less
+        } else if a.total < b.total {
+            .Greater
+        } else {
+            std.text.cmp(std.text.lower(a.owner), std.text.lower(b.owner))
+        }
+    }
+    groups
+}
+
+/// Maps a known Deslop rule/category identifier to its localized title `MsgKey`.
+pub fn rule_title_key(rule_id: str) -> Option<MsgKey> {
+    if rule_id == "claude" { return .Some(.RuleClaude) }
+    if rule_id == "codex" { return .Some(.RuleCodex) }
+    if rule_id == "editors" { return .Some(.RuleEditors) }
+    if rule_id == "appcache" { return .Some(.RuleAppCache) }
+    if rule_id == "pkgcache" { return .Some(.RulePackageCache) }
+    if rule_id == "xcode" { return .Some(.RuleXcode) }
+    if rule_id == "huggingface" { return .Some(.RuleHuggingFace) }
+    if rule_id == "browsers" { return .Some(.RuleBrowsers) }
+    if rule_id == "devcaches" { return .Some(.RuleDevCaches) }
+    if rule_id == "maclogs" { return .Some(.RuleMacLogs) }
+    if rule_id == "review_models" { return .Some(.RuleReviewModels) }
+    if rule_id == "review_dev" { return .Some(.RuleReviewDev) }
+    .None
+}
+
+/// Maps a `CleanupCategoryId` to its localized storage breakdown label `MsgKey`.
+pub fn breakdown_category_key(cat: deslop_model.CleanupCategoryId) -> MsgKey {
+    match cat {
+        .AgentCaches => .AgentCaches,
+        .EditorCaches => .EditorCaches,
+        .ApplicationCaches => .ApplicationCaches,
+        .PackageCaches => .PackageCaches,
+        .DeveloperCaches => .DeveloperCaches,
+        .ModelCaches => .ModelCaches,
+        .ProjectArtifacts => .ProjectArtifacts,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clean Result Summary (`clean-result-summary.ts`)
+// ---------------------------------------------------------------------------
+
+/// Free-space gain below this share of removed data triggers the APFS space-held explanation.
+pub const SPACE_HELD_RATIO: f64 = 0.7
+
+/// High-level outcome title classification for a cleanup run.
+@derive(Copy, Eq, Hash, Show)
+pub enum CleanResultTitle {
+    Finished,
+    FinishedWithIssues,
+    NothingRemoved,
+}
+
+/// Maps a `CleanResultTitle` to its localized catalog `MsgKey`.
+pub fn clean_result_title_key(title: CleanResultTitle) -> MsgKey {
+    match title {
+        .Finished => .CleanupFinished,
+        .FinishedWithIssues => .CleanupFinishedWithIssues,
+        .NothingRemoved => .NothingRemoved,
+    }
+}
+
+/// Pure summary of a cleanup execution run (non-Copy: >64 bytes).
+@derive(Eq, Show)
+pub struct CleanResultSummary {
+    pub removed_bytes: u64,
+    pub removed_unknown: bool,
+    pub removed_is_estimate: bool,
+    pub free_space_delta: Option<i64>,
+    pub space_held: bool,
+    pub succeeded: u64,
+    pub deleted: u64,
+    pub completed: u64,
+    pub partial: u64,
+    pub recreated: u64,
+    pub skipped: u64,
+    pub already_removed: u64,
+    pub blocked_skipped: u64,
+    pub blocked_bytes: u64,
+    pub failed: u64,
+    pub has_issues: bool,
+    pub title: CleanResultTitle,
+}
+
+/// Returns `true` for clean completion statuses (`Deleted` and `Completed`).
+pub fn is_successful_outcome(status: deslop_model.CandidateOutcomeStatus) -> bool {
+    status == .Deleted || status == .Completed
+}
+
+priv fn is_effect_outcome(status: deslop_model.CandidateOutcomeStatus) -> bool {
+    status == .Deleted || status == .Completed || status == .Partial || status == .Recreated
+}
+
+/// Summarizes a `deslop_model.CleanResult` without double-counting `NotFound` paths as blocked.
+pub fn summarize_clean_result(result: deslop_model.CleanResult) -> CleanResultSummary {
+    let counted = !result.outcomes.is_empty()
+    let deleted: u64 = 0u64
+    let completed: u64 = 0u64
+    let partial: u64 = 0u64
+    let recreated: u64 = 0u64
+    let skipped: u64 = 0u64
+    let already_removed: u64 = 0u64
+    let blocked_bytes: u64 = 0u64
+    let failed: u64 = 0u64
+    let removed_is_estimate = false
+
+    if counted {
+        for outcome in result.outcomes {
+            match outcome.status {
+                .Deleted => deleted += 1u64,
+                .Completed => completed += 1u64,
+                .Partial => partial += 1u64,
+                .Recreated => recreated += 1u64,
+                .Skipped => {
+                    skipped += 1u64
+                    if is_already_removed_code(outcome.reason_code) {
+                        already_removed += 1u64
+                    } else {
+                        blocked_bytes += outcome.remaining
+                    }
+                }
+                .Error => failed += 1u64,
+                .Unknown => failed += 1u64,
+            }
+            if is_effect_outcome(outcome.status) && outcome.measurement == .ScanEstimate {
+                removed_is_estimate = true
+            }
+        }
+    } else {
+        deleted = result.deleted.len()
+        completed = result.completed.len()
+        skipped = result.skipped.len()
+        failed = result.errors.len()
+    }
+
+    let succeeded = deleted + completed
+    let blocked_skipped = skipped - already_removed
+    let removed_bytes = result.freed
+    let free_space_delta = result.free_space_delta
+    let space_held = match free_space_delta {
+        .Some(delta) if removed_bytes > 0u64 => {
+            delta.to_f64() < removed_bytes.to_f64() * SPACE_HELD_RATIO
+        }
+        _ => false,
+    }
+    let has_record_error = match result.record_error {
+        .Some(err) => !err.is_empty(),
+        .None => false,
+    }
+    let has_issues = blocked_skipped > 0u64
+        || failed > 0u64
+        || partial > 0u64
+        || recreated > 0u64
+        || has_record_error
+    let title: CleanResultTitle = if has_issues {
+        .FinishedWithIssues
+    } else if succeeded > 0u64 {
+        .Finished
+    } else {
+        .NothingRemoved
+    }
+
+    CleanResultSummary {
+        removed_bytes,
+        removed_unknown: result.freed_size_unknown || completed > 0u64,
+        removed_is_estimate,
+        free_space_delta,
+        space_held,
+        succeeded,
+        deleted,
+        completed,
+        partial,
+        recreated,
+        skipped,
+        already_removed,
+        blocked_skipped,
+        blocked_bytes,
+        failed,
+        has_issues,
+        title,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Initial Selection (`initial-selection.ts`)
+// ---------------------------------------------------------------------------
+
+/// Resolves an optional entry-level tier override against its parent category tier.
+pub fn resolve_entry_tier(
+    entry_override: Option<deslop_model.Tier>,
+    category_tier: deslop_model.Tier,
+) -> deslop_model.Tier {
+    entry_override ?? category_tier
+}
+
+/// Returns the effective safety tier of an entry within its category.
+/// Entries inside a `RED` (manual-only) category are always treated as `RED`.
+pub fn entry_tier(
+    entry: deslop_model.Entry,
+    category: deslop_model.Category,
+) -> deslop_model.Tier {
+    if category.tier == .Red {
+        .Red
+    } else {
+        entry.tier
+    }
+}
+
+/// Computes initial selected candidate IDs for a list of categories:
+/// - `Automatic` selects `GREEN` entries only (`YELLOW` and `RED` are never preselected).
+/// - `Manual` selects nothing.
+pub fn initial_selection_for_categories(
+    categories: [deslop_model.Category],
+    mode: deslop_model.SafeCandidateSelection,
+) -> Set<str> {
+    let selected = Set.new<str>()
+    if mode != .Automatic {
+        return selected
+    }
+    for cat in categories {
+        for entry in cat.entries {
+            if entry_tier(entry, cat) == .Green {
+                selected.insert(entry.id.clone())
+            }
+        }
+    }
+    selected
+}
+
+/// Computes initial selected candidate IDs for a completed `ScanSnapshot`.
+pub fn compute_initial_selection(
+    snapshot: deslop_model.ScanSnapshot,
+    mode: deslop_model.SafeCandidateSelection,
+) -> Set<str> {
+    initial_selection_for_categories(snapshot.categories, mode)
+}
+
+/// Returns every entry the user is permitted to select (everything except `RED`).
+pub fn selectable_entries(categories: [deslop_model.Category]) -> Vec<deslop_model.Entry> {
+    let out: Vec<deslop_model.Entry> = []
+    for cat in categories {
+        for entry in cat.entries {
+            if entry_tier(entry, cat) != .Red {
+                out.push(entry.clone())
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Clean Screen State (`clean-screen-state.ts`)
+// ---------------------------------------------------------------------------
+
+/// Semantic label of the single active scan CTA on the Clean screen.
+@derive(Copy, Eq, Hash, Show)
+pub enum ScanCtaLabel {
+    ScanMyMac,
+    Retry,
+    ScanAgain,
+    Rescan,
+    CancelScan,
+}
+
+/// Maps a `ScanCtaLabel` to its localized `MsgKey`.
+pub fn scan_cta_label_key(label: ScanCtaLabel) -> MsgKey {
+    match label {
+        .ScanMyMac => .ScanMyMac,
+        .Retry => .Retry,
+        .ScanAgain => .ScanAgain,
+        .Rescan => .Rescan,
+        .CancelScan => .CancelScan,
+    }
+}
+
+/// Placement and label of the Clean screen's single scan CTA.
+@derive(Copy, Eq, Hash, Show)
+pub enum ScanCta {
+    None,
+    Header { pub label: ScanCtaLabel },
+    Center { pub label: ScanCtaLabel },
+    Progress { pub label: ScanCtaLabel },
+}
+
+/// Inputs to `clean_screen_state`.
+@derive(Copy, Eq, Show)
+pub struct CleanScreenInput {
+    pub initializing: bool = false,
+    pub scanning: bool = false,
+    pub scanned_once: bool = false,
+    pub result_count: u64 = 0u64,
+    pub has_initial_scan_error: bool = false,
+}
+
+/// Pure Clean-screen CTA placement reducer (`scanCtaFor`).
+pub fn clean_screen_state(input: CleanScreenInput) -> ScanCta {
+    if input.initializing {
+        return .None
+    }
+    if input.scanning {
+        if input.scanned_once && input.result_count > 0u64 {
+            return .Header { label: .CancelScan }
+        }
+        return .Progress { label: .CancelScan }
+    }
+    if !input.scanned_once {
+        if input.has_initial_scan_error {
+            return .Center { label: .Retry }
+        }
+        return .Center { label: .ScanMyMac }
+    }
+    if input.result_count == 0u64 {
+        return .Center { label: .ScanAgain }
+    }
+    .Header { label: .Rescan }
+}
+
+// ---------------------------------------------------------------------------
+// Map Screen State (`map-screen-state.ts`)
+// ---------------------------------------------------------------------------
+
+/// Primary empty-state action on the Disk Map screen.
+@derive(Copy, Eq, Hash, Show)
+pub enum MapPrimaryAction {
+    ViewMap,
+}
+
+/// Maps a `MapPrimaryAction` to its localized `MsgKey`.
+pub fn map_primary_action_key(action: MapPrimaryAction) -> MsgKey {
+    match action {
+        .ViewMap => .ViewDiskMap,
+    }
+}
+
+/// Inputs to `map_screen_state`.
+@derive(Copy, Eq, Show)
+pub struct MapScreenInput {
+    pub has_snapshot: bool = false,
+    pub scanning: bool = false,
+}
+
+/// Pure Disk Map visibility model: entering Disk Map never initiates a scan by itself.
+@derive(Copy, Eq, Show)
+pub struct MapScreenState {
+    pub primary_action: Option<MapPrimaryAction>,
+    pub shows_folder_scan: bool,
+    pub retains_snapshot: bool,
+    pub shows_progress: bool,
+}
+
+/// Pure Disk Map visibility state reducer (`mapScreenState`).
+pub fn map_screen_state(input: MapScreenInput) -> MapScreenState {
+    if !input.has_snapshot {
+        MapScreenState {
+            primary_action: if input.scanning { .None } else { .Some(.ViewMap) },
+            shows_folder_scan: false,
+            retains_snapshot: false,
+            shows_progress: input.scanning,
+        }
+    } else {
+        MapScreenState {
+            primary_action: .None,
+            shows_folder_scan: false,
+            retains_snapshot: true,
+            shows_progress: input.scanning,
+        }
+    }
+}

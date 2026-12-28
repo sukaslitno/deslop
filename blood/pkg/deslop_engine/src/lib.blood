@@ -1,0 +1,705 @@
+/// Pure cleanup engine for Deslop (`DESLOP-56`): scanning (exact caches, native tools, project
+/// artifacts), safety probes (process, SingletonLock, SQLite), two-phase Preflight -> Recheck ->
+/// TOCTOU-safe Clean, crash-safe RunJournal, exclusions, and preferences.
+///
+/// Zero FFI / `unsafe` in production: all host interactions go strictly through
+/// `deslop_model.{PlatformFs, ProcessProbe, VolumeInfo, DesktopBridge}`.
+///
+/// Module layout (all in `namespace deslop_engine`):
+/// - `lib.blood`: error types, internal snapshot/preflight state, bounded eviction, path/volume helpers
+/// - `probes.blood`: owner process matcher, SingletonLock liveness, SQLite family/lsof probe, ProbeCache
+/// - `scanner.blood`: default roots, staged scan, native tools, project artifacts, deduped measurement
+/// - `admission.blood`: candidate validation, admission verdicts, preflight creation & recheck
+/// - `clean.blood`: single-use plan consumption, TOCTOU-safe deletion, removal classification, execution
+/// - `storage.blood`: exclusions, crash-safe RunJournal, run history, preferences & map-folder guard
+namespace deslop_engine
+
+/// Maximum filesystem entries walked while sizing a single candidate before marking partial.
+pub const MAX_SAFE_SIZE_ENTRIES: u64 = 1_000_000u64
+
+/// Maximum number of scan snapshots retained in memory (pinned snapshots are never evicted).
+pub const MAX_RETAINED_SNAPSHOTS: u64 = 4u64
+
+/// Maximum number of active preflights retained in memory.
+pub const MAX_RETAINED_PREFLIGHTS: u64 = 8u64
+
+/// Wall-clock timeout for lightweight probes (`ps`, `git`, tool `--version` / scope checks).
+pub const EXTERNAL_PROBE_TIMEOUT_MS: u64 = 3_000u64
+
+/// Wall-clock timeout for chunked `lsof` SQLite open-file checks.
+pub const SQLITE_PROBE_TIMEOUT_MS: u64 = 8_000u64
+
+/// Wall-clock timeout for native package-manager prune commands (`pnpm`, `uv`).
+pub const NATIVE_TOOL_TIMEOUT_MS: u64 = 120_000u64
+
+/// Bounded JSON file read limit (16 MiB) for local settings, exclusions, and run records.
+pub const MAX_STORAGE_JSON_BYTES: u64 = 16_777_216u64
+
+/// Bounded manifest read limit (1 MiB) for `package.json` inspection.
+pub const MAX_MANIFEST_BYTES: u64 = 1_048_576u64
+
+/// Typed error returned by `deslop_engine` operations.
+@derive(Eq, Show)
+pub enum EngineError {
+    Cancelled { pub message: str },
+    InvalidInput { pub message: str },
+    NotFound { pub message: str },
+    StateConflict { pub message: str },
+    ExclusionsCorrupt { pub message: str },
+    YellowConfirmationRequired { pub message: str },
+    Storage { pub message: str, pub is_no_space: bool },
+    ToolFailed { pub message: str },
+    SafetyViolation { pub message: str },
+}
+
+/// Extracts the human-readable message from an `EngineError`.
+pub fn EngineError.message(err: EngineError) -> str {
+    match err {
+        .Cancelled { message } => message.clone(),
+        .InvalidInput { message } => message.clone(),
+        .NotFound { message } => message.clone(),
+        .StateConflict { message } => message.clone(),
+        .ExclusionsCorrupt { message } => message.clone(),
+        .YellowConfirmationRequired { message } => message.clone(),
+        .Storage { message, .. } => message.clone(),
+        .ToolFailed { message } => message.clone(),
+        .SafetyViolation { message } => message.clone(),
+    }
+}
+
+/// Supported native package-manager prune operations (1:1 with Rust `NativeToolKind`).
+@derive(Copy, Eq, Hash, Show)
+pub enum NativeToolKind {
+    PnpmStorePrune,
+    UvCachePrune,
+}
+
+/// CLI executable name for `kind`.
+pub fn NativeToolKind.program(kind: NativeToolKind) -> str {
+    match kind {
+        .PnpmStorePrune => "pnpm",
+        .UvCachePrune => "uv",
+    }
+}
+
+/// Arguments that print the managed cache/store directory for `kind`.
+pub fn NativeToolKind.scope_args(kind: NativeToolKind) -> Vec<str> {
+    match kind {
+        .PnpmStorePrune => ["store", "path"],
+        .UvCachePrune => ["cache", "dir"],
+    }
+}
+
+/// Arguments that execute the tool's own prune operation for `kind`.
+pub fn NativeToolKind.execute_args(kind: NativeToolKind) -> Vec<str> {
+    match kind {
+        .PnpmStorePrune => ["store", "prune"],
+        .UvCachePrune => ["cache", "prune"],
+    }
+}
+
+/// Human-readable command label for `kind`.
+pub fn NativeToolKind.label(kind: NativeToolKind) -> str {
+    match kind {
+        .PnpmStorePrune => "pnpm store prune",
+        .UvCachePrune => "uv cache prune",
+    }
+}
+
+/// Owning tool name for `kind` (matches process-probe owner table).
+pub fn NativeToolKind.owner(kind: NativeToolKind) -> str {
+    match kind {
+        .PnpmStorePrune => "pnpm",
+        .UvCachePrune => "uv",
+    }
+}
+
+/// Pinned executable and cache-scope snapshot captured during scan for a native tool candidate.
+@derive(Eq, Show)
+pub struct NativeToolSnapshot {
+    pub kind: NativeToolKind,
+    /// Original discovered path (preserved on spawn so multi-call shims keep their `argv[0]`).
+    pub invocation: str,
+    /// Canonical target binary path pinned to `executable_identity`.
+    pub executable: str,
+    pub executable_identity: deslop_model.FileIdentity,
+    pub scope: str,
+    pub scope_identity: deslop_model.FileIdentity,
+    pub version: str,
+}
+
+/// Confirmed project build-artifact kinds (1:1 with Rust `ProjectArtifactKind`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ProjectArtifactKind {
+    NodeModules,
+    CargoTarget,
+    NextBuild,
+}
+
+/// Exact directory name of a project artifact.
+pub fn ProjectArtifactKind.directory(kind: ProjectArtifactKind) -> str {
+    match kind {
+        .NodeModules => "node_modules",
+        .CargoTarget => "target",
+        .NextBuild => ".next",
+    }
+}
+
+/// Owning build-tool group used by process safety probes.
+pub fn ProjectArtifactKind.owner(kind: ProjectArtifactKind) -> str {
+    match kind {
+        .NodeModules | .NextBuild => "Project Node build",
+        .CargoTarget => "Project Rust build",
+    }
+}
+
+/// Rebuild instruction shown after removing the artifact.
+pub fn ProjectArtifactKind.restore(kind: ProjectArtifactKind) -> str {
+    match kind {
+        .NodeModules => "Run your package install command in this project.",
+        .CargoTarget => "Run cargo build in this project.",
+        .NextBuild => "Run the project's Next.js build command.",
+    }
+}
+
+/// Internal candidate pinned at scan time with its `FileIdentity` and policy metadata.
+@derive(Eq, Show)
+pub struct CandidateInternal {
+    pub id: str,
+    pub snapshot_id: str,
+    pub rule_id: str,
+    pub owner: str,
+    pub tier: deslop_model.Tier,
+    pub action: deslop_rules.ActionMethod,
+    pub required_probe: deslop_rules.ProbeRequirement,
+    pub native_tool: Option<NativeToolSnapshot> = .None,
+    pub project_root: Option<str> = .None,
+    pub project_git_root: Option<str> = .None,
+    pub project_artifact: Option<ProjectArtifactKind> = .None,
+    pub canonical_path: str,
+    pub identity: deslop_model.FileIdentity,
+    pub size: u64 = 0u64,
+    pub size_known: bool = false,
+    pub size_approximate: bool = false,
+    pub reason: str,
+    pub scope: str,
+    pub restore: Option<str> = .None,
+    pub policy_fingerprint: str,
+}
+
+/// Converts an internal pinned candidate to its wire/UI `deslop_model.Entry`.
+pub fn CandidateInternal.to_entry(candidate: CandidateInternal) -> deslop_model.Entry {
+    deslop_model.Entry {
+        id: candidate.id.clone(),
+        path: candidate.canonical_path.clone(),
+        owner: candidate.owner.clone(),
+        tier: candidate.tier,
+        size: candidate.size,
+        size_known: candidate.size_known,
+        size_approximate: candidate.size_approximate,
+        reason: candidate.reason.clone(),
+        scope: candidate.scope.clone(),
+        restore: candidate.restore.clone(),
+    }
+}
+
+/// Internal scan snapshot retained by `EngineState`.
+@derive(Eq, Show)
+pub struct SnapshotInternal {
+    pub candidates: Map<str, CandidateInternal>,
+    pub seq: u64,
+}
+
+/// Internal single-use preflight record retained by `EngineState`.
+@derive(Eq, Show)
+pub struct PreflightInternal {
+    pub snapshot_id: str,
+    pub requested_candidate_ids: Vec<str>,
+    pub candidate_ids: Vec<str>,
+    pub blocked_entries: Vec<deslop_model.Admission>,
+    pub exclusion_revision: u64,
+    pub seq: u64,
+}
+
+/// Progress update emitted during staged cleanup scans.
+@derive(Eq, Show)
+pub struct ScanProgress {
+    pub stage: deslop_model.ScanStage,
+    pub completed_rules: u64,
+    pub total_rules: u64,
+    pub completed_items: u64,
+    pub total_items: u64,
+    pub current_label: Option<str> = .None,
+    pub message: str,
+}
+
+/// Classified validation failure mapped directly to `AdmissionReasonCode`.
+@derive(Eq, Show)
+pub struct ValidationError {
+    pub code: deslop_model.AdmissionReasonCode,
+    pub detail: str,
+}
+
+/// Stateful cleanup engine holding bounded snapshots, single-use preflights, and exclusions.
+pub struct EngineState {
+    pub home: str,
+    pub platform: deslop_model.PlatformKind,
+    pub env: deslop_rules.RuleEnv,
+    pub local_hostname: Option<str>,
+    pub snapshots: Map<str, SnapshotInternal>,
+    pub preflights: Map<str, PreflightInternal>,
+    pub exclusions: deslop_model.ExclusionsDocument,
+    /// Non-empty when an existing `cleanup-exclusions.json` could not be read or parsed;
+    /// preflight, cleanup, and exclusion writes fail closed until resolved.
+    pub exclusions_error: Option<str>,
+    pub counter: u64,
+    pub seq_counter: u64,
+}
+
+/// Constructs an `EngineState` with an empty `RuleEnv`, querying the active platform from
+/// `DesktopBridge` and loading persisted exclusions from `home`.
+pub fn EngineState.new(home: str) -> EngineState
+    needs { deslop_model.PlatformFs, deslop_model.DesktopBridge }
+{
+    let platform = deslop_model.DesktopBridge.platform()
+    EngineState.with_env_and_platform(home, deslop_rules.RuleEnv.empty(), platform)
+}
+
+/// Constructs an `EngineState` with an explicit `RuleEnv`, canonicalizing env paths against
+/// `home` and loading persisted exclusions.
+pub fn EngineState.with_env(home: str, env: deslop_rules.RuleEnv) -> EngineState
+    needs { deslop_model.PlatformFs, deslop_model.DesktopBridge }
+{
+    let platform = deslop_model.DesktopBridge.platform()
+    EngineState.with_env_and_platform(home, env, platform)
+}
+
+/// Constructs an `EngineState` for an explicit `platform` without querying `DesktopBridge`.
+pub fn EngineState.with_env_and_platform(
+    home: str,
+    env: deslop_rules.RuleEnv,
+    platform: deslop_model.PlatformKind,
+) -> EngineState needs { deslop_model.PlatformFs } {
+    let canonical_home = try { deslop_model.PlatformFs.canonicalize(home)? } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => deslop_rules.path_normalize(home, platform),
+    }
+    let norm_home = deslop_rules.path_normalize(canonical_home, platform)
+    let canonical_env = env.canonicalize(norm_home, platform)
+    let (exclusions, exclusions_error): (deslop_model.ExclusionsDocument, Option<str>) =
+        match try load_exclusions(norm_home, platform) {
+            .Ok(doc) => (doc, .None),
+            .Err(err) => (
+                deslop_model.ExclusionsDocument {
+                    schema_version: deslop_model.EXCLUSIONS_SCHEMA_VERSION,
+                    revision: 0u64,
+                    entries: [],
+                },
+                .Some(err.message()),
+            ),
+        }
+    EngineState {
+        home: norm_home,
+        platform,
+        env: canonical_env,
+        local_hostname: .None,
+        snapshots: Map.new(),
+        preflights: Map.new(),
+        exclusions,
+        exclusions_error,
+        counter: 1u64,
+        seq_counter: 1u64,
+    }
+}
+
+/// Configures the local hostname used to validate Chromium `SingletonLock` symlinks.
+pub fn EngineState.set_local_hostname(mut state: EngineState, host: Option<str>) {
+    state.local_hostname = host.clone()
+}
+
+/// Generates the next sequential `<kind>-<n>` identifier inside `state`.
+pub fn EngineState.next_id(mut state: EngineState, kind: str) -> str {
+    let n = state.counter
+    state.counter += 1u64
+    "$kind-$n"
+}
+
+/// Generates the next monotonic sequence number for LRU eviction ordering.
+pub fn EngineState.next_seq(mut state: EngineState) -> u64 {
+    let s = state.seq_counter
+    state.seq_counter += 1u64
+    s
+}
+
+/// Evicts oldest preflights beyond `MAX_RETAINED_PREFLIGHTS` and oldest unpinned snapshots
+/// beyond `MAX_RETAINED_SNAPSHOTS`. Snapshots referenced by any open preflight are never evicted.
+pub fn EngineState.evict_stale(mut state: EngineState) {
+    while state.preflights.len() > MAX_RETAINED_PREFLIGHTS {
+        let oldest_key: Option<str> = .None
+        let oldest_seq: u64 = std.u64.MAX
+        for k in state.preflights.keys_view() {
+            if state.preflights.get_view(k) is .Some(pf) {
+                if pf.seq < oldest_seq {
+                    oldest_seq = pf.seq
+                    oldest_key = .Some(k.clone())
+                }
+            }
+        }
+        match oldest_key {
+            .Some(key) => {
+                let _ = state.preflights.remove(key)
+            },
+            .None => break,
+        }
+    }
+
+    let pinned: Set<str> = Set.new()
+    for k in state.preflights.keys_view() {
+        if state.preflights.get_view(k) is .Some(pf) {
+            let _ = pinned.insert(pf.snapshot_id.clone())
+        }
+    }
+
+    while state.snapshots.len() > MAX_RETAINED_SNAPSHOTS {
+        let oldest_key: Option<str> = .None
+        let oldest_seq: u64 = std.u64.MAX
+        for k in state.snapshots.keys_view() {
+            if pinned.contains(k) {
+                continue
+            }
+            if state.snapshots.get_view(k) is .Some(snap) {
+                if snap.seq < oldest_seq {
+                    oldest_seq = snap.seq
+                    oldest_key = .Some(k.clone())
+                }
+            }
+        }
+        match oldest_key {
+            .Some(key) => {
+                let _ = state.snapshots.remove(key)
+            },
+            .None => break,
+        }
+    }
+}
+
+/// Returns current wall-clock Unix timestamp in seconds (`0` if clock is before epoch).
+pub fn current_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1_000_000_000i64).to_u64()
+    }
+}
+
+/// Saturating unsigned subtraction `a - b` (clamped at `0`).
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Saturating unsigned addition `a + b` (clamped at `std.u64.MAX`).
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Formats a `deslop_model.FsError` into concise diagnostic text.
+pub fn fs_error_detail(err: deslop_model.FsError) -> str {
+    match err {
+        .NotFound { .. } => "Path no longer exists",
+        .PermissionDenied { .. } => "permission denied",
+        .IsSymlink { .. } => "symlink",
+        .NotEmpty { .. } => "directory not empty",
+        .StorageFull { .. } => "no space left on device",
+        .InvalidPath { detail, .. } => detail.clone(),
+        .Io { detail, .. } => detail.clone(),
+    }
+}
+
+/// Maps a `deslop_model.FsError` to a classified `ValidationError` (ensuring `NotFound` always
+/// carries the clean user-facing `"Path no longer exists"` detail).
+pub fn fs_validation_error(stage: str, err: deslop_model.FsError) -> ValidationError {
+    match err {
+        .NotFound { .. } => ValidationError {
+            code: .NotFound,
+            detail: "Path no longer exists",
+        },
+        .PermissionDenied { .. } => ValidationError {
+            code: .PermissionDenied,
+            detail: "$stage: permission denied",
+        },
+        .IsSymlink { .. } => ValidationError {
+            code: .ProjectLimitOrSymlink,
+            detail: "symlink",
+        },
+        .NotEmpty { .. } => ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "$stage: directory not empty",
+        },
+        .StorageFull { .. } => ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "$stage: no space left on device",
+        },
+        .InvalidPath { detail, .. } => ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "$stage: $detail",
+        },
+        .Io { detail, .. } => ValidationError {
+            code: .IdentityOrScopeChanged,
+            detail: "$stage: $detail",
+        },
+    }
+}
+
+/// Symlink-safe metadata lookup: rejects symlinks at both the input path and its canonical target,
+/// returning `(canonical_path, FileStat)`.
+pub fn safe_metadata_typed(
+    path: str,
+    platform: deslop_model.PlatformKind,
+) -> (str, deslop_model.FileStat)
+    needs { deslop_model.PlatformFs }
+    fails { ValidationError }
+{
+    let link = try { deslop_model.PlatformFs.lstat(path)? } catch {
+        err => fail fs_validation_error("metadata failed", err),
+    }
+    if link.kind == .Symlink {
+        fail ValidationError { code: .ProjectLimitOrSymlink, detail: "symlink" }
+    }
+    let canonical_raw = try { deslop_model.PlatformFs.canonicalize(path)? } catch {
+        err => fail fs_validation_error("canonicalize failed", err),
+    }
+    let canonical = deslop_rules.path_normalize(canonical_raw, platform)
+    let meta = try { deslop_model.PlatformFs.lstat(canonical)? } catch {
+        err => fail fs_validation_error("canonical metadata failed", err),
+    }
+    if meta.kind == .Symlink {
+        fail ValidationError { code: .ProjectLimitOrSymlink, detail: "symlink" }
+    }
+    (canonical, meta)
+}
+
+/// Convenience wrapper over `safe_metadata_typed` returning `EngineError`.
+pub fn safe_metadata(
+    path: str,
+    platform: deslop_model.PlatformKind,
+) -> (str, deslop_model.FileStat)
+    needs { deslop_model.PlatformFs }
+    fails { EngineError }
+{
+    try { safe_metadata_typed(path, platform)? } catch {
+        ValidationError { code, detail } => {
+            match code {
+                .NotFound => fail .NotFound { message: detail },
+                .ProjectLimitOrSymlink | .PermissionDenied | .IdentityOrScopeChanged => {
+                    fail .SafetyViolation { message: detail }
+                },
+                _ => fail .SafetyViolation { message: detail },
+            }
+        },
+    }
+}
+
+/// Expands `~` and `~/...` prefixes relative to `home`, or joins relative paths onto `home`.
+pub fn expand_under_home(
+    input: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> str {
+    let trimmed = input.trim()
+    if trimmed == "~" {
+        return deslop_rules.path_normalize(home, platform)
+    }
+    if trimmed.starts_with("~/") {
+        let rest: view str = trimmed[2u64..trimmed.len()]
+        return deslop_rules.path_join(home, rest.to_owned(), platform)
+    }
+    let flavor = deslop_rules.path_flavor(platform)
+    if std.path.is_abs_in(flavor, trimmed) {
+        deslop_rules.path_normalize(trimmed, platform)
+    } else {
+        deslop_rules.path_join(home, trimmed, platform)
+    }
+}
+
+/// Strips `prefix` from `path` on an exact component boundary, returning the relative remainder.
+pub fn strip_path_prefix(
+    path: str,
+    prefix: str,
+    platform: deslop_model.PlatformKind,
+) -> Option<str> {
+    let p = deslop_rules.path_normalize(path, platform)
+    let d = deslop_rules.path_normalize(prefix, platform)
+    if p.is_empty() || d.is_empty() || !deslop_rules.path_starts_with_for(p, d, platform) {
+        return .None
+    }
+    if p == d {
+        return .Some("")
+    }
+    if d == "/" {
+        if p.len() > 1u64 && p.byte(0u64) == '/' {
+            let rel: view str = p[1u64..p.len()]
+            return .Some(rel.to_owned())
+        }
+        return .None
+    }
+    if p.len() > d.len() + 1u64 {
+        let sep = p.byte(d.len())
+        if sep == '/' || (platform is .Windows && sep == '\\') {
+            let rel: view str = p[(d.len() + 1u64)..p.len()]
+            return .Some(rel.to_owned())
+        }
+    }
+    .None
+}
+
+/// Returns the parent directory of `path`, or `.None` for root/single-component paths.
+pub fn path_parent(path: str, platform: deslop_model.PlatformKind) -> Option<str> {
+    let norm = deslop_rules.path_normalize(path, platform)
+    if norm.is_empty() || norm == "/" || norm == "." {
+        return .None
+    }
+    let flavor = deslop_rules.path_flavor(platform)
+    try { .Some(std.path.parent_in(flavor, norm)?) } catch {
+        NotFound => .None,
+    }
+}
+
+/// Canonicalizes requested project roots, keeping only non-protected directories under `home`
+/// and removing nested roots already covered by an ancestor root.
+pub fn canonical_roots(
+    roots: [str],
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> (Vec<str>, Vec<str>) needs { deslop_model.PlatformFs } {
+    let seen: Set<str> = Set.new()
+    let all: Vec<str> = []
+    let skipped: Vec<str> = []
+    for root in roots {
+        let expanded = expand_under_home(root, home, platform)
+        let resolved: Option<(str, deslop_model.FileStat)> = try {
+            let canonical_raw = deslop_model.PlatformFs.canonicalize(expanded)?
+            let canonical = deslop_rules.path_normalize(canonical_raw, platform)
+            let meta = deslop_model.PlatformFs.lstat(canonical)?
+            .Some((canonical, meta))
+        } catch {
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.PermissionDenied { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => .None,
+        }
+        match resolved {
+            .Some((canonical, meta)) => {
+                if meta.kind == .Dir
+                    && deslop_rules.path_starts_with_for(canonical, home, platform)
+                    && !deslop_rules.is_protected(canonical, platform)
+                {
+                    if seen.insert(canonical.clone()) {
+                        all.push(move canonical)
+                    }
+                } else {
+                    skipped.push("$root: outside HOME, protected, or not a directory")
+                }
+            },
+            .None => {
+                skipped.push("$root: unavailable or cannot be canonicalized")
+            },
+        }
+    }
+    all.sort_by { a, b => a.cmp(b) }
+    let deduped: Vec<str> = []
+    for candidate in all {
+        let covered = for other in all {
+            if other != candidate && deslop_rules.path_starts_with_for(candidate, other, platform) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            deduped.push(candidate.clone())
+        }
+    }
+    (deduped, skipped)
+}
+
+/// Reads a bounded regular file via `open_nofollow`, returning its raw bytes.
+pub fn read_bounded_file(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { deslop_model.PlatformFs } fails { deslop_model.FsError } {
+    let fh = deslop_model.PlatformFs.open_nofollow(path)?
+    defer deslop_model.PlatformFs.close_handle_quiet(move fh)
+    let stat = deslop_model.PlatformFs.fstat_handle(fh)?
+    if stat.kind != .File {
+        fail .InvalidPath { path: path.clone(), detail: "not a regular file" }
+    }
+    if stat.logical_bytes > max_bytes {
+        fail .InvalidPath { path: path.clone(), detail: "file exceeds bounded read limit" }
+    }
+    deslop_model.PlatformFs.read_handle(fh, max_bytes)?
+}
+
+/// Queries volume statistics for `path`, falling back to `VolumeStats.unknown()` on failure.
+pub fn volume_stats(path: str) -> deslop_model.VolumeStats needs { deslop_model.VolumeInfo } {
+    try { deslop_model.VolumeInfo.statvfs(path)? } catch {
+        deslop_model.VolumeError.NotFound { .. }
+        | deslop_model.VolumeError.Unavailable { .. } => deslop_model.VolumeStats.unknown(),
+    }
+}
+
+/// Returns available free bytes on the volume holding `path`, or `.None` when unmeasurable.
+pub fn free_space(path: str) -> Option<u64> needs { deslop_model.VolumeInfo } {
+    let stats = volume_stats(path)
+    if stats.id == "unknown" {
+        .None
+    } else {
+        .Some(stats.free)
+    }
+}
+
+/// Computes signed `after - before` volume free-space delta with overflow protection.
+pub fn free_space_delta(before: Option<u64>, after: Option<u64>) -> Option<i64> {
+    let .Some(b) = before else { return .None }
+    let .Some(a) = after else { return .None }
+    let max_i64 = std.i64.MAX.to_u64()
+    if b > max_i64 || a > max_i64 {
+        return .None
+    }
+    .Some(a.to_i64() - b.to_i64())
+}
+
+/// Queries `DiskInfo` including macOS APFS purgeable capacity and local Time Machine snapshot count.
+pub fn disk_info(home: str) -> deslop_model.DiskInfo needs { deslop_model.VolumeInfo } {
+    let stats = volume_stats(home)
+    let purgeable_bytes: Option<u64> = if stats.id != "unknown" {
+        deslop_model.VolumeInfo.apfs_purgeable_bytes(home, stats.free)
+    } else {
+        .None
+    }
+    let local_snapshot_count = deslop_model.VolumeInfo.apfs_local_snapshot_count()
+    deslop_model.DiskInfo {
+        total: stats.total,
+        free: stats.free,
+        purgeable_bytes,
+        local_snapshot_count,
+    }
+}
+
+/// Appends `value` to `items` if not already present.
+pub fn push_unique_str(mut items: Vec<str>, value: str) {
+    for existing in items {
+        if existing == value {
+            return
+        }
+    }
+    items.push(value.clone())
+}

@@ -1,0 +1,512 @@
+/// Pure (`caps: []`) squarified treemap layout geometry and zero-allocation hit-testing.
+///
+/// Faithfully ports `app/src/lib/treemap-layout.ts` (`squarify` and `layoutTreemap` with Figma
+/// gutters) while hardening floating-point arithmetic against `NaN`/`Inf`, overflow, drift over
+/// 1000+ tiles, and ultra-narrow strips.
+namespace deslop_map
+
+/// Minimal input item for pure treemap layout without requiring a full `MapNode`.
+@derive(Eq, Show)
+pub struct TreemapItem {
+    pub id: str,
+    pub size: u64,
+}
+
+/// Compact index-based layout rectangle returned by `squarify_sizes` / `squarify_f64` (56 bytes,
+/// `Copy`-safe without triggering `large_copy_struct`).
+@derive(Copy, Eq, Show)
+pub struct LayoutBox {
+    pub index: u64,
+    pub size: u64,
+    pub share: f64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Rich treemap tile layout carrying display metadata from `MapNode` or `TreemapItem`.
+@derive(Eq, Show)
+pub struct TreemapRect {
+    pub index: u64,
+    pub id: str,
+    pub name: str,
+    pub path: str,
+    pub size: u64,
+    pub share: f64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub is_dir: bool,
+    pub is_aggregate: bool,
+    pub aggregate_count: Option<u64> = .None,
+    pub cleanup_rule_id: Option<str> = .None,
+}
+
+@derive(Copy, Show)
+priv struct WeightedItem {
+    orig_index: u64,
+    size_u64: u64,
+    weight: f64,
+    share: f64,
+    area: f64,
+}
+
+/// Computes squarified treemap rectangles from raw `u64` byte sizes inside `[0..width] x [0..height]`.
+/// Output is sorted deterministically descending by size (tie-broken by original input index).
+pub fn squarify_sizes(sizes: [u64], width: f64, height: f64) -> Vec<LayoutBox> {
+    if !valid_viewport(width, height) || sizes.len == 0u64 {
+        return []
+    }
+    let valued: Vec<WeightedItem> = []
+    let total: f64 = 0.0
+    for i in 0u64..sizes.len {
+        let sz = sizes[i]
+        if sz > 0u64 {
+            let wf = sz.to_f64()
+            total += wf
+            valued.push(WeightedItem {
+                orig_index: i,
+                size_u64: sz,
+                weight: wf,
+                share: 0.0,
+                area: 0.0,
+            })
+        }
+    }
+    squarify_weighted(mut valued, total, width, height)
+}
+
+/// Computes squarified treemap rectangles from `f64` weights (filtering out `<= 0`, `NaN`, and
+/// `Inf`), matching `app/src/lib/treemap-layout.ts`'s `squarify` semantics.
+pub fn squarify_f64(sizes: [f64], width: f64, height: f64) -> Vec<LayoutBox> {
+    if !valid_viewport(width, height) || sizes.len == 0u64 {
+        return []
+    }
+    let valued: Vec<WeightedItem> = []
+    let total: f64 = 0.0
+    for i in 0u64..sizes.len {
+        let wf = sizes[i]
+        if std.f64.is_finite(wf) && wf > 0.0 {
+            total += wf
+            let u = if wf >= std.u64.MAX.to_f64() { std.u64.MAX } else { wf.to_u64() }
+            valued.push(WeightedItem {
+                orig_index: i,
+                size_u64: u,
+                weight: wf,
+                share: 0.0,
+                area: 0.0,
+            })
+        }
+    }
+    squarify_weighted(mut valued, total, width, height)
+}
+
+/// Applies a uniform gutter (`gap`) to `squarify_sizes` without changing the underlying tiling,
+/// dropping tiles whose post-gutter width or height becomes `<= 0` (`layoutTreemap` parity).
+pub fn layout_treemap_sizes(
+    sizes: [u64],
+    width: f64,
+    height: f64,
+    gap: f64,
+) -> Vec<LayoutBox> {
+    if !valid_viewport(width, height) || sizes.len == 0u64 {
+        return []
+    }
+    let g = sanitize_gap(gap)
+    let raw = squarify_sizes(sizes, width + g, height + g)
+    apply_gap_boxes(move raw, width, height, g)
+}
+
+/// Applies a uniform gutter (`gap`) to `squarify_f64`, matching `layoutTreemap` in TypeScript.
+pub fn layout_treemap_f64(
+    sizes: [f64],
+    width: f64,
+    height: f64,
+    gap: f64,
+) -> Vec<LayoutBox> {
+    if !valid_viewport(width, height) || sizes.len == 0u64 {
+        return []
+    }
+    let g = sanitize_gap(gap)
+    let raw = squarify_f64(sizes, width + g, height + g)
+    apply_gap_boxes(move raw, width, height, g)
+}
+
+/// Lays out `TreemapItem` entries without gutters inside `[0..width] x [0..height]`.
+pub fn squarify_items(items: [TreemapItem], width: f64, height: f64) -> Vec<TreemapRect> {
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(items.len)
+    for i in 0u64..items.len {
+        sizes.push(items[i].size)
+    }
+    let boxes = squarify_sizes(sizes.view_of(), width, height)
+    boxes_to_item_rects(boxes, items)
+}
+
+/// Lays out `TreemapItem` entries with a uniform gutter `gap` inside `[0..width] x [0..height]`.
+pub fn layout_treemap_items(
+    items: [TreemapItem],
+    width: f64,
+    height: f64,
+    gap: f64,
+) -> Vec<TreemapRect> {
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(items.len)
+    for i in 0u64..items.len {
+        sizes.push(items[i].size)
+    }
+    let boxes = layout_treemap_sizes(sizes.view_of(), width, height, gap)
+    boxes_to_item_rects(boxes, items)
+}
+
+/// Lays out `deslop_model.MapNode` children without gutters inside `[0..width] x [0..height]`.
+pub fn squarify_nodes(
+    nodes: [deslop_model.MapNode],
+    width: f64,
+    height: f64,
+) -> Vec<TreemapRect> {
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(nodes.len)
+    for i in 0u64..nodes.len {
+        sizes.push(nodes[i].size)
+    }
+    let boxes = squarify_sizes(sizes.view_of(), width, height)
+    boxes_to_node_rects(boxes, nodes)
+}
+
+/// Lays out `deslop_model.MapNode` children with a uniform Figma gutter `gap`.
+pub fn layout_treemap_nodes(
+    nodes: [deslop_model.MapNode],
+    width: f64,
+    height: f64,
+    gap: f64,
+) -> Vec<TreemapRect> {
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(nodes.len)
+    for i in 0u64..nodes.len {
+        sizes.push(nodes[i].size)
+    }
+    let boxes = layout_treemap_sizes(sizes.view_of(), width, height, gap)
+    boxes_to_node_rects(boxes, nodes)
+}
+
+/// Zero-allocation hit-test returning the index in `rects` containing `(px, py)`, if any.
+@budget(max_heap_allocs: 0)
+pub fn hit_test_treemap(rects: [TreemapRect], px: f64, py: f64) -> Option<u64> {
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) {
+        return .None
+    }
+    for i in 0u64..rects.len {
+        let r = rects[i]
+        if px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Zero-allocation hit-test over compact `LayoutBox` slices.
+@budget(max_heap_allocs: 0)
+pub fn hit_test_boxes(boxes: [LayoutBox], px: f64, py: f64) -> Option<u64> {
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) {
+        return .None
+    }
+    for i in 0u64..boxes.len {
+        let r = boxes[i]
+        if px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn valid_viewport(width: f64, height: f64) -> bool {
+    std.f64.is_finite(width)
+        && std.f64.is_finite(height)
+        && width > 0.0
+        && height > 0.0
+        && std.f64.is_finite(width * height)
+}
+
+priv fn sanitize_gap(gap: f64) -> f64 {
+    if !std.f64.is_finite(gap) || gap <= 0.0 { 0.0 } else { gap }
+}
+
+priv fn cmp_weighted_desc(a: WeightedItem, b: WeightedItem) -> Ordering {
+    if a.weight > b.weight {
+        .Less
+    } else if a.weight < b.weight {
+        .Greater
+    } else if a.size_u64 > b.size_u64 {
+        .Less
+    } else if a.size_u64 < b.size_u64 {
+        .Greater
+    } else {
+        a.orig_index.cmp(b.orig_index)
+    }
+}
+
+priv fn worst_aspect(row_sum: f64, row_max: f64, row_min: f64, side: f64) -> f64 {
+    if side <= 0.0 || row_sum <= 0.0 || row_min <= 0.0 || row_max <= 0.0 {
+        return std.f64.INFINITY
+    }
+    // Scale-invariant form of max((side^2 * max) / sum^2, sum^2 / (side^2 * min)) that avoids
+    // spurious overflow/underflow for very large or very narrow viewports.
+    let s_over_sum = side / row_sum
+    let sum_over_s = row_sum / side
+    let t1 = s_over_sum * s_over_sum * row_max
+    let t2 = (sum_over_s * sum_over_s) / row_min
+    let res = std.f64.max(t1, t2)
+    if std.f64.is_finite(res) { res } else { std.f64.INFINITY }
+}
+
+priv fn flush_row(
+    items: [WeightedItem],
+    row_start: u64,
+    row_end: u64,
+    row_area: f64,
+    total_w: f64,
+    total_h: f64,
+    mut x: f64,
+    mut y: f64,
+    mut out: Vec<LayoutBox>,
+) {
+    if row_start >= row_end {
+        return
+    }
+    let rem_w = std.f64.max(0.0, total_w - x)
+    let rem_h = std.f64.max(0.0, total_h - y)
+    if rem_w <= 0.0 || rem_h <= 0.0 || row_area <= 0.0 {
+        let cx = std.f64.min(std.f64.max(0.0, x), total_w)
+        let cy = std.f64.min(std.f64.max(0.0, y), total_h)
+        for i in row_start..row_end {
+            let item = items[i]
+            out.push(LayoutBox {
+                index: item.orig_index,
+                size: item.size_u64,
+                share: item.share,
+                x: cx,
+                y: cy,
+                w: 0.0,
+                h: 0.0,
+            })
+        }
+        return
+    }
+    if rem_w >= rem_h {
+        let raw_col = row_area / rem_h
+        let col_w = if std.f64.is_finite(raw_col) && raw_col > 0.0 {
+            std.f64.min(rem_w, raw_col)
+        } else {
+            0.0
+        }
+        let offset = y
+        for i in row_start..row_end {
+            let item = items[i]
+            let raw_h = if col_w > 0.0 { item.area / col_w } else { 0.0 }
+            let avail_h = std.f64.max(0.0, total_h - offset)
+            let tile_h = if std.f64.is_finite(raw_h) && raw_h > 0.0 {
+                std.f64.min(avail_h, raw_h)
+            } else {
+                0.0
+            }
+            out.push(LayoutBox {
+                index: item.orig_index,
+                size: item.size_u64,
+                share: item.share,
+                x,
+                y: offset,
+                w: col_w,
+                h: tile_h,
+            })
+            offset = std.f64.min(total_h, offset + tile_h)
+        }
+        x = std.f64.min(total_w, x + col_w)
+    } else {
+        let raw_row_h = row_area / rem_w
+        let row_h = if std.f64.is_finite(raw_row_h) && raw_row_h > 0.0 {
+            std.f64.min(rem_h, raw_row_h)
+        } else {
+            0.0
+        }
+        let offset = x
+        for i in row_start..row_end {
+            let item = items[i]
+            let raw_w = if row_h > 0.0 { item.area / row_h } else { 0.0 }
+            let avail_w = std.f64.max(0.0, total_w - offset)
+            let tile_w = if std.f64.is_finite(raw_w) && raw_w > 0.0 {
+                std.f64.min(avail_w, raw_w)
+            } else {
+                0.0
+            }
+            out.push(LayoutBox {
+                index: item.orig_index,
+                size: item.size_u64,
+                share: item.share,
+                x: offset,
+                y,
+                w: tile_w,
+                h: row_h,
+            })
+            offset = std.f64.min(total_w, offset + tile_w)
+        }
+        y = std.f64.min(total_h, y + row_h)
+    }
+}
+
+priv fn squarify_weighted(
+    mut valued: Vec<WeightedItem>,
+    total: f64,
+    width: f64,
+    height: f64,
+) -> Vec<LayoutBox> {
+    if valued.is_empty() || !std.f64.is_finite(total) || total <= 0.0 {
+        return []
+    }
+    valued.sort_by { a, b => cmp_weighted_desc(a, b) }
+
+    let total_area = width * height
+    let prepared: Vec<WeightedItem> = Vec.with_capacity<WeightedItem>(valued.len())
+    for i in 0u64..valued.len() {
+        let it = valued[i]
+        let share = it.weight / total
+        let area = share * total_area
+        prepared.push(WeightedItem {
+            orig_index: it.orig_index,
+            size_u64: it.size_u64,
+            weight: it.weight,
+            share,
+            area,
+        })
+    }
+
+    let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(prepared.len())
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let row_start: u64 = 0u64
+    let row_sum: f64 = 0.0
+    let row_max: f64 = 0.0
+    let row_min: f64 = std.f64.INFINITY
+
+    let view_items = prepared.view_of()
+    for i in 0u64..prepared.len() {
+        let item = view_items[i]
+        if i == row_start {
+            row_sum = item.area
+            row_max = item.area
+            row_min = item.area
+            continue
+        }
+        let rem_w = std.f64.max(0.0, width - x)
+        let rem_h = std.f64.max(0.0, height - y)
+        let side = std.f64.min(rem_w, rem_h)
+        let next_sum = row_sum + item.area
+        let next_max = std.f64.max(row_max, item.area)
+        let next_min = std.f64.min(row_min, item.area)
+        if worst_aspect(row_sum, row_max, row_min, side)
+            >= worst_aspect(next_sum, next_max, next_min, side)
+        {
+            row_sum = next_sum
+            row_max = next_max
+            row_min = next_min
+        } else {
+            flush_row(view_items, row_start, i, row_sum, width, height, mut x, mut y, mut out)
+            row_start = i
+            row_sum = item.area
+            row_max = item.area
+            row_min = item.area
+        }
+    }
+    if row_start < prepared.len() {
+        flush_row(
+            view_items,
+            row_start,
+            prepared.len(),
+            row_sum,
+            width,
+            height,
+            mut x,
+            mut y,
+            mut out,
+        )
+    }
+    out
+}
+
+priv fn apply_gap_boxes(
+    move raw: Vec<LayoutBox>,
+    width: f64,
+    height: f64,
+    gap: f64,
+) -> Vec<LayoutBox> {
+    let eff_gap = if gap <= 0.0 { 0.0 } else { gap }
+    let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(raw.len())
+    for i in 0u64..raw.len() {
+        let r = raw[i]
+        let clamped_w = std.f64.min(std.f64.max(0.0, width - r.x), std.f64.max(0.0, r.w - eff_gap))
+        let clamped_h = std.f64.min(std.f64.max(0.0, height - r.y), std.f64.max(0.0, r.h - eff_gap))
+        if clamped_w > 0.0 && clamped_h > 0.0 {
+            out.push(LayoutBox {
+                index: r.index,
+                size: r.size,
+                share: r.share,
+                x: r.x,
+                y: r.y,
+                w: clamped_w,
+                h: clamped_h,
+            })
+        }
+    }
+    out
+}
+
+priv fn boxes_to_item_rects(boxes: Vec<LayoutBox>, items: [TreemapItem]) -> Vec<TreemapRect> {
+    let out: Vec<TreemapRect> = Vec.with_capacity<TreemapRect>(boxes.len())
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        let item = items[b.index]
+        out.push(TreemapRect {
+            index: b.index,
+            id: item.id.clone(),
+            name: item.id.clone(),
+            path: "",
+            size: item.size,
+            share: b.share,
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            is_dir: false,
+            is_aggregate: false,
+            aggregate_count: .None,
+            cleanup_rule_id: .None,
+        })
+    }
+    out
+}
+
+priv fn boxes_to_node_rects(
+    boxes: Vec<LayoutBox>,
+    nodes: [deslop_model.MapNode],
+) -> Vec<TreemapRect> {
+    let out: Vec<TreemapRect> = Vec.with_capacity<TreemapRect>(boxes.len())
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        let node = nodes[b.index]
+        out.push(TreemapRect {
+            index: b.index,
+            id: node.id.clone(),
+            name: node.name.clone(),
+            path: node.path.clone(),
+            size: node.size,
+            share: b.share,
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            is_dir: node.is_dir,
+            is_aggregate: node.is_aggregate,
+            aggregate_count: node.aggregate_count,
+            cleanup_rule_id: node.cleanup_rule_id.clone(),
+        })
+    }
+    out
+}

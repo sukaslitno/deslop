@@ -1,0 +1,502 @@
+/// `map-snapshot.json` persistence, bounded symlink-safe loading, live node revalidation,
+/// aggregate normalization (`map-snapshot.ts` parity), and safe `reveal_in_finder` path
+/// resolution.
+namespace deslop_map
+
+/// Returns the macOS/POSIX cache file path (`~/Library/Application Support/Deslop/map-snapshot.json`).
+pub fn map_cache_path(home: str) -> str {
+    map_cache_path_for(home, .Macos)
+}
+
+/// Returns the platform-specific `map-snapshot.json` cache path under `home`.
+pub fn map_cache_path_for(home: str, platform: deslop_model.PlatformKind) -> str {
+    match platform {
+        .Windows => deslop_rules.path_join(home, r"AppData\Roaming\Deslop\map-snapshot.json", .Windows),
+        .Macos | .Linux => deslop_rules.path_join(
+            home,
+            "Library/Application Support/Deslop/map-snapshot.json",
+            platform,
+        ),
+    }
+}
+
+/// Persists `snapshot` atomically via `PlatformFs.write_atomic_fsync` into `map-snapshot.json`
+/// wrapped in `CachedMapSnapshot { schema_version: MAP_CACHE_SCHEMA_VERSION, root_path, snapshot }`.
+pub fn save_cached_map_snapshot(
+    home: str,
+    root: str,
+    snapshot: deslop_model.MapSnapshot,
+    platform: deslop_model.PlatformKind,
+) needs { deslop_model.PlatformFs } fails { MapError } {
+    let cache_path = map_cache_path_for(home, platform)
+    let canonical_opt: Option<str> = (try deslop_model.PlatformFs.canonicalize(root)).ok()
+    let normalized_root = if canonical_opt is .Some(canon) {
+        canon
+    } else {
+        deslop_rules.path_normalize(root, platform)
+    }
+    let cached = deslop_model.CachedMapSnapshot {
+        schema_version: deslop_model.MAP_CACHE_SCHEMA_VERSION,
+        root_path: normalized_root,
+        snapshot: snapshot.clone(),
+    }
+    let encoded = std.json.encode<deslop_model.CachedMapSnapshot>(cached)
+    let payload = std.bytes.of_str(encoded)
+    try {
+        deslop_model.PlatformFs.write_atomic_fsync(cache_path, payload.view_of())?
+    } catch {
+        err => fail .Fs { error: err },
+    }
+}
+
+/// Returns whether `node` represents a synthetic aggregate bucket (never revealable in Finder).
+pub fn is_aggregate_node(node: deslop_model.MapNode) -> bool {
+    node.is_aggregate || (node.id.starts_with(AGGREGATE_ID_PREFIX) && !node.can_reveal)
+}
+
+/// Parses `N` from a backend aggregate label such as `"… 12 smaller items"`.
+pub fn aggregate_item_count(name: str) -> Option<u64> {
+    let marker = " smaller items"
+    let pos = match try name.find(marker) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    if pos == 0u64 {
+        return .None
+    }
+    let end = pos
+    while end > 0u64 && name.byte(end - 1u64) == 32u8 {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && std.text.is_ascii_digit(name.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if start == end {
+        return .None
+    }
+    let digits: view str = name[start..end]
+    let parsed: Option<u64> = try std.num.parse_u64(digits.to_owned())
+    parsed
+}
+
+/// Normalizes a `MapNode` tree so every legacy id-less aggregate node receives a unique synthetic
+/// `aggregate:<parent>/<index>` ID and `can_reveal` stays `false` (1:1 parity with
+/// `app/src/lib/map-snapshot.ts`).
+pub fn normalize_map_tree(move root: deslop_model.MapNode) -> deslop_model.MapNode {
+    normalize_map_node_inner(move root, "root", 0u64)
+}
+
+priv fn normalize_map_node_inner(
+    move node: deslop_model.MapNode,
+    parent_id: str,
+    index: u64,
+) -> deslop_model.MapNode {
+    let aggregate = node.is_aggregate || node.id.is_empty()
+    let id = if node.id.is_empty() {
+        "$AGGREGATE_ID_PREFIX$parent_id/$index"
+    } else {
+        node.id.clone()
+    }
+    let raw_children = std.mem.take(mut node.children)
+    let out_children: Vec<deslop_model.MapNode> =
+        Vec.with_capacity<deslop_model.MapNode>(raw_children.len())
+    for child_idx in 0u64..raw_children.len() {
+        let child = std.mem.replace(mut raw_children[child_idx], empty_cache_placeholder())
+        out_children.push(normalize_map_node_inner(move child, id, child_idx))
+    }
+    let can_reveal = if aggregate { false } else { node.can_reveal }
+    let agg_count = if aggregate && node.aggregate_count is .None {
+        aggregate_item_count(node.name)
+    } else {
+        node.aggregate_count
+    }
+    deslop_model.MapNode {
+        id: move id,
+        name: node.name,
+        path: node.path,
+        size: node.size,
+        is_dir: node.is_dir,
+        can_reveal,
+        is_aggregate: aggregate,
+        aggregate_count: agg_count,
+        cleanup_rule_id: if aggregate { .None } else { node.cleanup_rule_id },
+        children: move out_children,
+    }
+}
+
+/// Revalidates a cached `MapNode` tree against live disk state via `PlatformFs.lstat` and
+/// `safe_metadata` (iterative post-order):
+/// - prunes non-aggregate children that no longer exist (`FsError.NotFound`) and subtracts their
+///   pruned byte sizes from ancestor directory totals
+/// - preserves aggregate nodes untouched with `can_reveal = false`
+/// - disables `can_reveal` (and omits from `nodes`) when a node became a symlink, changed kind
+///   (file <-> dir), escaped `expected_root`, or cannot be verified
+/// - populates `nodes` with fresh live `(canonical_path, FileIdentity)` records for every valid
+///   revealable node
+///
+/// Returns `true` if `root_node` itself still exists as a valid directory under `expected_root`.
+pub fn revalidate_cached_map_node(
+    mut root_node: deslop_model.MapNode,
+    expected_root: str,
+    mut nodes: Map<str, MapNodeRecord>,
+    platform: deslop_model.PlatformKind,
+) -> bool needs { deslop_model.PlatformFs } {
+    let norm_root = deslop_rules.path_normalize(expected_root, platform)
+    let initial = std.mem.replace(mut root_node, empty_cache_placeholder())
+    let normalized = normalize_map_tree(move initial)
+
+    let stack: Vec<RevalidateFrame> = []
+    stack.push(make_revalidate_frame(move normalized, true))
+
+    loop {
+        let top_idx = stack.len() - 1u64
+        let next_child: Option<deslop_model.MapNode> =
+            if stack[top_idx].pending_idx < stack[top_idx].pending.len() {
+                let ci = stack[top_idx].pending_idx
+                stack[top_idx].pending_idx = ci + 1u64
+                .Some(std.mem.replace(mut stack[top_idx].pending[ci], empty_cache_placeholder()))
+            } else {
+                .None
+            }
+        match next_child {
+            .Some(child) => {
+                stack.push(make_revalidate_frame(move child, false))
+                continue
+            }
+            .None => {}
+        }
+
+        let .Ok(frame) = try stack.pop() else {
+            return false
+        }
+        let node = move frame.node
+        node.children = move frame.kept_children
+        node.size = std.u64.saturating_sub(node.size, frame.pruned_bytes)
+
+        let pruned_self: bool = false
+        let pruned_self_bytes: u64 = 0u64
+
+        if node.is_aggregate {
+            node.can_reveal = false
+            node.cleanup_rule_id = .None
+        } else {
+            let live = inspect_cached_node(node, norm_root, platform)
+            match live {
+                .Missing => {
+                    pruned_self = true
+                    pruned_self_bytes = node.size
+                    node.can_reveal = false
+                }
+                .Unrevealable => {
+                    node.can_reveal = false
+                }
+                .Valid { canonical_path, identity } => {
+                    if !node.id.is_empty() && !nodes.contains(node.id) {
+                        nodes.insert(
+                            node.id.clone(),
+                            MapNodeRecord { canonical_path: move canonical_path, identity },
+                        )
+                        node.can_reveal = true
+                    } else {
+                        node.can_reveal = false
+                    }
+                }
+            }
+        }
+
+        if frame.is_root {
+            root_node = move node
+            return !pruned_self && root_node.can_reveal
+        }
+
+        let parent_idx = stack.len() - 1u64
+        if pruned_self {
+            stack[parent_idx].pruned_bytes =
+                std.u64.saturating_add(stack[parent_idx].pruned_bytes, pruned_self_bytes)
+        } else {
+            stack[parent_idx].pruned_bytes =
+                std.u64.saturating_add(stack[parent_idx].pruned_bytes, frame.pruned_bytes)
+            stack[parent_idx].kept_children.push(move node)
+        }
+    }
+}
+
+priv enum RevalidateVerdict {
+    Missing,
+    Unrevealable,
+    Valid { canonical_path: str, identity: deslop_model.FileIdentity },
+}
+
+priv fn inspect_cached_node(
+    node: deslop_model.MapNode,
+    expected_root: str,
+    platform: deslop_model.PlatformKind,
+) -> RevalidateVerdict needs { deslop_model.PlatformFs } {
+    if node.path.is_empty() {
+        return .Missing
+    }
+    let link = match try deslop_model.PlatformFs.lstat(node.path) {
+        .Ok(st) => st,
+        .Err(deslop_model.FsError.NotFound { .. }) => return .Missing,
+        .Err(_) => return .Unrevealable,
+    }
+    if link.kind == .Symlink {
+        return .Unrevealable
+    }
+    let (canonical_path, meta) = try { safe_metadata(node.path, platform)? } catch {
+        MapError.Fs { error: deslop_model.FsError.NotFound { .. } } => return .Missing,
+        MapError.Cancelled
+        | MapError.OutsideHome { .. }
+        | MapError.NotDirectory { .. }
+        | MapError.IsSymlink { .. }
+        | MapError.SnapshotNotFound { .. }
+        | MapError.NodeNotFound { .. }
+        | MapError.NotRevealable { .. }
+        | MapError.IdentityChanged { .. }
+        | MapError.RootEscaped { .. }
+        | MapError.InvalidPath { .. }
+        | MapError.Fs { .. }
+        | MapError.Io { .. } => return .Unrevealable,
+    }
+    let norm_node_path = deslop_rules.path_normalize(node.path, platform)
+    let is_dir_match = (meta.kind == .Dir) == node.is_dir
+    if canonical_path == norm_node_path
+        && deslop_rules.path_starts_with_for(canonical_path, expected_root, platform)
+        && is_dir_match
+    {
+        .Valid { canonical_path: move canonical_path, identity: meta.identity }
+    } else {
+        .Unrevealable
+    }
+}
+
+priv struct RevalidateFrame {
+    node: deslop_model.MapNode,
+    is_root: bool,
+    pending: Vec<deslop_model.MapNode>,
+    pending_idx: u64,
+    kept_children: Vec<deslop_model.MapNode>,
+    pruned_bytes: u64,
+}
+
+priv fn make_revalidate_frame(
+    move node: deslop_model.MapNode,
+    is_root: bool,
+) -> RevalidateFrame {
+    let raw_children = std.mem.take(mut node.children)
+    let cap = raw_children.len()
+    RevalidateFrame {
+        node: move node,
+        is_root,
+        pending: move raw_children,
+        pending_idx: 0u64,
+        kept_children: Vec.with_capacity<deslop_model.MapNode>(cap),
+        pruned_bytes: 0u64,
+    }
+}
+
+priv fn empty_cache_placeholder() -> deslop_model.MapNode {
+    deslop_model.MapNode {}
+}
+
+/// Reads a regular, non-symlink file bounded to `max_bytes` using `open_nofollow` + `fstat_handle`
+/// + `read_handle`, guaranteeing handle closure via `defer`.
+priv fn read_bounded_regular_file(path: str, max_bytes: u64) -> Option<Vec<u8>>
+    needs { deslop_model.PlatformFs }
+{
+    let link = match try deslop_model.PlatformFs.lstat(path) {
+        .Ok(st) => st,
+        .Err(_) => return .None,
+    }
+    if link.kind != .File || link.logical_bytes > max_bytes {
+        return .None
+    }
+    let fh = match try deslop_model.PlatformFs.open_nofollow(path) {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    defer deslop_model.PlatformFs.close_handle_quiet(move fh)
+    let meta = match try deslop_model.PlatformFs.fstat_handle(fh) {
+        .Ok(st) => st,
+        .Err(_) => return .None,
+    }
+    if meta.kind != .File || meta.logical_bytes > max_bytes {
+        return .None
+    }
+    let bytes = try { deslop_model.PlatformFs.read_handle(fh, max_bytes)? } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => return .None,
+    }
+    if bytes.len() <= max_bytes { .Some(move bytes) } else { .None }
+}
+
+/// Loads `map-snapshot.json`, validates schema version and requested root containment, revalidates
+/// all cached nodes against live disk state (pruning deleted children and updating `can_reveal`),
+/// and mints a fresh restart-safe unique snapshot ID so cached snapshots never collide with live
+/// scans after restart.
+pub fn load_cached_map_snapshot(
+    home: str,
+    requested_root: Option<str>,
+    platform: deslop_model.PlatformKind,
+) -> Option<MapSnapshotBundle>
+    needs { deslop_model.PlatformFs, std.sys.Clock, std.sys.Random }
+{
+    let fresh_id = next_map_snapshot_id("cached")
+    load_cached_map_snapshot_with_id(home, requested_root, platform, fresh_id)
+}
+
+/// Deterministic variant of `load_cached_map_snapshot` accepting an explicit fresh `snapshot_id`
+/// (zero `Clock` / `Random` requirements).
+pub fn load_cached_map_snapshot_with_id(
+    home: str,
+    requested_root: Option<str>,
+    platform: deslop_model.PlatformKind,
+    fresh_snapshot_id: str,
+) -> Option<MapSnapshotBundle>
+    needs { deslop_model.PlatformFs }
+{
+    if fresh_snapshot_id.is_empty() {
+        return .None
+    }
+    let expected_root = match requested_root {
+        .Some(raw) => try { resolve_map_root(raw, home, platform)? } catch {
+            MapError.Cancelled
+            | MapError.OutsideHome { .. }
+            | MapError.NotDirectory { .. }
+            | MapError.IsSymlink { .. }
+            | MapError.SnapshotNotFound { .. }
+            | MapError.NodeNotFound { .. }
+            | MapError.NotRevealable { .. }
+            | MapError.IdentityChanged { .. }
+            | MapError.RootEscaped { .. }
+            | MapError.InvalidPath { .. }
+            | MapError.Fs { .. }
+            | MapError.Io { .. } => return .None,
+        },
+        .None => try { resolve_map_root(home, home, platform)? } catch {
+            MapError.Cancelled
+            | MapError.OutsideHome { .. }
+            | MapError.NotDirectory { .. }
+            | MapError.IsSymlink { .. }
+            | MapError.SnapshotNotFound { .. }
+            | MapError.NodeNotFound { .. }
+            | MapError.NotRevealable { .. }
+            | MapError.IdentityChanged { .. }
+            | MapError.RootEscaped { .. }
+            | MapError.InvalidPath { .. }
+            | MapError.Fs { .. }
+            | MapError.Io { .. } => return .None,
+        },
+    }
+    let cache_path = map_cache_path_for(home, platform)
+    let .Some(bytes) = read_bounded_regular_file(cache_path, MAX_MAP_CACHE_BYTES) else {
+        return .None
+    }
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let cached = try { std.json.decode<deslop_model.CachedMapSnapshot>(text)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if cached.schema_version != deslop_model.MAP_CACHE_SCHEMA_VERSION
+        || cached.snapshot.id.is_empty()
+    {
+        return .None
+    }
+    let cached_root = deslop_rules.path_normalize(cached.root_path, platform)
+    let tree_root = deslop_rules.path_normalize(cached.snapshot.root.path, platform)
+    if cached_root != expected_root || tree_root != expected_root {
+        return .None
+    }
+
+    let nodes: Map<str, MapNodeRecord> = Map.new()
+    let snapshot = move cached.snapshot
+    let root_ok = revalidate_cached_map_node(mut snapshot.root, expected_root, mut nodes, platform)
+    if !root_ok {
+        return .None
+    }
+
+    snapshot.id = fresh_snapshot_id.clone()
+    let index = MapSnapshotIndex {
+        snapshot_id: fresh_snapshot_id.clone(),
+        root_path: expected_root,
+        nodes: move nodes,
+        seq: 0u64,
+    }
+    .Some(MapSnapshotBundle { snapshot: move snapshot, index: move index })
+}
+
+/// Resolves `node_id` directly from a `MapSnapshot` for `reveal_in_finder`:
+/// - refuses missing IDs (`MapError.NodeNotFound`)
+/// - refuses aggregate nodes and `can_reveal == false` (`MapError.NotRevealable`)
+/// - re-verifies on disk via `safe_metadata` (rejecting symlinks, deleted nodes, kind swaps, and
+///   paths escaping `snapshot.root.path`)
+pub fn resolve_map_node(
+    snapshot: deslop_model.MapSnapshot,
+    node_id: str,
+    platform: deslop_model.PlatformKind,
+) -> str needs { deslop_model.PlatformFs } fails { MapError } {
+    if node_id.is_empty() {
+        fail .NodeNotFound { node_id: "" }
+    }
+    let (canonical_root, root_meta) = safe_metadata(snapshot.root.path, platform)?
+    if root_meta.kind != .Dir {
+        fail .NotDirectory { path: canonical_root }
+    }
+    let .Some(found) = find_node_by_id(snapshot.root, node_id) else {
+        fail .NodeNotFound { node_id: node_id.clone() }
+    }
+    if is_aggregate_node(found) || !found.can_reveal {
+        fail .NotRevealable { node_id: node_id.clone() }
+    }
+    let (canonical_path, meta) = safe_metadata(found.path, platform)?
+    if !deslop_rules.path_starts_with_for(canonical_path, canonical_root, platform) {
+        fail .RootEscaped { path: canonical_path }
+    }
+    if (meta.kind == .Dir) != found.is_dir {
+        fail .IdentityChanged { path: canonical_path }
+    }
+    canonical_path
+}
+
+/// Full TOCTOU-hardened node resolution against a `MapSnapshotIndex`: verifies the node is
+/// registered in the snapshot, still exists without symlinks, stays inside `index.root_path`,
+/// and still matches the exact `(volume, inode, is_dir)` `FileIdentity` recorded at scan/load time.
+pub fn resolve_map_node_verified(
+    index: MapSnapshotIndex,
+    node_id: str,
+    platform: deslop_model.PlatformKind,
+) -> str needs { deslop_model.PlatformFs } fails { MapError } {
+    let .Some(record) = index.nodes.get_view(node_id) else {
+        fail .NodeNotFound { node_id: node_id.clone() }
+    }
+    let (canonical_path, meta) = safe_metadata(record.canonical_path, platform)?
+    if !deslop_rules.path_starts_with_for(canonical_path, index.root_path, platform) {
+        fail .RootEscaped { path: canonical_path }
+    }
+    if meta.identity != record.identity {
+        fail .IdentityChanged { path: canonical_path }
+    }
+    canonical_path
+}
+
+priv fn find_node_by_id(
+    root: deslop_model.MapNode,
+    target_id: str,
+) -> Option<deslop_model.MapNode> {
+    if root.id == target_id {
+        return .Some(root.clone())
+    }
+    for i in 0u64..root.children.len() {
+        if find_node_by_id(root.children[i], target_id) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
