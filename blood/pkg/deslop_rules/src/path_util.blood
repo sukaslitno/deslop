@@ -1,0 +1,210 @@
+/// Cross-platform lexical path utilities matching Rust `std::path::Path` component semantics.
+namespace deslop_rules
+
+/// Maps `PlatformKind` to Blood's `std.path.PathFlavor`.
+pub fn path_flavor(platform: deslop_model.PlatformKind) -> std.path.PathFlavor {
+    match platform {
+        .Windows => .Windows,
+        .Macos | .Linux => .Posix,
+    }
+}
+
+/// Joins `base` and `rel` and lexically normalizes the result for `platform`.
+pub fn path_join(base: str, rel: str, platform: deslop_model.PlatformKind) -> str {
+    let flavor = path_flavor(platform)
+    let joined = std.path.join_in(flavor, base, rel)
+    std.path.normalize_in(flavor, joined)
+}
+
+/// Lexically normalizes `path` for `platform`, trimming trailing non-root separators.
+pub fn path_normalize(path: str, platform: deslop_model.PlatformKind) -> str {
+    let flavor = path_flavor(platform)
+    let norm = std.path.normalize_in(flavor, path)
+    if norm.is_empty() {
+        return ""
+    }
+    if std.path.is_root_in(flavor, norm) {
+        return norm
+    }
+    let bytes: [u8] = norm
+    let end: u64 = bytes.len
+    while end > 1u64 && std.path.is_sep_in(flavor, bytes[end - 1u64]) {
+        // Keep drive roots like `C:\` intact.
+        if flavor is .Windows && end == 3u64 && bytes[1u64] == 58u8 {
+            break
+        }
+        end -= 1u64
+    }
+    if end == bytes.len {
+        norm
+    } else {
+        let slice: view str = norm[0u64..end]
+        slice.to_owned()
+    }
+}
+
+/// Returns whether `path` is lexically equal to or inside `dir` on exact component boundaries.
+pub fn path_starts_with_for(
+    path: str,
+    prefix: str,
+    platform: deslop_model.PlatformKind,
+) -> bool {
+    let p = path_normalize(path, platform)
+    let d = path_normalize(prefix, platform)
+    if p.is_empty() || d.is_empty() {
+        return false
+    }
+    let flavor = path_flavor(platform)
+    match platform {
+        .Windows => std.text.eq_ignore_ascii_case(p, d) || std.path.is_under_in(flavor, p, d),
+        .Macos | .Linux => p == d || std.path.is_under_in(flavor, p, d),
+    }
+}
+
+/// Extracts normal path components (skipping root/drive prefix and empty segments).
+/// When `allow_backslash` is true (Windows or mixed policy paths), both `/` and `\` split.
+pub fn path_components(path: str, allow_backslash: bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    let bytes: [u8] = path
+    let n = bytes.len
+    let start: u64 = 0u64
+    // Skip Windows drive prefix (`C:`) if present so `C:\Users\foo` yields `["Users", "foo"]`.
+    if allow_backslash && n >= 2u64 && bytes[1u64] == 58u8 {
+        start = 2u64
+    }
+    let i = start
+    while i < n {
+        while i < n && is_path_sep(bytes[i], allow_backslash) {
+            i += 1u64
+        }
+        let seg_start = i
+        while i < n && !is_path_sep(bytes[i], allow_backslash) {
+            i += 1u64
+        }
+        if i > seg_start {
+            let seg: view str = path[seg_start..i]
+            if seg != "." {
+                parts.push(seg.to_owned())
+            }
+        }
+    }
+    parts
+}
+
+/// Path components of `path` below `home` (matching Rust `relative_components`).
+/// Owner and tier decisions never inspect the user account name.
+pub fn relative_components(path: str, home: str) -> Vec<str> {
+    let p_parts = path_components(path, true)
+    let h_parts = path_components(home, true)
+    if h_parts.is_empty() || p_parts.len() < h_parts.len() {
+        return p_parts
+    }
+    let matches_prefix = for i in 0u64..h_parts.len() {
+        if p_parts[i] != h_parts[i] {
+            break false
+        }
+    } else {
+        true
+    }
+    if !matches_prefix {
+        return p_parts
+    }
+    let rest: Vec<str> = []
+    for i in h_parts.len()..p_parts.len() {
+        rest.push(p_parts[i].clone())
+    }
+    rest
+}
+
+/// Component-level `ends_with` matching Rust `Path::ends_with` (case-sensitive).
+pub fn path_ends_with_components(path: str, suffix: str) -> bool {
+    let p_parts = path_components(path, true)
+    let s_parts = path_components(suffix, true)
+    if s_parts.is_empty() || p_parts.len() < s_parts.len() {
+        return false
+    }
+    let offset = p_parts.len() - s_parts.len()
+    for i in 0u64..s_parts.len() {
+        if p_parts[offset + i] != s_parts[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns whether `path`'s parent directory ends with the component sequence `suffix`.
+pub fn parent_ends_with_components(path: str, suffix: str) -> bool {
+    let p_parts = path_components(path, true)
+    let s_parts = path_components(suffix, true)
+    if s_parts.is_empty() || p_parts.len() <= s_parts.len() {
+        return false
+    }
+    let parent_len = p_parts.len() - 1u64
+    let offset = parent_len - s_parts.len()
+    for i in 0u64..s_parts.len() {
+        if p_parts[offset + i] != s_parts[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns whether `path` contains the contiguous component sequence `needle`.
+pub fn path_contains_components(path: str, needle: str) -> bool {
+    let p_parts = path_components(path, true)
+    let n_parts = path_components(needle, true)
+    if n_parts.is_empty() || p_parts.len() < n_parts.len() {
+        return false
+    }
+    let max_start = p_parts.len() - n_parts.len()
+    for start in 0u64..=max_start {
+        let all_match = for j in 0u64..n_parts.len() {
+            if p_parts[start + j] != n_parts[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_match {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the final normal component of `path` (or `.None` for empty / root).
+pub fn path_file_name(path: str, platform: deslop_model.PlatformKind) -> Option<str> {
+    let flavor = path_flavor(platform)
+    match std.path.file_name_view_in(flavor, path) {
+        .Some(name) => .Some(name.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Returns the final normal component of `path`, accepting both `/` and `\` separators.
+pub fn path_file_name_any(path: str) -> Option<str> {
+    let parts = path_components(path, true)
+    if parts.is_empty() {
+        .None
+    } else {
+        .Some(parts[parts.len() - 1u64].clone())
+    }
+}
+
+/// Returns whether `s` is non-empty and consists exclusively of ASCII digits (`0`..`9`).
+pub fn is_ascii_digits(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len == 0u64 {
+        return false
+    }
+    for i in 0u64..bytes.len {
+        if !std.text.is_ascii_digit(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_path_sep(b: u8, allow_backslash: bool) -> bool {
+    b == 47u8 || (allow_backslash && b == 92u8)
+}

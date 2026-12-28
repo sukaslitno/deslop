@@ -1,0 +1,1637 @@
+/// Deterministic, programmable in-memory Mock layers for `PlatformFs`, `ProcessProbe`,
+/// `VolumeInfo`, and `DesktopBridge`.
+///
+/// Exported for Wave 2–3 (`deslop_engine`, `deslop_map`, `deslop_app`) unit and property tests.
+/// Each mock layer provides both the `deslop_model` service and a paired `Mock*Ctrl` control
+/// service sharing a fresh `Shared<Mutex<State>>` per `provide { ... }` block.
+namespace deslop_platform
+
+// ============================================================================
+// MockPlatformFs + MockFsCtrl
+// ============================================================================
+
+/// Operation tag recorded in `MockFsCtrl.recorded_ops()` and used for per-op fault injection.
+@derive(Copy, Eq, Hash, Show)
+pub enum MockFsOp {
+    Any,
+    Lstat,
+    ListDir,
+    OpenNofollow,
+    FstatHandle,
+    ReadHandle,
+    CloseHandle,
+    ReadLink,
+    Canonicalize,
+    ChmodWritable,
+    UnlinkNofollow,
+    RmdirNofollow,
+    WriteAtomicFsync,
+}
+
+/// Recorded filesystem call observed by `MockPlatformFs`.
+@derive(Eq, Show)
+pub struct MockFsRecord {
+    pub op: MockFsOp,
+    pub path: str,
+}
+
+/// Seeded entry configuration for `MockFsCtrl.put_entry`.
+@derive(Eq, Show)
+pub struct MockFsEntry {
+    pub kind: deslop_model.FileKind,
+    pub bytes: Vec<u8> = [],
+    pub logical_bytes: Option<u64> = .None,
+    pub allocated_bytes: Option<u64> = .None,
+    pub is_dataless: bool = false,
+    pub mode: u32 = 0x1A4u32,
+    pub modified_secs: i64 = 1_700_000_000i64,
+    pub nlink: u64 = 1u64,
+    pub symlink_target: str = "",
+    pub volume: u64 = 1u64,
+    pub inode: Option<u64> = .None,
+}
+
+priv struct MockFsNode {
+    identity: deslop_model.FileIdentity,
+    kind: deslop_model.FileKind,
+    bytes: Vec<u8>,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    is_dataless: bool,
+    mode: u32,
+    modified_secs: i64,
+    nlink: u64,
+    symlink_target: str,
+}
+
+priv struct MockOpenHandle {
+    path: str,
+    stat: deslop_model.FileStat,
+    bytes: Vec<u8>,
+}
+
+priv struct MockFsFault {
+    path: str,
+    op: MockFsOp,
+    error: deslop_model.FsError,
+}
+
+priv struct MockFsState {
+    nodes: Map<str, MockFsNode>,
+    open_handles: Map<i32, MockOpenHandle>,
+    faults: Vec<MockFsFault>,
+    records: Vec<MockFsRecord>,
+    next_inode: u64,
+    next_fd: i32,
+    storage_full: bool,
+}
+
+priv fn norm_mock_path(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let parts: Vec<str> = []
+    let abs = raw.byte(0u64) == '/'
+    for seg in raw.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !parts.is_empty() {
+                let _ = parts.pop() ?? ""
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    if abs {
+        if parts.is_empty() {
+            "/"
+        } else {
+            let joined = std.text.join(parts, "/")
+            "/$joined"
+        }
+    } else if parts.is_empty() {
+        "."
+    } else {
+        std.text.join(parts, "/")
+    }
+}
+
+priv fn parent_of_norm(path: str) -> Option<str> {
+    if path.is_empty() || path == "/" || path == "." {
+        return .None
+    }
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            if i == 0u64 {
+                return .Some("/")
+            }
+            return .Some(path[0u64..i].clone())
+        }
+    }
+    .Some(".")
+}
+
+priv fn leaf_of_norm(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            return path[i + 1u64..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn default_allocated_bytes(len: u64) -> u64 {
+    if len == 0u64 {
+        return 0u64
+    }
+    let blocks = (len + 4_095u64) / 4_096u64
+    blocks * 4_096u64
+}
+
+priv fn node_to_stat(node: MockFsNode) -> deslop_model.FileStat {
+    let allocated_bytes = if node.is_dataless { 0u64 } else { node.allocated_bytes }
+    deslop_model.FileStat {
+        identity: node.identity,
+        kind: node.kind,
+        logical_bytes: node.logical_bytes,
+        allocated_bytes,
+        is_dataless: node.is_dataless,
+        mode: node.mode,
+        modified_secs: node.modified_secs,
+        nlink: node.nlink,
+    }
+}
+
+priv fn empty_mock_fs_state() -> MockFsState {
+    let nodes: Map<str, MockFsNode> = Map.new()
+    nodes.insert("/", MockFsNode {
+        identity: deslop_model.FileIdentity.from_posix(1u64, 2u64, true),
+        kind: .Dir,
+        bytes: [],
+        logical_bytes: 0u64,
+        allocated_bytes: 0u64,
+        is_dataless: false,
+        mode: 0x1EDu32, // 0o755
+        modified_secs: 1_700_000_000i64,
+        nlink: 2u64,
+        symlink_target: "",
+    })
+    MockFsState {
+        nodes,
+        open_handles: Map.new(),
+        faults: [],
+        records: [],
+        next_inode: 100u64,
+        next_fd: 1000i32,
+        storage_full: false,
+    }
+}
+
+priv fn alloc_inode(mut st: MockFsState) -> u64 {
+    let ino = st.next_inode
+    st.next_inode += 1u64
+    ino
+}
+
+priv fn ensure_parents(mut st: MockFsState, norm_path: str) {
+    let cur = norm_path.clone()
+    let ancestors: Vec<str> = []
+    loop {
+        match parent_of_norm(cur) {
+            .Some(p) => {
+                if p == "/" || p == "." || st.nodes.contains(p) {
+                    break
+                }
+                ancestors.push(p.clone())
+                cur = p
+            }
+            .None => break,
+        }
+    }
+    let idx = ancestors.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let dir_path = ancestors[idx].clone()
+        let ino = alloc_inode(mut st)
+        st.nodes.insert(move dir_path, MockFsNode {
+            identity: deslop_model.FileIdentity.from_posix(1u64, ino, true),
+            kind: .Dir,
+            bytes: [],
+            logical_bytes: 0u64,
+            allocated_bytes: 0u64,
+            is_dataless: false,
+            mode: 0x1EDu32, // 0o755
+            modified_secs: 1_700_000_000i64,
+            nlink: 2u64,
+            symlink_target: "",
+        })
+    }
+}
+
+priv fn check_fault(st: MockFsState, norm_path: str, op: MockFsOp) -> Option<deslop_model.FsError> {
+    for f in st.faults {
+        if f.path == norm_path && (f.op == .Any || f.op == op) {
+            return .Some(f.error.clone())
+        }
+    }
+    .None
+}
+
+priv fn mock_has_children(st: MockFsState, norm_dir: str) -> bool {
+    let prefix = if norm_dir == "/" { "/" } else { "$norm_dir/" }
+    let keys = st.nodes.keys_view()
+    for k in keys {
+        if k != norm_dir && k.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_mock_canonical(st: MockFsState, raw_path: str) -> str fails { deslop_model.FsError } {
+    if raw_path.is_empty() {
+        fail .InvalidPath { path: "", detail: "empty path" }
+    }
+    let current = norm_mock_path(raw_path)
+    let hops: u64 = 0u64
+    loop {
+        if hops > 32u64 {
+            fail .IsSymlink { path: raw_path.clone() }
+        }
+        // Walk path prefixes to resolve any intermediate symlinks.
+        let parts: Vec<str> = []
+        for seg in current.split("/") {
+            if !seg.is_empty() {
+                parts.push(seg.clone())
+            }
+        }
+        let rebuilt = "/"
+        let redirected: Option<str> = .None
+        for idx in 0..parts.len() {
+            let next_path = if rebuilt == "/" {
+                "/${parts[idx]}"
+            } else {
+                "$rebuilt/${parts[idx]}"
+            }
+            let .Some(node) = st.nodes.get_view(next_path) else {
+                fail .NotFound { path: raw_path.clone() }
+            }
+            if node.kind == .Symlink {
+                let target_base = if node.symlink_target.starts_with("/") {
+                    node.symlink_target.clone()
+                } else {
+                    std.path.join(rebuilt, node.symlink_target)
+                }
+                let rem: Vec<str> = []
+                for j in (idx + 1u64)..parts.len() {
+                    rem.push(parts[j].clone())
+                }
+                let combined = if rem.is_empty() {
+                    target_base
+                } else {
+                    std.path.join(target_base, std.text.join(rem, "/"))
+                }
+                redirected = .Some(norm_mock_path(combined))
+                break
+            }
+            rebuilt = next_path
+        }
+        match redirected {
+            .Some(next_target) => {
+                current = next_target
+                hops += 1u64
+                continue
+            }
+            .None => {
+                if !st.nodes.contains(current) {
+                    fail .NotFound { path: raw_path.clone() }
+                }
+                return current
+            }
+        }
+    }
+}
+
+/// Control service paired with `MockPlatformFs`.
+pub shareable service MockFsCtrl {
+    /// Seeds or replaces an entry at `path` (auto-creating missing parent directories).
+    fn put_entry(path: str, entry: MockFsEntry)
+    /// Convenience helper: seeds a regular file with `bytes` and explicit `allocated_bytes`.
+    fn add_file(path: str, bytes: [u8], allocated_bytes: u64)
+    /// Convenience helper: seeds a synthetic regular file with arbitrary `logical_bytes` and
+    /// `allocated_bytes` without allocating a matching payload buffer (ideal for multi-GB tests).
+    fn add_file_sized(path: str, logical_bytes: u64, allocated_bytes: u64)
+    /// Convenience helper: seeds an iCloud/APFS `SF_DATALESS` stub file (`allocated_bytes == 0`).
+    fn add_dataless_file(path: str, logical_bytes: u64)
+    /// Convenience helper: seeds a directory with POSIX permission bits `mode`.
+    fn add_dir(path: str, mode: u32)
+    /// Convenience helper: seeds a symbolic link at `path` pointing to `target`.
+    fn add_symlink(path: str, target: str)
+    /// Updates `(volume, inode)` on an existing entry without disturbing already-open handles,
+    /// enabling deterministic TOCTOU identity-swap tests.
+    fn swap_identity(path: str, volume: u64, inode: u64)
+    /// Sets permission mode bits on an existing entry (e.g. `0x124` / `0o444`, `0x16D` / `0o555`).
+    fn set_mode(path: str, mode: u32)
+    /// Injects a deterministic `FsError` whenever `op` (or `.Any`) is called on `path`.
+    fn inject_error(path: str, op: MockFsOp, err: deslop_model.FsError)
+    /// Removes all injected per-path errors.
+    fn clear_errors()
+    /// When enabled, `write_atomic_fsync` fails atomically with `FsError.StorageFull`.
+    fn set_storage_full(enabled: bool)
+    /// Returns true if `path` currently exists in the mock filesystem.
+    fn exists(path: str) -> bool
+    /// Reads the raw bytes stored at `path`, if present.
+    fn read_stored_bytes(path: str) -> Option<Vec<u8>>
+    /// Returns the number of currently open `FileHandle`s (assert `0` for leak checks).
+    fn open_handle_count() -> u64
+    /// Returns every filesystem operation recorded in this `provide` scope.
+    fn recorded_ops() -> Vec<MockFsRecord>
+    /// Clears all entries, faults, handles, and call records back to an empty `/` root.
+    fn reset()
+}
+
+/// Deterministic in-memory `PlatformFs` layer for Wave 2–3 tests.
+pub layer MockPlatformFs: deslop_model.PlatformFs, MockFsCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MockFsState>> =
+        std.sync.Shared.new_mutex<MockFsState>(empty_mock_fs_state())
+
+    fn put_entry(path: str, entry: MockFsEntry) {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            ensure_parents(mut st, norm)
+            let ino = entry.inode ?? alloc_inode(mut st)
+            let logical = entry.logical_bytes ?? entry.bytes.len()
+            let alloc = entry.allocated_bytes ?? default_allocated_bytes(logical)
+            let node = MockFsNode {
+                identity: deslop_model.FileIdentity.from_posix(
+                    entry.volume,
+                    ino,
+                    entry.kind == .Dir,
+                ),
+                kind: entry.kind,
+                bytes: entry.bytes.clone(),
+                logical_bytes: logical,
+                allocated_bytes: alloc,
+                is_dataless: entry.is_dataless,
+                mode: entry.mode,
+                modified_secs: entry.modified_secs,
+                nlink: entry.nlink,
+                symlink_target: entry.symlink_target.clone(),
+            }
+            st.nodes.insert(norm.clone(), move node)
+        })
+    }
+
+    fn add_file(path: str, bytes: [u8], allocated_bytes: u64) {
+        let norm = norm_mock_path(path)
+        let logical = bytes.len()
+        let copy: Vec<u8> = Vec.with_capacity_u8(logical)
+        copy.push_bytes(bytes)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            ensure_parents(mut st, norm)
+            let ino = alloc_inode(mut st)
+            st.nodes.insert(norm.clone(), MockFsNode {
+                identity: deslop_model.FileIdentity.from_posix(1u64, ino, false),
+                kind: .File,
+                bytes: move copy,
+                logical_bytes: logical,
+                allocated_bytes,
+                is_dataless: false,
+                mode: 0x1A4u32, // 0o644
+                modified_secs: 1_700_000_000i64,
+                nlink: 1u64,
+                symlink_target: "",
+            })
+        })
+    }
+
+    fn add_file_sized(path: str, logical_bytes: u64, allocated_bytes: u64) {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            ensure_parents(mut st, norm)
+            let ino = alloc_inode(mut st)
+            st.nodes.insert(norm.clone(), MockFsNode {
+                identity: deslop_model.FileIdentity.from_posix(1u64, ino, false),
+                kind: .File,
+                bytes: [],
+                logical_bytes,
+                allocated_bytes,
+                is_dataless: false,
+                mode: 0x1A4u32, // 0o644
+                modified_secs: 1_700_000_000i64,
+                nlink: 1u64,
+                symlink_target: "",
+            })
+        })
+    }
+
+    fn add_dataless_file(path: str, logical_bytes: u64) {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            ensure_parents(mut st, norm)
+            let ino = alloc_inode(mut st)
+            st.nodes.insert(norm.clone(), MockFsNode {
+                identity: deslop_model.FileIdentity.from_posix(1u64, ino, false),
+                kind: .File,
+                bytes: [],
+                logical_bytes,
+                allocated_bytes: 0u64,
+                is_dataless: true,
+                mode: 0x1A4u32,
+                modified_secs: 1_700_000_000i64,
+                nlink: 1u64,
+                symlink_target: "",
+            })
+        })
+    }
+
+    fn add_dir(path: str, mode: u32) {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            ensure_parents(mut st, norm)
+            let ino = alloc_inode(mut st)
+            st.nodes.insert(norm.clone(), MockFsNode {
+                identity: deslop_model.FileIdentity.from_posix(1u64, ino, true),
+                kind: .Dir,
+                bytes: [],
+                logical_bytes: 0u64,
+                allocated_bytes: 0u64,
+                is_dataless: false,
+                mode,
+                modified_secs: 1_700_000_000i64,
+                nlink: 2u64,
+                symlink_target: "",
+            })
+        })
+    }
+
+    fn add_symlink(path: str, target: str) {
+        let norm = norm_mock_path(path)
+        let target_bytes = std.bytes.of_str(target)
+        let target_len = target_bytes.len()
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            ensure_parents(mut st, norm)
+            let ino = alloc_inode(mut st)
+            st.nodes.insert(norm.clone(), MockFsNode {
+                identity: deslop_model.FileIdentity.from_posix(1u64, ino, false),
+                kind: .Symlink,
+                bytes: move target_bytes,
+                logical_bytes: target_len,
+                allocated_bytes: 0u64,
+                is_dataless: false,
+                mode: 0x1FFu32, // 0o777
+                modified_secs: 1_700_000_000i64,
+                nlink: 1u64,
+                symlink_target: target.clone(),
+            })
+        })
+    }
+
+    fn swap_identity(path: str, volume: u64, inode: u64) {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            if st.nodes.remove(norm) is .Some(old) {
+                let updated = MockFsNode {
+                    identity: deslop_model.FileIdentity.from_posix(volume, inode, old.kind == .Dir),
+                    kind: old.kind,
+                    bytes: old.bytes,
+                    logical_bytes: old.logical_bytes,
+                    allocated_bytes: old.allocated_bytes,
+                    is_dataless: old.is_dataless,
+                    mode: old.mode,
+                    modified_secs: old.modified_secs,
+                    nlink: old.nlink,
+                    symlink_target: old.symlink_target,
+                }
+                st.nodes.insert(norm.clone(), move updated)
+            }
+        })
+    }
+
+    fn set_mode(path: str, mode: u32) {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            if st.nodes.remove(norm) is .Some(old) {
+                let updated = MockFsNode {
+                    identity: old.identity,
+                    kind: old.kind,
+                    bytes: old.bytes,
+                    logical_bytes: old.logical_bytes,
+                    allocated_bytes: old.allocated_bytes,
+                    is_dataless: old.is_dataless,
+                    mode,
+                    modified_secs: old.modified_secs,
+                    nlink: old.nlink,
+                    symlink_target: old.symlink_target,
+                }
+                st.nodes.insert(norm.clone(), move updated)
+            }
+        })
+    }
+
+    fn inject_error(path: str, op: MockFsOp, err: deslop_model.FsError) {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            st.faults.push(MockFsFault { path: norm.clone(), op, error: err.clone() })
+        })
+    }
+
+    fn clear_errors() {
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            st.faults.clear()
+        })
+    }
+
+    fn set_storage_full(enabled: bool) {
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            st.storage_full = enabled
+        })
+    }
+
+    fn exists(path: str) -> bool {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, bool>(state, |mut st: MockFsState| -> bool {
+            st.nodes.contains(norm)
+        })
+    }
+
+    fn read_stored_bytes(path: str) -> Option<Vec<u8>> {
+        let norm = norm_mock_path(path)
+        std.sync.Shared.with_mutex<MockFsState, Option<Vec<u8>>>(
+            state,
+            |mut st: MockFsState| -> Option<Vec<u8>> {
+                match st.nodes.get_view(norm) {
+                    .Some(node) => .Some(node.bytes.clone()),
+                    .None => .None,
+                }
+            },
+        )
+    }
+
+    fn open_handle_count() -> u64 {
+        std.sync.Shared.with_mutex<MockFsState, u64>(state, |mut st: MockFsState| -> u64 {
+            st.open_handles.len()
+        })
+    }
+
+    fn recorded_ops() -> Vec<MockFsRecord> {
+        std.sync.Shared.with_mutex<MockFsState, Vec<MockFsRecord>>(
+            state,
+            |mut st: MockFsState| -> Vec<MockFsRecord> { st.records.clone() },
+        )
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            st = empty_mock_fs_state()
+        })
+    }
+
+    fn lstat(path: str) -> deslop_model.FileStat fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let norm = norm_mock_path(path)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<deslop_model.FileStat, deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<deslop_model.FileStat, deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .Lstat, path: norm.clone() })
+                if check_fault(st, norm, .Lstat) is .Some(err) {
+                    return .Err(err)
+                }
+                match st.nodes.get_view(norm) {
+                    .Some(node) => .Ok(node_to_stat(node)),
+                    .None => .Err(.NotFound { path: path.clone() }),
+                }
+            },
+        )
+        res?
+    }
+
+    fn list_dir(dir: str) -> Vec<deslop_model.DirItem> fails { deslop_model.FsError } {
+        if dir.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty directory path" }
+        }
+        let norm = norm_mock_path(dir)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<Vec<deslop_model.DirItem>, deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<Vec<deslop_model.DirItem>, deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .ListDir, path: norm.clone() })
+                if check_fault(st, norm, .ListDir) is .Some(err) {
+                    return .Err(err)
+                }
+                let .Some(dir_node) = st.nodes.get_view(norm) else {
+                    return .Err(.NotFound { path: dir.clone() })
+                }
+                if dir_node.kind == .Symlink {
+                    return .Err(.IsSymlink { path: dir.clone() })
+                }
+                if dir_node.kind != .Dir {
+                    return .Err(.InvalidPath { path: dir.clone(), detail: "not a directory" })
+                }
+                if (dir_node.mode & 0x100u32) == 0u32 {
+                    return .Err(.PermissionDenied { path: dir.clone() })
+                }
+                let out: Vec<deslop_model.DirItem> = []
+                let keys = st.nodes.keys_view()
+                for k in keys {
+                    if k == norm {
+                        continue
+                    }
+                    if parent_of_norm(k) is .Some(p) {
+                        if p == norm {
+                            if st.nodes.get_view(k) is .Some(child) {
+                                out.push(deslop_model.DirItem {
+                                    name: leaf_of_norm(k),
+                                    kind: child.kind,
+                                })
+                            }
+                        }
+                    }
+                }
+                out.sort_by { a, b => a.name.cmp(b.name) }
+                .Ok(out)
+            },
+        )
+        res?
+    }
+
+    fn open_nofollow(path: str) -> deslop_model.FileHandle fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let norm = norm_mock_path(path)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<i32, deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<i32, deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .OpenNofollow, path: norm.clone() })
+                if check_fault(st, norm, .OpenNofollow) is .Some(err) {
+                    return .Err(err)
+                }
+                let .Some(node) = st.nodes.get_view(norm) else {
+                    return .Err(.NotFound { path: path.clone() })
+                }
+                if node.kind == .Symlink {
+                    return .Err(.IsSymlink { path: path.clone() })
+                }
+                if (node.mode & 0x100u32) == 0u32 {
+                    return .Err(.PermissionDenied { path: path.clone() })
+                }
+                let raw = st.next_fd
+                st.next_fd += 1i32
+                let snap = MockOpenHandle {
+                    path: norm.clone(),
+                    stat: node_to_stat(node),
+                    bytes: node.bytes.clone(),
+                }
+                st.open_handles.insert(raw, move snap)
+                .Ok(raw)
+            },
+        )
+        let raw = res?
+        deslop_model.FileHandle.from_raw(raw)
+    }
+
+    fn fstat_handle(handle: deslop_model.FileHandle) -> deslop_model.FileStat
+        fails { deslop_model.FsError }
+    {
+        let raw = deslop_model.FileHandle.raw(handle)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<deslop_model.FileStat, deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<deslop_model.FileStat, deslop_model.FsError> {
+                match st.open_handles.get_view(raw) {
+                    .Some(open) => {
+                        st.records.push(MockFsRecord { op: .FstatHandle, path: open.path.clone() })
+                        .Ok(open.stat.clone())
+                    }
+                    .None => .Err(.InvalidPath { path: "<fd>", detail: "closed or unknown handle" }),
+                }
+            },
+        )
+        res?
+    }
+
+    fn read_handle(handle: deslop_model.FileHandle, max_bytes: u64) -> Vec<u8>
+        fails { deslop_model.FsError }
+    {
+        let raw = deslop_model.FileHandle.raw(handle)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<Vec<u8>, deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<Vec<u8>, deslop_model.FsError> {
+                match st.open_handles.get_view(raw) {
+                    .Some(open) => {
+                        st.records.push(MockFsRecord { op: .ReadHandle, path: open.path.clone() })
+                        if check_fault(st, open.path, .ReadHandle) is .Some(err) {
+                            return .Err(err)
+                        }
+                        if open.stat.kind != .File {
+                            return .Err(.InvalidPath {
+                                path: open.path.clone(),
+                                detail: "handle does not refer to a regular file",
+                            })
+                        }
+                        if open.bytes.len() > max_bytes {
+                            return .Err(.InvalidPath {
+                                path: open.path.clone(),
+                                detail: "file exceeds bounded read limit",
+                            })
+                        }
+                        .Ok(open.bytes.clone())
+                    }
+                    .None => .Err(.InvalidPath { path: "<fd>", detail: "closed or unknown handle" }),
+                }
+            },
+        )
+        res?
+    }
+
+    fn close_handle(move handle: deslop_model.FileHandle) fails { deslop_model.FsError } {
+        let raw = deslop_model.FileHandle.into_raw(move handle)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<(), deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<(), deslop_model.FsError> {
+                match st.open_handles.remove(raw) {
+                    .Some(open) => {
+                        st.records.push(MockFsRecord { op: .CloseHandle, path: open.path })
+                        .Ok(())
+                    }
+                    .None => .Err(.InvalidPath { path: "<fd>", detail: "closed or unknown handle" }),
+                }
+            },
+        )
+        res?
+    }
+
+    fn close_handle_quiet(move handle: deslop_model.FileHandle) {
+        let raw = deslop_model.FileHandle.into_raw(move handle)
+        std.sync.Shared.with_mutex<MockFsState, ()>(state, |mut st: MockFsState| {
+            if st.open_handles.remove(raw) is .Some(open) {
+                st.records.push(MockFsRecord { op: .CloseHandle, path: open.path })
+            }
+        })
+    }
+
+    fn read_link(path: str) -> str fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let norm = norm_mock_path(path)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<str, deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<str, deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .ReadLink, path: norm.clone() })
+                if check_fault(st, norm, .ReadLink) is .Some(err) {
+                    return .Err(err)
+                }
+                let .Some(node) = st.nodes.get_view(norm) else {
+                    return .Err(.NotFound { path: path.clone() })
+                }
+                if node.kind != .Symlink {
+                    return .Err(.InvalidPath { path: path.clone(), detail: "not a symbolic link" })
+                }
+                .Ok(node.symlink_target.clone())
+            },
+        )
+        res?
+    }
+
+    fn canonicalize(path: str) -> str fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let norm = norm_mock_path(path)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<str, deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<str, deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .Canonicalize, path: norm.clone() })
+                if check_fault(st, norm, .Canonicalize) is .Some(err) {
+                    return .Err(err)
+                }
+                try resolve_mock_canonical(st, path)
+            },
+        )
+        res?
+    }
+
+    fn chmod_writable(path: str) fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let norm = norm_mock_path(path)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<(), deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<(), deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .ChmodWritable, path: norm.clone() })
+                if check_fault(st, norm, .ChmodWritable) is .Some(err) {
+                    return .Err(err)
+                }
+                let .Some(old) = st.nodes.remove(norm) else {
+                    return .Err(.NotFound { path: path.clone() })
+                }
+                if old.kind == .Symlink {
+                    st.nodes.insert(norm.clone(), move old)
+                    return .Err(.IsSymlink { path: path.clone() })
+                }
+                let needed: u32 = if old.kind == .Dir { 0x1C0u32 } else { 0x80u32 } // 0o700 / 0o200
+                let updated = MockFsNode {
+                    identity: old.identity,
+                    kind: old.kind,
+                    bytes: old.bytes,
+                    logical_bytes: old.logical_bytes,
+                    allocated_bytes: old.allocated_bytes,
+                    is_dataless: old.is_dataless,
+                    mode: old.mode | needed,
+                    modified_secs: old.modified_secs,
+                    nlink: old.nlink,
+                    symlink_target: old.symlink_target,
+                }
+                st.nodes.insert(norm.clone(), move updated)
+                .Ok(())
+            },
+        )
+        res?
+    }
+
+    fn unlink_nofollow(path: str) fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        if path.ends_with("/") {
+            fail .InvalidPath {
+                path: path.clone(),
+                detail: "trailing slash is not allowed for unlink_nofollow",
+            }
+        }
+        let norm = norm_mock_path(path)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<(), deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<(), deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .UnlinkNofollow, path: norm.clone() })
+                if check_fault(st, norm, .UnlinkNofollow) is .Some(err) {
+                    return .Err(err)
+                }
+                if parent_of_norm(norm) is .Some(p) {
+                    if st.nodes.get_view(p) is .Some(pnode) {
+                        if pnode.kind == .Symlink {
+                            return .Err(.IsSymlink { path: path.clone() })
+                        }
+                        if (pnode.mode & 0x80u32) == 0u32 {
+                            return .Err(.PermissionDenied { path: path.clone() })
+                        }
+                    }
+                }
+                let .Some(node) = st.nodes.get_view(norm) else {
+                    return .Err(.NotFound { path: path.clone() })
+                }
+                if node.kind == .Dir {
+                    return .Err(.InvalidPath { path: path.clone(), detail: "cannot unlink directory" })
+                }
+                let _ = st.nodes.remove(norm)
+                .Ok(())
+            },
+        )
+        res?
+    }
+
+    fn rmdir_nofollow(path: str) fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let norm = norm_mock_path(path)
+        if norm == "/" {
+            fail .InvalidPath { path: path.clone(), detail: "cannot remove root directory" }
+        }
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<(), deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<(), deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .RmdirNofollow, path: norm.clone() })
+                if check_fault(st, norm, .RmdirNofollow) is .Some(err) {
+                    return .Err(err)
+                }
+                if parent_of_norm(norm) is .Some(p) {
+                    if st.nodes.get_view(p) is .Some(pnode) {
+                        if pnode.kind == .Symlink {
+                            return .Err(.IsSymlink { path: path.clone() })
+                        }
+                        if (pnode.mode & 0x80u32) == 0u32 {
+                            return .Err(.PermissionDenied { path: path.clone() })
+                        }
+                    }
+                }
+                let .Some(node) = st.nodes.get_view(norm) else {
+                    return .Err(.NotFound { path: path.clone() })
+                }
+                if node.kind == .Symlink {
+                    return .Err(.IsSymlink { path: path.clone() })
+                }
+                if node.kind != .Dir {
+                    return .Err(.InvalidPath { path: path.clone(), detail: "not a directory" })
+                }
+                if mock_has_children(st, norm) {
+                    return .Err(.NotEmpty { path: path.clone() })
+                }
+                let _ = st.nodes.remove(norm)
+                .Ok(())
+            },
+        )
+        res?
+    }
+
+    fn write_atomic_fsync(path: str, data: [u8]) fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let norm = norm_mock_path(path)
+        let payload: Vec<u8> = Vec.with_capacity_u8(data.len())
+        payload.push_bytes(data)
+        let res = std.sync.Shared.with_mutex<MockFsState, Result<(), deslop_model.FsError>>(
+            state,
+            |mut st: MockFsState| -> Result<(), deslop_model.FsError> {
+                st.records.push(MockFsRecord { op: .WriteAtomicFsync, path: norm.clone() })
+                if check_fault(st, norm, .WriteAtomicFsync) is .Some(err) {
+                    return .Err(err)
+                }
+                if st.storage_full {
+                    return .Err(.StorageFull { path: path.clone() })
+                }
+                if parent_of_norm(norm) is .Some(p) {
+                    if st.nodes.get_view(p) is .Some(pnode) {
+                        if pnode.kind != .Dir {
+                            return .Err(.InvalidPath { path: path.clone(), detail: "parent is not a dir" })
+                        }
+                        if (pnode.mode & 0x80u32) == 0u32 {
+                            return .Err(.PermissionDenied { path: path.clone() })
+                        }
+                    } else {
+                        ensure_parents(mut st, norm)
+                    }
+                }
+                if st.nodes.get_view(norm) is .Some(existing) {
+                    if existing.kind == .Dir {
+                        return .Err(.InvalidPath { path: path.clone(), detail: "target is a directory" })
+                    }
+                }
+                let ino = alloc_inode(mut st)
+                let logical = payload.len()
+                let alloc = default_allocated_bytes(logical)
+                st.nodes.insert(norm.clone(), MockFsNode {
+                    identity: deslop_model.FileIdentity.from_posix(1u64, ino, false),
+                    kind: .File,
+                    bytes: move payload,
+                    logical_bytes: logical,
+                    allocated_bytes: alloc,
+                    is_dataless: false,
+                    mode: 0x180u32, // 0o600 matching `std.os.save_atomic`
+                    modified_secs: 1_700_000_000i64,
+                    nlink: 1u64,
+                    symlink_target: "",
+                })
+                .Ok(())
+            },
+        )
+        res?
+    }
+}
+
+// ============================================================================
+// MockProcessProbe + MockProcessCtrl
+// ============================================================================
+
+/// Recorded external command invocation observed by `MockProcessProbe`.
+@derive(Eq, Show)
+pub struct RecordedCommand {
+    pub program: str,
+    pub args: Vec<str>,
+    pub timeout_ms: u64,
+    pub extra_path: Option<str>,
+}
+
+priv struct MockProcessState {
+    uid: u32,
+    processes: Vec<deslop_model.ProcessEntry>,
+    snapshot_error: Option<deslop_model.ProcessError>,
+    lookup_error: Option<deslop_model.ProcessError>,
+    command_queues: Map<str, Vec<Result<deslop_model.CommandOutput, deslop_model.ProcessError>>>,
+    command_defaults: Map<str, Result<deslop_model.CommandOutput, deslop_model.ProcessError>>,
+    fallback_command: Result<deslop_model.CommandOutput, deslop_model.ProcessError>,
+    augmented_path_value: str,
+    recorded_commands: Vec<RecordedCommand>,
+    snapshot_calls: u64,
+    lookup_calls: Vec<u32>,
+}
+
+priv fn empty_mock_process_state() -> MockProcessState {
+    MockProcessState {
+        uid: 501u32,
+        processes: [],
+        snapshot_error: .None,
+        lookup_error: .None,
+        command_queues: Map.new(),
+        command_defaults: Map.new(),
+        fallback_command: .Err(.Unavailable { detail: "no mock command response configured" }),
+        augmented_path_value: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        recorded_commands: [],
+        snapshot_calls: 0u64,
+        lookup_calls: [],
+    }
+}
+
+/// Control service paired with `MockProcessProbe`.
+pub shareable service MockProcessCtrl {
+    /// Sets the UID answered by `ProcessProbe.current_uid()`.
+    fn set_uid(uid: u32)
+    /// Replaces the process table returned by `snapshot()` and queried by `lookup_pid()`.
+    fn set_processes(entries: Vec<deslop_model.ProcessEntry>)
+    /// Appends one `ProcessEntry` to the mock process table.
+    fn add_process(entry: deslop_model.ProcessEntry)
+    /// Injects (or clears) a failure returned by `snapshot()`.
+    fn set_snapshot_error(err: Option<deslop_model.ProcessError>)
+    /// Injects (or clears) a failure returned by `lookup_pid()`.
+    fn set_lookup_error(err: Option<deslop_model.ProcessError>)
+    /// Configures a persistent reply returned whenever `run_command(program, ...)` is called.
+    fn set_command_result(
+        program: str,
+        res: Result<deslop_model.CommandOutput, deslop_model.ProcessError>,
+    )
+    /// Enqueues a FIFO reply consumed on the next `run_command(program, ...)` call.
+    fn push_command_reply(
+        program: str,
+        res: Result<deslop_model.CommandOutput, deslop_model.ProcessError>,
+    )
+    /// Sets the fallback reply when no per-program reply is configured.
+    fn set_default_command_result(
+        res: Result<deslop_model.CommandOutput, deslop_model.ProcessError>,
+    )
+    /// Sets the string returned by `ProcessProbe.augmented_path(home)`.
+    fn set_augmented_path(path: str)
+    /// Returns every `run_command` call recorded in this `provide` scope.
+    fn recorded_commands() -> Vec<RecordedCommand>
+    /// Returns how many times `snapshot()` was invoked.
+    fn snapshot_call_count() -> u64
+    /// Returns every PID queried via `lookup_pid()`.
+    fn lookup_pid_calls() -> Vec<u32>
+    /// Resets all configured processes, replies, errors, and call logs.
+    fn reset()
+}
+
+/// Deterministic in-memory `ProcessProbe` layer for Wave 2–3 tests.
+pub layer MockProcessProbe: deslop_model.ProcessProbe, MockProcessCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MockProcessState>> =
+        std.sync.Shared.new_mutex<MockProcessState>(empty_mock_process_state())
+
+    fn set_uid(uid: u32) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st.uid = uid
+        })
+    }
+
+    fn set_processes(entries: Vec<deslop_model.ProcessEntry>) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st.processes = entries.clone()
+        })
+    }
+
+    fn add_process(entry: deslop_model.ProcessEntry) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st.processes.push(entry.clone())
+        })
+    }
+
+    fn set_snapshot_error(err: Option<deslop_model.ProcessError>) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st.snapshot_error = err.clone()
+        })
+    }
+
+    fn set_lookup_error(err: Option<deslop_model.ProcessError>) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st.lookup_error = err.clone()
+        })
+    }
+
+    fn set_command_result(
+        program: str,
+        res: Result<deslop_model.CommandOutput, deslop_model.ProcessError>,
+    ) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st.command_defaults.insert(program.clone(), res.clone())
+        })
+    }
+
+    fn push_command_reply(
+        program: str,
+        res: Result<deslop_model.CommandOutput, deslop_model.ProcessError>,
+    ) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            let queue = st.command_queues.remove(program) ?? []
+            queue.push(res.clone())
+            st.command_queues.insert(program.clone(), move queue)
+        })
+    }
+
+    fn set_default_command_result(
+        res: Result<deslop_model.CommandOutput, deslop_model.ProcessError>,
+    ) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st.fallback_command = res.clone()
+        })
+    }
+
+    fn set_augmented_path(path: str) {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st.augmented_path_value = path.clone()
+        })
+    }
+
+    fn recorded_commands() -> Vec<RecordedCommand> {
+        std.sync.Shared.with_mutex<MockProcessState, Vec<RecordedCommand>>(
+            state,
+            |mut st: MockProcessState| -> Vec<RecordedCommand> { st.recorded_commands.clone() },
+        )
+    }
+
+    fn snapshot_call_count() -> u64 {
+        std.sync.Shared.with_mutex<MockProcessState, u64>(
+            state,
+            |mut st: MockProcessState| -> u64 { st.snapshot_calls },
+        )
+    }
+
+    fn lookup_pid_calls() -> Vec<u32> {
+        std.sync.Shared.with_mutex<MockProcessState, Vec<u32>>(
+            state,
+            |mut st: MockProcessState| -> Vec<u32> { st.lookup_calls.clone() },
+        )
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MockProcessState, ()>(state, |mut st: MockProcessState| {
+            st = empty_mock_process_state()
+        })
+    }
+
+    fn snapshot() -> Vec<deslop_model.ProcessEntry> fails { deslop_model.ProcessError } {
+        let res = std.sync.Shared.with_mutex<MockProcessState, Result<Vec<deslop_model.ProcessEntry>, deslop_model.ProcessError>>(
+            state,
+            |mut st: MockProcessState| -> Result<Vec<deslop_model.ProcessEntry>, deslop_model.ProcessError> {
+                st.snapshot_calls += 1u64
+                if st.snapshot_error is .Some(err) {
+                    return .Err(err.clone())
+                }
+                .Ok(st.processes.clone())
+            },
+        )
+        res?
+    }
+
+    fn lookup_pid(pid: u32) -> Option<deslop_model.ProcessEntry>
+        fails { deslop_model.ProcessError }
+    {
+        let res = std.sync.Shared.with_mutex<MockProcessState, Result<Option<deslop_model.ProcessEntry>, deslop_model.ProcessError>>(
+            state,
+            |mut st: MockProcessState| -> Result<Option<deslop_model.ProcessEntry>, deslop_model.ProcessError> {
+                st.lookup_calls.push(pid)
+                if st.lookup_error is .Some(err) {
+                    return .Err(err.clone())
+                }
+                for entry in st.processes {
+                    if entry.pid == pid {
+                        return .Ok(.Some(entry.clone()))
+                    }
+                }
+                .Ok(.None)
+            },
+        )
+        res?
+    }
+
+    fn current_uid() -> u32 {
+        std.sync.Shared.with_mutex<MockProcessState, u32>(
+            state,
+            |mut st: MockProcessState| -> u32 { st.uid },
+        )
+    }
+
+    fn run_command(
+        program: str,
+        args: [str],
+        timeout_ms: u64,
+        extra_path: Option<str>,
+    ) -> deslop_model.CommandOutput fails { deslop_model.ProcessError } {
+        let recorded = RecordedCommand {
+            program: program.clone(),
+            args: std.slice.to_vec<str>(args),
+            timeout_ms,
+            extra_path: extra_path.clone(),
+        }
+        let res = std.sync.Shared.with_mutex<MockProcessState, Result<deslop_model.CommandOutput, deslop_model.ProcessError>>(
+            state,
+            |mut st: MockProcessState| -> Result<deslop_model.CommandOutput, deslop_model.ProcessError> {
+                st.recorded_commands.push(move recorded)
+                if st.command_queues.remove(program) is .Some(queue) {
+                    if !queue.is_empty() {
+                        let next_reply = queue[0u64].clone()
+                        queue.drop_front(1u64)
+                        if !queue.is_empty() {
+                            st.command_queues.insert(program.clone(), move queue)
+                        }
+                        return next_reply
+                    }
+                }
+                match st.command_defaults.lookup(program) {
+                    .Some(reply) => reply,
+                    .None => st.fallback_command.clone(),
+                }
+            },
+        )
+        res?
+    }
+
+    fn augmented_path(_home: str) -> str {
+        std.sync.Shared.with_mutex<MockProcessState, str>(
+            state,
+            |mut st: MockProcessState| -> str { st.augmented_path_value.clone() },
+        )
+    }
+}
+
+// ============================================================================
+// MockVolumeInfo + MockVolumeCtrl
+// ============================================================================
+
+priv struct MockVolumeState {
+    default_stats: Result<deslop_model.VolumeStats, deslop_model.VolumeError>,
+    stats_queue: Vec<Result<deslop_model.VolumeStats, deslop_model.VolumeError>>,
+    purgeable_bytes: Option<u64>,
+    local_snapshot_count: Option<u64>,
+    statvfs_calls: Vec<str>,
+}
+
+priv fn empty_mock_volume_state() -> MockVolumeState {
+    MockVolumeState {
+        default_stats: .Ok(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 500_000_000_000u64,
+            free: 100_000_000_000u64,
+        }),
+        stats_queue: [],
+        purgeable_bytes: .None,
+        local_snapshot_count: .None,
+        statvfs_calls: [],
+    }
+}
+
+/// Control service paired with `MockVolumeInfo`.
+pub shareable service MockVolumeCtrl {
+    /// Sets the steady-state `VolumeStats` returned by `statvfs` when the transition queue is empty.
+    fn set_volume_stats(stats: deslop_model.VolumeStats)
+    /// Sets a steady-state `VolumeError` returned by `statvfs` when the transition queue is empty.
+    fn set_volume_error(err: deslop_model.VolumeError)
+    /// Enqueues a one-shot `VolumeStats` response (useful for pre-clean -> post-clean deltas).
+    fn push_volume_stats(stats: deslop_model.VolumeStats)
+    /// Enqueues a one-shot `VolumeError` response.
+    fn push_volume_error(err: deslop_model.VolumeError)
+    /// Configures `apfs_purgeable_bytes` return value.
+    fn set_purgeable_bytes(bytes: Option<u64>)
+    /// Configures `apfs_local_snapshot_count` return value.
+    fn set_local_snapshot_count(count: Option<u64>)
+    /// Returns every path passed to `VolumeInfo.statvfs`.
+    fn statvfs_calls() -> Vec<str>
+    /// Resets all stats, queues, and call logs back to defaults.
+    fn reset()
+}
+
+/// Deterministic in-memory `VolumeInfo` layer for Wave 2–3 tests.
+pub layer MockVolumeInfo: deslop_model.VolumeInfo, MockVolumeCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MockVolumeState>> =
+        std.sync.Shared.new_mutex<MockVolumeState>(empty_mock_volume_state())
+
+    fn set_volume_stats(stats: deslop_model.VolumeStats) {
+        std.sync.Shared.with_mutex<MockVolumeState, ()>(state, |mut st: MockVolumeState| {
+            st.default_stats = .Ok(stats.clone())
+        })
+    }
+
+    fn set_volume_error(err: deslop_model.VolumeError) {
+        std.sync.Shared.with_mutex<MockVolumeState, ()>(state, |mut st: MockVolumeState| {
+            st.default_stats = .Err(err.clone())
+        })
+    }
+
+    fn push_volume_stats(stats: deslop_model.VolumeStats) {
+        std.sync.Shared.with_mutex<MockVolumeState, ()>(state, |mut st: MockVolumeState| {
+            st.stats_queue.push(.Ok(stats.clone()))
+        })
+    }
+
+    fn push_volume_error(err: deslop_model.VolumeError) {
+        std.sync.Shared.with_mutex<MockVolumeState, ()>(state, |mut st: MockVolumeState| {
+            st.stats_queue.push(.Err(err.clone()))
+        })
+    }
+
+    fn set_purgeable_bytes(bytes: Option<u64>) {
+        std.sync.Shared.with_mutex<MockVolumeState, ()>(state, |mut st: MockVolumeState| {
+            st.purgeable_bytes = bytes
+        })
+    }
+
+    fn set_local_snapshot_count(count: Option<u64>) {
+        std.sync.Shared.with_mutex<MockVolumeState, ()>(state, |mut st: MockVolumeState| {
+            st.local_snapshot_count = count
+        })
+    }
+
+    fn statvfs_calls() -> Vec<str> {
+        std.sync.Shared.with_mutex<MockVolumeState, Vec<str>>(
+            state,
+            |mut st: MockVolumeState| -> Vec<str> { st.statvfs_calls.clone() },
+        )
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MockVolumeState, ()>(state, |mut st: MockVolumeState| {
+            st = empty_mock_volume_state()
+        })
+    }
+
+    fn statvfs(path: str) -> deslop_model.VolumeStats fails { deslop_model.VolumeError } {
+        let res = std.sync.Shared.with_mutex<MockVolumeState, Result<deslop_model.VolumeStats, deslop_model.VolumeError>>(
+            state,
+            |mut st: MockVolumeState| -> Result<deslop_model.VolumeStats, deslop_model.VolumeError> {
+                st.statvfs_calls.push(path.clone())
+                if !st.stats_queue.is_empty() {
+                    let next_item = st.stats_queue[0u64].clone()
+                    st.stats_queue.drop_front(1u64)
+                    return next_item
+                }
+                st.default_stats.clone()
+            },
+        )
+        res?
+    }
+
+    fn apfs_purgeable_bytes(_path: str, _free_bytes: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex<MockVolumeState, Option<u64>>(
+            state,
+            |mut st: MockVolumeState| -> Option<u64> { st.purgeable_bytes },
+        )
+    }
+
+    fn apfs_local_snapshot_count() -> Option<u64> {
+        std.sync.Shared.with_mutex<MockVolumeState, Option<u64>>(
+            state,
+            |mut st: MockVolumeState| -> Option<u64> { st.local_snapshot_count },
+        )
+    }
+}
+
+// ============================================================================
+// MockDesktopBridge + MockDesktopCtrl
+// ============================================================================
+
+/// Recorded folder picker invocation observed by `MockDesktopBridge`.
+@derive(Eq, Show)
+pub struct FolderPickCall {
+    pub title: str,
+    pub start_dir: Option<str>,
+    pub allows_multiple: bool,
+}
+
+priv struct MockDesktopState {
+    platform: deslop_model.PlatformKind,
+    fda_status: deslop_model.FullDiskAccessStatus,
+    pick_replies: Vec<Option<Vec<str>>>,
+    next_error: Option<deslop_model.DesktopError>,
+    revealed_paths: Vec<str>,
+    activity_monitor_opens: u64,
+    opened_links: Vec<deslop_model.ExternalLinkKind>,
+    folder_pick_calls: Vec<FolderPickCall>,
+    fda_probe_homes: Vec<str>,
+}
+
+priv fn empty_mock_desktop_state() -> MockDesktopState {
+    MockDesktopState {
+        platform: .Macos,
+        fda_status: deslop_model.FullDiskAccessStatus {
+            state: .Granted,
+            checked_paths: [],
+            denied_paths: [],
+        },
+        pick_replies: [],
+        next_error: .None,
+        revealed_paths: [],
+        activity_monitor_opens: 0u64,
+        opened_links: [],
+        folder_pick_calls: [],
+        fda_probe_homes: [],
+    }
+}
+
+/// Control service paired with `MockDesktopBridge`.
+pub shareable service MockDesktopCtrl {
+    /// Sets the `PlatformKind` returned by `DesktopBridge.platform()`.
+    fn set_platform(kind: deslop_model.PlatformKind)
+    /// Sets the `FullDiskAccessStatus` returned by `DesktopBridge.probe_full_disk_access`.
+    fn set_fda_status(status: deslop_model.FullDiskAccessStatus)
+    /// Enqueues a FIFO reply for `DesktopBridge.pick_folders` (`.None` simulates Cancel).
+    fn push_pick_folders_reply(reply: Option<Vec<str>>)
+    /// Injects a one-shot `DesktopError` for the next fallible `DesktopBridge` call.
+    fn set_next_error(err: Option<deslop_model.DesktopError>)
+    /// Returns every path passed to `reveal_in_finder`.
+    fn revealed_paths() -> Vec<str>
+    /// Returns how many times `open_activity_monitor` was called.
+    fn activity_monitor_opens() -> u64
+    /// Returns every `ExternalLinkKind` passed to `open_external_link`.
+    fn opened_links() -> Vec<deslop_model.ExternalLinkKind>
+    /// Returns every `pick_folders` invocation recorded.
+    fn folder_pick_calls() -> Vec<FolderPickCall>
+    /// Returns every `home` path passed to `probe_full_disk_access`.
+    fn fda_probe_homes() -> Vec<str>
+    /// Resets all queued replies, errors, and call logs.
+    fn reset()
+}
+
+/// Deterministic in-memory `DesktopBridge` layer for Wave 2–3 tests.
+pub layer MockDesktopBridge: deslop_model.DesktopBridge, MockDesktopCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MockDesktopState>> =
+        std.sync.Shared.new_mutex<MockDesktopState>(empty_mock_desktop_state())
+
+    fn set_platform(kind: deslop_model.PlatformKind) {
+        std.sync.Shared.with_mutex<MockDesktopState, ()>(state, |mut st: MockDesktopState| {
+            st.platform = kind
+        })
+    }
+
+    fn set_fda_status(status: deslop_model.FullDiskAccessStatus) {
+        std.sync.Shared.with_mutex<MockDesktopState, ()>(state, |mut st: MockDesktopState| {
+            st.fda_status = status.clone()
+        })
+    }
+
+    fn push_pick_folders_reply(reply: Option<Vec<str>>) {
+        std.sync.Shared.with_mutex<MockDesktopState, ()>(state, |mut st: MockDesktopState| {
+            st.pick_replies.push(reply.clone())
+        })
+    }
+
+    fn set_next_error(err: Option<deslop_model.DesktopError>) {
+        std.sync.Shared.with_mutex<MockDesktopState, ()>(state, |mut st: MockDesktopState| {
+            st.next_error = err.clone()
+        })
+    }
+
+    fn revealed_paths() -> Vec<str> {
+        std.sync.Shared.with_mutex<MockDesktopState, Vec<str>>(
+            state,
+            |mut st: MockDesktopState| -> Vec<str> { st.revealed_paths.clone() },
+        )
+    }
+
+    fn activity_monitor_opens() -> u64 {
+        std.sync.Shared.with_mutex<MockDesktopState, u64>(
+            state,
+            |mut st: MockDesktopState| -> u64 { st.activity_monitor_opens },
+        )
+    }
+
+    fn opened_links() -> Vec<deslop_model.ExternalLinkKind> {
+        std.sync.Shared.with_mutex<MockDesktopState, Vec<deslop_model.ExternalLinkKind>>(
+            state,
+            |mut st: MockDesktopState| -> Vec<deslop_model.ExternalLinkKind> {
+                st.opened_links.clone()
+            },
+        )
+    }
+
+    fn folder_pick_calls() -> Vec<FolderPickCall> {
+        std.sync.Shared.with_mutex<MockDesktopState, Vec<FolderPickCall>>(
+            state,
+            |mut st: MockDesktopState| -> Vec<FolderPickCall> { st.folder_pick_calls.clone() },
+        )
+    }
+
+    fn fda_probe_homes() -> Vec<str> {
+        std.sync.Shared.with_mutex<MockDesktopState, Vec<str>>(
+            state,
+            |mut st: MockDesktopState| -> Vec<str> { st.fda_probe_homes.clone() },
+        )
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MockDesktopState, ()>(state, |mut st: MockDesktopState| {
+            st = empty_mock_desktop_state()
+        })
+    }
+
+    fn platform() -> deslop_model.PlatformKind {
+        std.sync.Shared.with_mutex<MockDesktopState, deslop_model.PlatformKind>(
+            state,
+            |mut st: MockDesktopState| -> deslop_model.PlatformKind { st.platform },
+        )
+    }
+
+    fn probe_full_disk_access(home: str) -> deslop_model.FullDiskAccessStatus {
+        std.sync.Shared.with_mutex<MockDesktopState, deslop_model.FullDiskAccessStatus>(
+            state,
+            |mut st: MockDesktopState| -> deslop_model.FullDiskAccessStatus {
+                st.fda_probe_homes.push(home.clone())
+                st.fda_status.clone()
+            },
+        )
+    }
+
+    fn reveal_in_finder(path: str) fails { deslop_model.DesktopError } {
+        if path.is_empty() {
+            fail .InvalidInput { detail: "path to reveal must not be empty" }
+        }
+        let injected = std.sync.Shared.with_mutex<MockDesktopState, Option<deslop_model.DesktopError>>(
+            state,
+            |mut st: MockDesktopState| -> Option<deslop_model.DesktopError> {
+                if st.next_error is .Some(_) {
+                    return std.mem.take(mut st.next_error)
+                }
+                st.revealed_paths.push(path.clone())
+                .None
+            },
+        )
+        if injected is .Some(err) {
+            fail err
+        }
+    }
+
+    fn open_activity_monitor() fails { deslop_model.DesktopError } {
+        let injected = std.sync.Shared.with_mutex<MockDesktopState, Option<deslop_model.DesktopError>>(
+            state,
+            |mut st: MockDesktopState| -> Option<deslop_model.DesktopError> {
+                if st.next_error is .Some(_) {
+                    return std.mem.take(mut st.next_error)
+                }
+                st.activity_monitor_opens += 1u64
+                .None
+            },
+        )
+        if injected is .Some(err) {
+            fail err
+        }
+    }
+
+    fn pick_folders(
+        title: str,
+        start_dir: Option<str>,
+        allows_multiple: bool,
+    ) -> Option<Vec<str>> fails { deslop_model.DesktopError } {
+        let call = FolderPickCall {
+            title: title.clone(),
+            start_dir: start_dir.clone(),
+            allows_multiple,
+        }
+        let res = std.sync.Shared.with_mutex<MockDesktopState, Result<Option<Vec<str>>, deslop_model.DesktopError>>(
+            state,
+            |mut st: MockDesktopState| -> Result<Option<Vec<str>>, deslop_model.DesktopError> {
+                if st.next_error is .Some(_) {
+                    if std.mem.take(mut st.next_error) is .Some(err) {
+                        return .Err(err)
+                    }
+                }
+                st.folder_pick_calls.push(move call)
+                if !st.pick_replies.is_empty() {
+                    let reply = st.pick_replies[0u64].clone()
+                    st.pick_replies.drop_front(1u64)
+                    return .Ok(reply)
+                }
+                .Ok(.None)
+            },
+        )
+        res?
+    }
+
+    fn open_external_link(kind: deslop_model.ExternalLinkKind)
+        fails { deslop_model.DesktopError }
+    {
+        let injected = std.sync.Shared.with_mutex<MockDesktopState, Option<deslop_model.DesktopError>>(
+            state,
+            |mut st: MockDesktopState| -> Option<deslop_model.DesktopError> {
+                if st.next_error is .Some(_) {
+                    return std.mem.take(mut st.next_error)
+                }
+                .None
+            },
+        )
+        if injected is .Some(err) {
+            fail err
+        }
+        if external_link_url(kind).is_none() {
+            fail .NotConfigured { detail: "this link is not configured for this build" }
+        }
+        std.sync.Shared.with_mutex<MockDesktopState, ()>(state, |mut st: MockDesktopState| {
+            st.opened_links.push(kind)
+        })
+    }
+}

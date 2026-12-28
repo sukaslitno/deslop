@@ -1,0 +1,230 @@
+/// Hard safety perimeter guarding agent memory/sessions, credentials, keys, settings, and VCS/lockfiles.
+///
+/// Enforced as an invariant inside path discovery and indexing so NO rule ever yields a protected path.
+namespace deslop_rules
+
+/// Returns whether a single filename is in `NEVER_NAMES` (config, secrets, lockfiles, manifests,
+/// `CLAUDE.md`, `AGENTS.md`, credentials, SSH keys, `.git`). Empty names fail closed (`true`).
+pub fn is_never_name(name: str, platform: deslop_model.PlatformKind) -> bool {
+    if name.is_empty() {
+        return true
+    }
+    let ci = is_case_insensitive_platform(platform)
+    for blocked in never_names_list() {
+        if segment_eq(name, blocked, ci) {
+            return true
+        }
+    }
+    false
+}
+
+/// Byte-level `NEVER_NAMES` check that fails closed (`true`) on non-UTF-8 filenames so invalid
+/// byte sequences can never bypass protection (mirrors Rust `is_never_os_name`).
+pub fn is_never_bytes(name: [u8], platform: deslop_model.PlatformKind) -> bool {
+    let text = try { std.text.from_utf8_slice(name)? } catch {
+        std.Malformed { .. } => return true,
+    }
+    is_never_name(text, platform)
+}
+
+/// Component-level protected-suffix check preserving `.None` placeholders for non-UTF-8 segments so
+/// an invalid segment between `.claude` and `projects` can never collapse unrelated neighbors.
+pub fn is_protected_components(
+    parts: [Option<str>],
+    platform: deslop_model.PlatformKind,
+) -> bool {
+    let ci = is_case_insensitive_platform(platform)
+    let len = parts.len
+    for suffix in protected_suffixes_list() {
+        let slen = suffix.len()
+        if slen == 0u64 || len < slen {
+            continue
+        }
+        let max_start = len - slen
+        for start in 0u64..=max_start {
+            let matched = for j in 0u64..slen {
+                match parts[start + j] {
+                    .Some(actual) => {
+                        if !segment_eq(actual, suffix[j], ci) {
+                            break false
+                        }
+                    },
+                    .None => {
+                        break false
+                    },
+                }
+            } else {
+                true
+            }
+            if matched {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Exact Rust `is_protected` check matching any `PROTECTED_SUFFIXES` component window.
+pub fn is_protected(path: str, platform: deslop_model.PlatformKind) -> bool {
+    let raw_parts = path_components(path, platform is .Windows)
+    let opt_parts: Vec<Option<str>> = [.Some(part.clone()) for part in raw_parts]
+    is_protected_components(opt_parts.view_of(), platform)
+}
+
+/// Comprehensive safety-perimeter guard (defaulting to macOS case-insensitive semantics).
+///
+/// Returns `true` if `path`:
+/// - is empty, root, or equal to `home` itself;
+/// - is the top-level `~/.claude` or `~/.codex` directory itself (while allowing their safe cache leaves
+///   such as `~/.claude/logs`, `~/.claude/shell-snapshots`, `~/.claude/statsig`, `~/.codex/log`, `~/.codex/logs`);
+/// - falls under any protected directory/file suffix (Claude projects/memory/history/skills/..., Codex
+///   sessions/memories/skills/sqlite/history/..., `.cursor`, `.gemini`, `.windsurf`, `.codeium`, `.agents`,
+///   `.ssh`, `.gnupg`, `.aws`, `.kube`, `Library/Keychains`, `Library/Mail`, `Library/Messages`); or
+/// - has a final filename in `NEVER_NAMES` (`CLAUDE.md`, `AGENTS.md`, `settings.json`, `.credentials.json`,
+///   `auth.json`, `config.toml`, `id_ed25519`, `.env`, `.git`, lockfiles, etc.).
+pub fn is_protected_path(path: str, home: str) -> bool {
+    is_protected_path_for(path, home, .Macos)
+}
+
+/// Platform-aware variant of `is_protected_path`.
+pub fn is_protected_path_for(
+    path: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let resolved = expand_tilde_path(trimmed, home, platform)
+    let norm = path_normalize(resolved, platform)
+    if norm.is_empty() {
+        return true
+    }
+    let flavor = path_flavor(platform)
+    if std.path.is_root_in(flavor, norm) {
+        return true
+    }
+    let ci = is_case_insensitive_platform(platform)
+    let norm_home = path_normalize(home, platform)
+    if !norm_home.is_empty() {
+        if segment_eq(norm, norm_home, ci) {
+            return true
+        }
+        // Protect root `~/.claude` and `~/.codex` directories themselves without blocking
+        // explicit safe cache leaves below them.
+        let claude_root = path_join(norm_home, ".claude", platform)
+        let codex_root = path_join(norm_home, ".codex", platform)
+        if segment_eq(norm, claude_root, ci) || segment_eq(norm, codex_root, ci) {
+            return true
+        }
+    }
+    if is_protected(norm, platform) {
+        return true
+    }
+    match path_file_name(norm, platform) {
+        .Some(name) => is_never_name(name, platform),
+        .None => true,
+    }
+}
+
+priv fn expand_tilde_path(
+    raw: str,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> str {
+    if raw == "~" {
+        return home.clone()
+    }
+    if raw.starts_with("~/") || raw.starts_with("~\\") {
+        let rest: view str = raw[2u64..raw.len()]
+        return path_join(home, rest.to_owned(), platform)
+    }
+    raw.clone()
+}
+
+priv fn is_case_insensitive_platform(platform: deslop_model.PlatformKind) -> bool {
+    match platform {
+        .Macos | .Windows => true,
+        .Linux => false,
+    }
+}
+
+priv fn segment_eq(actual: str, expected: str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        std.text.eq_ignore_ascii_case(actual, expected)
+    } else {
+        actual == expected
+    }
+}
+
+priv fn protected_suffixes_list() -> Vec<Vec<str>> {
+    [
+        [".claude", "projects"],
+        [".claude", "todos"],
+        [".claude", "file-history"],
+        [".claude", "history.jsonl"],
+        [".claude", "memory"],
+        [".claude", "agents"],
+        [".claude", "commands"],
+        [".claude", "skills"],
+        [".claude", "hooks"],
+        [".claude", "plugins"],
+        [".claude", "plans"],
+        [".codex", "sessions"],
+        [".codex", "skills"],
+        [".codex", "memories"],
+        [".codex", "archived_sessions"],
+        [".codex", "history.jsonl"],
+        [".codex", "rules"],
+        [".codex", "sqlite"],
+        [".cursor"],
+        [".gemini"],
+        [".windsurf"],
+        [".codeium"],
+        [".agents"],
+        [".ssh"],
+        [".gnupg"],
+        [".aws"],
+        [".kube"],
+        ["Library", "Keychains"],
+        ["Library", "Mail"],
+        ["Library", "Messages"],
+    ]
+}
+
+priv fn never_names_list() -> Vec<str> {
+    [
+        ".git",
+        ".env",
+        ".env.local",
+        ".env.production",
+        "package.json",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "uv.lock",
+        "poetry.lock",
+        "go.mod",
+        "go.sum",
+        "Gemfile.lock",
+        "Cargo.toml",
+        "Cargo.lock",
+        "Podfile",
+        "requirements.txt",
+        "pyproject.toml",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "mcp.json",
+        ".npmrc",
+        ".netrc",
+        "id_ed25519",
+        "settings.json",
+        "settings.local.json",
+        ".credentials.json",
+        "config.toml",
+        "auth.json",
+    ]
+}

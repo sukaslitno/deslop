@@ -1,0 +1,12 @@
+/// Pure cleanup rules catalog, `RuleEnv`, tier/owner/restore policy, agent-data protection,
+/// exact path discovery over `deslop_model.PlatformFs`, and `O(N)` `ExactRuleIndex`.
+///
+/// Module layout (all in `namespace deslop_rules`):
+/// - `catalog.blood`: `POLICY_FINGERPRINT`, `RuleId`, `RuleSpec`, `all_rules`, `is_cold_cache_leaf`
+/// - `safety.blood`: `is_protected`, `is_protected_path`, `is_never_name`, `is_never_bytes`
+/// - `env.blood`: `RuleEnv`, `RuleEnv.from_env`, `RuleEnv.from_host`, `RuleEnv.get_path`
+/// - `path_util.blood`: cross-platform path component helpers matching Rust `Path` semantics
+/// - `policy.blood`: owner, tier, reason, restore, and `costly_regeneration` rules
+/// - `discovery.blood`: `RulePaths`, `paths_for_with_env`, `paths_for_with_env_at`
+/// - `index.blood`: HashDoS-safe `ExactRuleIndex` (`std.SecureMap<str, str>`)
+namespace deslop_rules

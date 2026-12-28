@@ -1,0 +1,995 @@
+/// Exact, owned cache-path discovery over `deslop_model.PlatformFs` (zero FFI).
+///
+/// Never discovers a project artifact by generic folder name: every returned path is an exact
+/// cache leaf below a known application/tool location or user-configured tool cache env var,
+/// and every result is filtered through the hard safety perimeter (`is_protected_path_for`).
+namespace deslop_rules
+
+/// Discovered paths for one rule together with paths that could not be inspected because of
+/// OS/TCC permissions (`EACCES` / `EPERM`).
+@derive(Eq, Show)
+pub struct RulePaths {
+    pub paths: Vec<str>,
+    pub denied_paths: Vec<str>,
+}
+
+/// Constructs an empty `RulePaths`.
+pub fn RulePaths.empty() -> RulePaths {
+    RulePaths { paths: [], denied_paths: [] }
+}
+
+/// Discovers exact cache paths for `rule` using `std.sys.Clock` for `maclogs` age filtering.
+pub fn paths_for_with_env(
+    rule: RuleId,
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+) -> RulePaths needs { deslop_model.PlatformFs, std.sys.Clock } {
+    let now_secs = std.time.wall_ns() / 1_000_000_000i64
+    paths_for_with_env_at(rule, home, env, platform, now_secs)
+}
+
+/// Discovers exact cache paths for a wire rule ID string using `std.sys.Clock`.
+pub fn paths_for_id_with_env(
+    rule_id: str,
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+) -> RulePaths needs { deslop_model.PlatformFs, std.sys.Clock } {
+    let .Some(rule) = RuleId.parse(rule_id) else {
+        return RulePaths.empty()
+    }
+    paths_for_with_env(rule, home, env, platform)
+}
+
+/// Deterministic variant of `paths_for_with_env` taking an explicit wall-clock `now_secs`.
+pub fn paths_for_with_env_at(
+    rule: RuleId,
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+    now_secs: i64,
+) -> RulePaths needs { deslop_model.PlatformFs } {
+    match platform {
+        .Macos => paths_for_macos(rule, home, env, now_secs),
+        .Windows => paths_for_windows(rule, home, env),
+        .Linux => paths_for_linux(rule, home, env),
+    }
+}
+
+/// Deterministic wire-ID variant taking an explicit wall-clock `now_secs`.
+pub fn paths_for_id_with_env_at(
+    rule_id: str,
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+    now_secs: i64,
+) -> RulePaths needs { deslop_model.PlatformFs } {
+    let .Some(rule) = RuleId.parse(rule_id) else {
+        return RulePaths.empty()
+    }
+    paths_for_with_env_at(rule, home, env, platform, now_secs)
+}
+
+/// Pure Windows path list helper for unit tests and Windows discovery.
+pub fn windows_paths_for_locations(
+    rule: RuleId,
+    local: Option<str>,
+    roaming: Option<str>,
+) -> Vec<str> {
+    let paths: Vec<str> = []
+    match rule {
+        .Editors => {
+            if roaming is .Some(r) {
+                paths.push(path_join(r, "Code/Cache", .Windows))
+                paths.push(path_join(r, "Code/CachedData", .Windows))
+                paths.push(path_join(r, "Cursor/Cache", .Windows))
+                paths.push(path_join(r, "Cursor/CachedData", .Windows))
+            }
+        },
+        .Appcache => {
+            if roaming is .Some(r) {
+                paths.push(path_join(r, "Slack/Cache", .Windows))
+                paths.push(path_join(r, "Slack/Code Cache", .Windows))
+            }
+            if local is .Some(l) {
+                paths.push(path_join(l, "slack/Cache", .Windows))
+            }
+        },
+        .Pkg => {
+            if local is .Some(l) {
+                paths.push(path_join(l, "npm-cache", .Windows))
+            }
+        },
+        .Claude
+        | .Codex
+        | .Xcode
+        | .Hf
+        | .Browsers
+        | .Devcaches
+        | .Maclogs
+        | .ReviewModels
+        | .ReviewDev
+        | .Project => {},
+    }
+    paths
+}
+
+priv fn paths_for_windows(
+    rule: RuleId,
+    home: str,
+    env: RuleEnv,
+) -> RulePaths needs { deslop_model.PlatformFs } {
+    let local = env.get_path("LOCALAPPDATA", home, .Windows)
+    let roaming = env.get_path("APPDATA", home, .Windows)
+    let raw = windows_paths_for_locations(rule, local, roaming)
+    let denied: Vec<str> = []
+    collect_checked(move raw, move denied, home, .Windows)
+}
+
+/// Phase 2 placeholder for Linux rules; explicit branch keeps signatures cross-platform.
+priv fn paths_for_linux(
+    _rule: RuleId,
+    _home: str,
+    _env: RuleEnv,
+) -> RulePaths {
+    RulePaths.empty()
+}
+
+priv fn paths_for_macos(
+    rule: RuleId,
+    home: str,
+    env: RuleEnv,
+    now_secs: i64,
+) -> RulePaths needs { deslop_model.PlatformFs } {
+    let xdg = env.get_path("XDG_CACHE_HOME", home, .Macos)
+    let denied: Vec<str> = []
+    let raw: Vec<str> = match rule {
+        .Claude => join_all_mac(
+            home,
+            [".claude/shell-snapshots", ".claude/logs", ".claude/statsig"],
+        ),
+        .Codex => join_all_mac(
+            home,
+            [".codex/log", ".codex/logs", ".cache/codex-runtimes"],
+        ),
+        .Editors => editor_cache_paths(home),
+        .Appcache => app_cache_paths_raw(home, mut denied),
+        .Pkg => pkg_cache_paths_raw(home, env, xdg, mut denied),
+        .Xcode => join_all_mac(
+            home,
+            [
+                "Library/Developer/Xcode/DerivedData",
+                "Library/Developer/Xcode/ModuleCache.noindex",
+                "Library/Developer/Xcode/UserData/Previews/Simulator Devices",
+                "Library/Developer/Xcode/iOS DeviceSupport",
+                "Library/Developer/Xcode/watchOS DeviceSupport",
+                "Library/Developer/Xcode/tvOS DeviceSupport",
+                "Library/Developer/Xcode/visionOS DeviceSupport",
+                "Library/Developer/CoreDevice/Caches",
+                "Library/Developer/CoreDevice/Symbols",
+                "Library/Developer/CoreSimulator/Caches",
+                "Library/Developer/CoreSimulator/Temp",
+                "Library/Developer/CoreSimulator/Devices",
+            ],
+        ),
+        .Hf => {
+            let paths = join_all_mac(
+                home,
+                [".cache/huggingface/hub", ".cache/huggingface/datasets"],
+            )
+            if xdg is .Some(xdg_dir) {
+                paths.push(path_join(xdg_dir, "huggingface/hub", .Macos))
+                paths.push(path_join(xdg_dir, "huggingface/datasets", .Macos))
+            }
+            if env.get_path("HF_HOME", home, .Macos) is .Some(hf) {
+                paths.push(path_join(hf, "hub", .Macos))
+                paths.push(path_join(hf, "datasets", .Macos))
+            }
+            paths
+        },
+        .Browsers => browser_cache_paths(home, mut denied),
+        .Devcaches => dev_cache_paths(home, env, xdg, mut denied),
+        .Maclogs => mac_system_paths(home, now_secs, mut denied),
+        .ReviewModels => {
+            let paths = join_all_mac(
+                home,
+                [".ollama/models", ".lmstudio/models", ".cache/lm-studio/models"],
+            )
+            if env.get_path("OLLAMA_MODELS", home, .Macos) is .Some(ollama) {
+                paths.push(move ollama)
+            }
+            paths
+        },
+        .ReviewDev => review_dev_paths_raw(home, mut denied),
+        .Project => [],
+    }
+    collect_checked(move raw, move denied, home, .Macos)
+}
+
+priv fn pkg_cache_paths_raw(
+    home: str,
+    env: RuleEnv,
+    xdg: Option<str>,
+    mut denied: Vec<str>,
+) -> Vec<str> needs { deslop_model.PlatformFs } {
+    // `.npm/_npx` is deliberately absent: removing it breaks running `npx` commands.
+    let paths = join_all_mac(
+        home,
+        [
+            ".npm/_cacache",
+            ".bun/install/cache",
+            ".cache/uv",
+            ".cache/pip",
+            "Library/Caches/pip",
+            "Library/Caches/pnpm",
+            "Library/Caches/JetBrains",
+            "Library/Caches/ms-playwright",
+            "Library/Caches/Homebrew",
+        ],
+    )
+    push_pnpm_stores(mut paths, path_join(home, "Library/pnpm", .Macos), mut denied)
+    if xdg is .Some(xdg_dir) {
+        paths.push(path_join(xdg_dir, "uv", .Macos))
+        paths.push(path_join(xdg_dir, "pip", .Macos))
+        paths.push(path_join(xdg_dir, "pnpm", .Macos))
+    }
+    let npm_cache: Option<str> = match env.get_path("NPM_CONFIG_CACHE", home, .Macos) {
+        .Some(p) => .Some(p),
+        .None => env.get_path("npm_config_cache", home, .Macos),
+    }
+    if npm_cache is .Some(npm_dir) {
+        paths.push(path_join(npm_dir, "_cacache", .Macos))
+    }
+    if env.get_path("BUN_INSTALL", home, .Macos) is .Some(bun) {
+        paths.push(path_join(bun, "install/cache", .Macos))
+    }
+    if env.get_path("UV_CACHE_DIR", home, .Macos) is .Some(uv) {
+        paths.push(move uv)
+    }
+    if env.get_path("PIP_CACHE_DIR", home, .Macos) is .Some(pip) {
+        paths.push(move pip)
+    }
+    if env.get_path("PNPM_HOME", home, .Macos) is .Some(pnpm_home) {
+        push_pnpm_stores(mut paths, pnpm_home, mut denied)
+    }
+    if env.get_path("HOMEBREW_CACHE", home, .Macos) is .Some(brew) {
+        paths.push(move brew)
+    }
+    if env.get("PLAYWRIGHT_BROWSERS_PATH") is .Some(pw_raw) {
+        if pw_raw != "0" {
+            if env.get_path("PLAYWRIGHT_BROWSERS_PATH", home, .Macos) is .Some(pw) {
+                paths.push(move pw)
+            }
+        }
+    }
+    paths
+}
+
+priv fn review_dev_paths_raw(
+    home: str,
+    mut denied: Vec<str>,
+) -> Vec<str> needs { deslop_model.PlatformFs } {
+    let paths = join_all_mac(
+        home,
+        [
+            "Library/Application Support/MobileSync/Backup",
+            "Library/Developer/Xcode/Archives",
+            ".android/avd",
+            "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+            ".orbstack/data/data.img",
+            ".colima/_lima",
+            "Library/Application Support/Claude/vm_bundles",
+        ],
+    )
+    // Check TCC-protected backup directory readability even when `lstat` succeeds.
+    let mobilesync = path_join(home, "Library/Application Support/MobileSync/Backup", .Macos)
+    if lstat_is_dir(mobilesync) {
+        let _ = read_dir_checked(mobilesync, mut denied)
+    }
+    // Google DriveFS `content_cache` may hold locally edited files waiting to upload.
+    let drivefs = path_join(home, "Library/Application Support/Google/DriveFS", .Macos)
+    for entry in read_dir_checked(drivefs, mut denied) {
+        if is_ascii_digits(entry.name) && entry.kind == .Dir {
+            let acct = path_join(drivefs, entry.name, .Macos)
+            paths.push(path_join(acct, "content_cache", .Macos))
+        }
+    }
+    paths
+}
+
+priv fn editor_cache_paths(home: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let apps = ["Cursor", "Code", "Code - Insiders", "Windsurf", "Antigravity"]
+    let leaves = [
+        "CachedData",
+        "Cache",
+        "GPUCache",
+        "Code Cache",
+        "CachedExtensionVSIXs",
+        "ShaderCache",
+        "DawnWebGPUCache",
+        "DawnGraphiteCache",
+        "logs",
+        "Crashpad/completed",
+    ]
+    let support = path_join(home, "Library/Application Support", .Macos)
+    for app in apps {
+        let app_root = path_join(support, app, .Macos)
+        for cache in leaves {
+            paths.push(path_join(app_root, cache, .Macos))
+        }
+    }
+    paths.push(path_join(home, "Library/Caches/dev.zed.Zed", .Macos))
+    paths.push(path_join(home, "Library/Logs/Zed", .Macos))
+    paths
+}
+
+priv fn app_cache_paths_raw(
+    home: str,
+    mut denied: Vec<str>,
+) -> Vec<str> needs { deslop_model.PlatformFs } {
+    let support = path_join(home, "Library/Application Support", .Macos)
+    let caches = path_join(home, "Library/Caches", .Macos)
+    let paths: Vec<str> = [
+        path_join(caches, "com.figma.Desktop", .Macos),
+        path_join(caches, "com.figma.Desktop.ShipIt", .Macos),
+        path_join(caches, "Arc", .Macos),
+        path_join(caches, "company.thebrowser.Browser", .Macos),
+        path_join(caches, "Dia", .Macos),
+        path_join(caches, "company.thebrowser.dia", .Macos),
+        path_join(caches, "company.thebrowser.dia.helper", .Macos),
+        path_join(caches, "LarkInternational", .Macos),
+        path_join(caches, "Codex", .Macos),
+        path_join(caches, "com.openai.chat", .Macos),
+        path_join(caches, "com.openai.codex", .Macos),
+        path_join(caches, "com.anthropic.claudefordesktop", .Macos),
+        path_join(home, "Library/Logs/Claude", .Macos),
+        path_join(support, "Codex/Crashpad/pending", .Macos),
+        path_join(support, "discord/Cache", .Macos),
+        path_join(support, "discord/Code Cache", .Macos),
+        path_join(support, "discord/GPUCache", .Macos),
+        path_join(support, "discord/DawnWebGPUCache", .Macos),
+        path_join(support, "discord/DawnGraphiteCache", .Macos),
+        path_join(caches, "us.zoom.xos", .Macos),
+        path_join(caches, "ru.keepcoder.Telegram", .Macos),
+        path_join(home, "Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches", .Macos),
+        path_join(support, "Telegram Desktop/tdata/user_data/cache", .Macos),
+        path_join(support, "Telegram Desktop/tdata/user_data/media_cache", .Macos),
+        path_join(caches, "notion.id", .Macos),
+        path_join(caches, "md.obsidian", .Macos),
+        path_join(caches, "com.microsoft.teams2", .Macos),
+        path_join(home, "Library/Containers/com.microsoft.teams2/Data/Library/Caches", .Macos),
+        path_join(
+            home,
+            "Library/Group Containers/UBF8T346G9.com.microsoft.teams/Library/Caches",
+            .Macos,
+        ),
+        path_join(caches, "com.spotify.client", .Macos),
+        path_join(support, "Spotify/PersistentCache", .Macos),
+        path_join(caches, "com.linear", .Macos),
+        path_join(caches, "com.raycast.macos", .Macos),
+        path_join(support, "Steam/htmlcache", .Macos),
+        path_join(support, "Steam/appcache/httpcache", .Macos),
+        path_join(support, "Steam/depotcache", .Macos),
+        path_join(support, "Steam/steamapps/shadercache", .Macos),
+        path_join(support, "Adobe/Common/Media Cache Files", .Macos),
+        path_join(support, "Adobe/Common/Media Cache", .Macos),
+        path_join(caches, "com.getdropbox.dropbox", .Macos),
+        path_join(caches, "com.google.GoogleDrive", .Macos),
+        path_join(support, "Google/DriveFS/Logs", .Macos),
+        path_join(support, "Google/DriveFS/Crashpad/completed", .Macos),
+        path_join(caches, "com.microsoft.OneDrive", .Macos),
+    ]
+    let electron_roots = [
+        path_join(support, "Slack", .Macos),
+        path_join(
+            home,
+            "Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack",
+            .Macos,
+        ),
+        path_join(support, "Claude", .Macos),
+        path_join(support, "Codex", .Macos),
+        path_join(support, "Figma", .Macos),
+        path_join(support, "Notion", .Macos),
+        path_join(support, "obsidian", .Macos),
+        path_join(support, "Linear", .Macos),
+    ]
+    let electron_leaves = electron_app_leaves()
+    for root in electron_roots {
+        push_leaves(mut paths, root, electron_leaves)
+    }
+    let figma_leaves = [
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnWebGPUCache",
+        "DawnGraphiteCache",
+        "Service Worker/CacheStorage",
+    ]
+    append_profile_caches(
+        mut paths,
+        path_join(support, "Figma/DesktopProfile", .Macos),
+        figma_leaves,
+        mut denied,
+    )
+    let chromium_leaves = chromium_root_leaves()
+    let arc_dia = [
+        path_join(support, "Arc/User Data", .Macos),
+        path_join(support, "Dia/User Data", .Macos),
+    ]
+    for user_data in arc_dia {
+        push_leaves(mut paths, user_data, chromium_leaves)
+        paths.push(path_join(user_data, "Crashpad/completed", .Macos))
+        append_chromium_profile_caches(mut paths, user_data, mut denied)
+    }
+    // Sandboxed Telegram for macOS (`appstore` / `stable` / `beta`).
+    let tg_group = path_join(
+        home,
+        "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram",
+        .Macos,
+    )
+    for channel in read_dir_checked(tg_group, mut denied) {
+        if channel.name == "Library"
+            || channel.name == "AgentHarness"
+            || channel.name.starts_with(".")
+            || channel.kind != .Dir
+        {
+            continue
+        }
+        let channel_path = path_join(tg_group, channel.name, .Macos)
+        paths.push(path_join(channel_path, "temp", .Macos))
+        paths.push(path_join(channel_path, "logs", .Macos))
+        for entry in read_dir_checked(channel_path, mut denied) {
+            if entry.name.starts_with("account-") && entry.kind == .Dir {
+                let acct = path_join(channel_path, entry.name, .Macos)
+                paths.push(path_join(acct, "postbox/media", .Macos))
+            }
+        }
+    }
+    // Google DriveFS per-account thumbnail caches (`content_cache` stays in `review_dev`).
+    let drivefs = path_join(support, "Google/DriveFS", .Macos)
+    for entry in read_dir_checked(drivefs, mut denied) {
+        if is_ascii_digits(entry.name) && entry.kind == .Dir {
+            let acct = path_join(drivefs, entry.name, .Macos)
+            paths.push(path_join(acct, "thumbnails_cache", .Macos))
+        }
+    }
+    // Sparkle / Squirrel.Mac (`*.ShipIt`) / electron-updater (`*-updater`) caches.
+    let explicit_roots: Set<str> = Set.new()
+    for p in paths {
+        let _ = explicit_roots.insert(p.clone())
+    }
+    for entry in read_dir_checked(caches, mut denied) {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let entry_path = path_join(caches, entry.name, .Macos)
+        if entry.name == "org.sparkle-project.Sparkle"
+            || entry.name.ends_with(".ShipIt")
+            || entry.name.ends_with("-updater")
+        {
+            paths.push(move entry_path)
+        } else if !explicit_roots.contains(entry_path)
+            && !is_other_rule_cache_root(entry.name)
+            && entry.kind == .Dir
+        {
+            let sparkle = path_join(entry_path, "org.sparkle-project.Sparkle", .Macos)
+            if lstat_exists(sparkle) {
+                paths.push(move sparkle)
+            }
+        }
+    }
+    paths
+}
+
+priv fn browser_cache_paths(
+    home: str,
+    mut denied: Vec<str>,
+) -> Vec<str> needs { deslop_model.PlatformFs } {
+    let paths: Vec<str> = []
+    let caches = path_join(home, "Library/Caches", .Macos)
+    let support = path_join(home, "Library/Application Support", .Macos)
+    let chromium_leaves = chromium_root_leaves()
+    for browser in chromium_browsers() {
+        paths.push(path_join(caches, browser, .Macos))
+        let root = path_join(support, browser, .Macos)
+        push_leaves(mut paths, root, chromium_leaves)
+        paths.push(path_join(root, "Crashpad/completed", .Macos))
+        append_chromium_profile_caches(mut paths, root, mut denied)
+    }
+    // Opera keeps its profile directly in its Application Support root.
+    paths.push(path_join(caches, "com.operasoftware.Opera", .Macos))
+    let opera_leaves = [
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnWebGPUCache",
+        "DawnGraphiteCache",
+        "ShaderCache",
+        "GrShaderCache",
+        "GraphiteDawnCache",
+        "Service Worker/CacheStorage",
+        "Crashpad/completed",
+    ]
+    push_leaves(
+        mut paths,
+        path_join(support, "com.operasoftware.Opera", .Macos),
+        opera_leaves,
+    )
+    // Firefox
+    paths.push(path_join(caches, "Firefox", .Macos))
+    append_profile_caches(
+        mut paths,
+        path_join(support, "Firefox/Profiles", .Macos),
+        ["cache2"],
+        mut denied,
+    )
+    // Zen (Gecko-based)
+    paths.push(path_join(caches, "Zen", .Macos))
+    paths.push(path_join(caches, "app.zen-browser.zen", .Macos))
+    append_profile_caches(
+        mut paths,
+        path_join(support, "zen/Profiles", .Macos),
+        ["cache2"],
+        mut denied,
+    )
+    // Orion (WebKit-based)
+    paths.push(path_join(caches, "com.kagi.kagimacOS", .Macos))
+    // Safari (needs Full Disk Access; reported as YELLOW by policy).
+    let safari_roots = [
+        path_join(caches, "com.apple.Safari", .Macos),
+        path_join(home, "Library/Containers/com.apple.Safari/Data/Library/Caches", .Macos),
+    ]
+    for safari in safari_roots {
+        if lstat_is_dir(safari) {
+            let _ = read_dir_checked(safari, mut denied)
+        }
+        paths.push(safari.clone())
+    }
+    paths
+}
+
+priv fn dev_cache_paths(
+    home: str,
+    env: RuleEnv,
+    xdg: Option<str>,
+    mut denied: Vec<str>,
+) -> Vec<str> needs { deslop_model.PlatformFs } {
+    let xdg_leaves = [
+        "typescript",
+        "node-gyp",
+        "vite",
+        "webpack",
+        "eslint",
+        "prettier",
+        "ruff",
+        "mypy",
+        "torch",
+        "prisma",
+        "puppeteer",
+        "whisper",
+    ]
+    let paths: Vec<str> = []
+    let dot_cache = path_join(home, ".cache", .Macos)
+    for leaf in xdg_leaves {
+        paths.push(path_join(dot_cache, leaf, .Macos))
+    }
+    if xdg is .Some(xdg_dir) {
+        for leaf in xdg_leaves {
+            paths.push(path_join(xdg_dir, leaf, .Macos))
+        }
+    }
+    let static_rels = [
+        ".turbo/cache",
+        ".parcel-cache",
+        "Library/Caches/Yarn",
+        "Library/Caches/node-gyp",
+        "Library/Caches/CocoaPods",
+        "Library/Caches/pypoetry",
+        "Library/Caches/org.swift.swiftpm",
+        "Library/Caches/go-build",
+        "go/pkg/mod/cache",
+        ".cargo/registry/cache",
+        ".cargo/registry/src",
+        ".cargo/registry/index",
+        ".cargo/git/db",
+        ".cargo/git/checkouts",
+        ".rustup/downloads",
+        ".rustup/tmp",
+        ".gradle/caches/build-cache-1",
+        ".android/build-cache",
+        ".android/cache",
+    ]
+    for rel in static_rels {
+        paths.push(path_join(home, rel, .Macos))
+    }
+    if env.get_path("YARN_CACHE_FOLDER", home, .Macos) is .Some(yarn) {
+        paths.push(move yarn)
+    }
+    if env.get_path("GOCACHE", home, .Macos) is .Some(gocache) {
+        paths.push(move gocache)
+    }
+    if env.get_path("GOMODCACHE", home, .Macos) is .Some(gomod) {
+        paths.push(move gomod)
+    }
+    if env.get_path("CARGO_HOME", home, .Macos) is .Some(cargo) {
+        let cargo_rels = [
+            "registry/cache",
+            "registry/src",
+            "registry/index",
+            "git/db",
+            "git/checkouts",
+        ]
+        for rel in cargo_rels {
+            paths.push(path_join(cargo, rel, .Macos))
+        }
+    }
+    if env.get_path("RUSTUP_HOME", home, .Macos) is .Some(rustup) {
+        paths.push(path_join(rustup, "downloads", .Macos))
+        paths.push(path_join(rustup, "tmp", .Macos))
+    }
+    if env.get_path("GRADLE_USER_HOME", home, .Macos) is .Some(gradle) {
+        paths.push(path_join(gradle, "caches/build-cache-1", .Macos))
+    }
+    if env.get_path("ANDROID_HOME", home, .Macos) is .Some(android) {
+        paths.push(path_join(android, ".temp", .Macos))
+        paths.push(path_join(android, "build-cache", .Macos))
+    }
+    let google_caches = path_join(home, "Library/Caches/Google", .Macos)
+    for entry in read_dir_checked(google_caches, mut denied) {
+        if entry.name.starts_with("AndroidStudio") {
+            paths.push(path_join(google_caches, entry.name, .Macos))
+        }
+    }
+    paths
+}
+
+priv fn mac_system_paths(
+    home: str,
+    now_secs: i64,
+    mut denied: Vec<str>,
+) -> Vec<str> needs { deslop_model.PlatformFs } {
+    let paths: Vec<str> = [
+        path_join(home, "Library/Caches/com.apple.QuickLook.thumbnailcache", .Macos),
+        path_join(
+            home,
+            "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard",
+            .Macos,
+        ),
+        path_join(home, "Library/Logs/DiagnosticReports", .Macos),
+    ]
+    let logs_root = path_join(home, "Library/Logs", .Macos)
+    let log_count: u64 = 0u64
+    for entry in read_dir_checked(logs_root, mut denied) {
+        if log_count >= MAX_MAC_LOG_FILES {
+            break
+        }
+        if entry.name == "DiagnosticReports"
+            || entry.name == "Claude"
+            || entry.name == "CrashReporter"
+            || entry.name == "CoreTelephony"
+            || entry.name == "Zed"
+            || entry.name.starts_with(".")
+        {
+            continue
+        }
+        let entry_path = path_join(logs_root, entry.name, .Macos)
+        if entry.kind == .File {
+            if maybe_push_aged_log(entry_path, now_secs, mut paths, mut denied) {
+                log_count += 1u64
+            }
+        } else if entry.kind == .Dir {
+            for child in read_dir_checked(entry_path, mut denied) {
+                if log_count >= MAX_MAC_LOG_FILES {
+                    break
+                }
+                if child.name.starts_with(".") || child.kind != .File {
+                    continue
+                }
+                let child_path = path_join(entry_path, child.name, .Macos)
+                if maybe_push_aged_log(child_path, now_secs, mut paths, mut denied) {
+                    log_count += 1u64
+                }
+            }
+        }
+    }
+    paths
+}
+
+priv fn maybe_push_aged_log(
+    entry_path: str,
+    now_secs: i64,
+    mut paths: Vec<str>,
+    mut denied: Vec<str>,
+) -> bool needs { deslop_model.PlatformFs } {
+    let stat_opt: Option<deslop_model.FileStat> = try {
+        .Some(deslop_model.PlatformFs.lstat(entry_path)?)
+    } catch {
+        deslop_model.FsError.PermissionDenied { .. } => {
+            push_unique(mut denied, entry_path)
+            .None
+        },
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => .None,
+    }
+    let .Some(stat) = stat_opt else {
+        return false
+    }
+    if stat.kind == .File && is_older_than(stat.modified_secs, now_secs, MAC_LOG_MIN_AGE_SECS) {
+        paths.push(entry_path.clone())
+        true
+    } else {
+        false
+    }
+}
+
+priv fn is_older_than(modified_secs: i64, now_secs: i64, min_age_secs: i64) -> bool {
+    if modified_secs > now_secs {
+        false
+    } else if now_secs >= std.i64.MIN + min_age_secs {
+        modified_secs <= now_secs - min_age_secs
+    } else {
+        false
+    }
+}
+
+priv fn push_pnpm_stores(
+    mut paths: Vec<str>,
+    base: str,
+    mut denied: Vec<str>,
+) needs { deslop_model.PlatformFs } {
+    let store = path_join(base, "store", .Macos)
+    for entry in read_dir_checked(store, mut denied) {
+        if entry.name.starts_with("v") && entry.kind == .Dir {
+            paths.push(path_join(store, entry.name, .Macos))
+        }
+    }
+}
+
+priv fn append_profile_caches(
+    mut paths: Vec<str>,
+    profiles: str,
+    children: [str],
+    mut denied: Vec<str>,
+) needs { deslop_model.PlatformFs } {
+    for entry in read_dir_checked(profiles, mut denied) {
+        if entry.kind != .Dir {
+            continue
+        }
+        let profile_path = path_join(profiles, entry.name, .Macos)
+        for child in children {
+            paths.push(path_join(profile_path, child, .Macos))
+        }
+    }
+}
+
+priv fn append_chromium_profile_caches(
+    mut paths: Vec<str>,
+    root: str,
+    mut denied: Vec<str>,
+) needs { deslop_model.PlatformFs } {
+    let root_leaves = chromium_root_leaves()
+    let profile_leaves = [
+        "Code Cache",
+        "GPUCache",
+        "DawnCache",
+        "DawnWebGPUCache",
+        "DawnGraphiteCache",
+        "GrShaderCache",
+        "GraphiteDawnCache",
+        "ShaderCache",
+        "Service Worker/CacheStorage",
+    ]
+    for entry in read_dir_checked(root, mut denied) {
+        if entry.kind != .Dir || entry.name == "Crashpad" || vec_contains_str(root_leaves, entry.name) {
+            continue
+        }
+        let profile_path = path_join(root, entry.name, .Macos)
+        for child in profile_leaves {
+            paths.push(path_join(profile_path, child, .Macos))
+        }
+    }
+}
+
+/// Checks each candidate via `PlatformFs.lstat` (symlink-aware), deduplicates normalized paths,
+/// enforces the hard safety perimeter (`is_protected_path_for`), and records `PermissionDenied`
+/// honestly in `denied_paths`.
+priv fn collect_checked(
+    move raw_paths: Vec<str>,
+    move initial_denied: Vec<str>,
+    home: str,
+    platform: deslop_model.PlatformKind,
+) -> RulePaths needs { deslop_model.PlatformFs } {
+    let seen: Set<str> = Set.new()
+    let seen_denied: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    let denied_paths: Vec<str> = []
+    for d in move initial_denied {
+        let norm_d = path_normalize(d, platform)
+        if !norm_d.is_empty() && seen_denied.insert(norm_d.clone()) {
+            denied_paths.push(move norm_d)
+        }
+    }
+    for raw in move raw_paths {
+        let norm = path_normalize(raw, platform)
+        if norm.is_empty() {
+            continue
+        }
+        if !seen.insert(norm.clone()) {
+            continue
+        }
+        // Hard invariant: NO rule may ever yield a protected agent/user path.
+        if is_protected_path_for(norm, home, platform) {
+            continue
+        }
+        let outcome: u8 = try {
+            let _ = deslop_model.PlatformFs.lstat(norm)?
+            1u8
+        } catch {
+            deslop_model.FsError.PermissionDenied { .. } => 2u8,
+            deslop_model.FsError.NotFound { .. }
+            | deslop_model.FsError.IsSymlink { .. }
+            | deslop_model.FsError.NotEmpty { .. }
+            | deslop_model.FsError.StorageFull { .. }
+            | deslop_model.FsError.InvalidPath { .. }
+            | deslop_model.FsError.Io { .. } => 0u8,
+        }
+        if outcome == 1u8 {
+            paths.push(move norm)
+        } else if outcome == 2u8 {
+            if seen_denied.insert(norm.clone()) {
+                denied_paths.push(move norm)
+            }
+        }
+    }
+    RulePaths { paths, denied_paths }
+}
+
+priv fn read_dir_checked(
+    dir: str,
+    mut denied: Vec<str>,
+) -> Vec<deslop_model.DirItem> needs { deslop_model.PlatformFs } {
+    try { deslop_model.PlatformFs.list_dir(dir)? } catch {
+        deslop_model.FsError.PermissionDenied { .. } => {
+            push_unique(mut denied, dir)
+            []
+        },
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => [],
+    }
+}
+
+priv fn lstat_is_dir(path: str) -> bool needs { deslop_model.PlatformFs } {
+    try {
+        let st = deslop_model.PlatformFs.lstat(path)?
+        st.kind == .Dir
+    } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => false,
+    }
+}
+
+priv fn lstat_exists(path: str) -> bool needs { deslop_model.PlatformFs } {
+    try {
+        let _ = deslop_model.PlatformFs.lstat(path)?
+        true
+    } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => false,
+    }
+}
+
+priv fn join_all_mac(home: str, rels: [str]) -> Vec<str> {
+    [path_join(home, rel, .Macos) for rel in rels]
+}
+
+priv fn push_leaves(mut paths: Vec<str>, root: str, leaves: [str]) {
+    for leaf in leaves {
+        paths.push(path_join(root, leaf, .Macos))
+    }
+}
+
+priv fn push_unique(mut items: Vec<str>, value: str) {
+    for existing in items {
+        if existing == value {
+            return
+        }
+    }
+    items.push(value.clone())
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn electron_app_leaves() -> Vec<str> {
+    [
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnWebGPUCache",
+        "DawnGraphiteCache",
+        "Service Worker/CacheStorage",
+        "Crashpad/completed",
+    ]
+}
+
+priv fn chromium_root_leaves() -> Vec<str> {
+    [
+        "ShaderCache",
+        "GrShaderCache",
+        "GraphiteDawnCache",
+        "GPUPersistentCache",
+        "component_crx_cache",
+        "extensions_crx_cache",
+        "OptGuideOnDeviceModel",
+        "optimization_guide_model_store",
+    ]
+}
+
+priv fn chromium_browsers() -> Vec<str> {
+    [
+        "Google/Chrome",
+        "Google/Chrome Beta",
+        "Google/Chrome Canary",
+        "Google/Chrome Dev",
+        "BraveSoftware/Brave-Browser",
+        "BraveSoftware/Brave-Browser-Beta",
+        "BraveSoftware/Brave-Browser-Nightly",
+        "Microsoft Edge",
+        "Microsoft Edge Beta",
+        "Microsoft Edge Canary",
+        "Microsoft Edge Dev",
+        "Chromium",
+        "Vivaldi",
+    ]
+}
+
+priv fn is_other_rule_cache_root(name: str) -> bool {
+    match name {
+        "com.apple.Safari"
+        | "com.apple.QuickLook.thumbnailcache"
+        | "com.kagi.kagimacOS"
+        | "app.zen-browser.zen"
+        | "Zen"
+        | "Firefox"
+        | "com.operasoftware.Opera"
+        | "dev.zed.Zed"
+        | "org.swift.swiftpm"
+        | "JetBrains"
+        | "ms-playwright"
+        | "Homebrew"
+        | "Yarn"
+        | "CocoaPods"
+        | "pypoetry"
+        | "go-build"
+        | "node-gyp"
+        | "pip"
+        | "pnpm" => true,
+        _ => false,
+    }
+}

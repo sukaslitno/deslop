@@ -1,0 +1,1452 @@
+/// Comprehensive unit tests for `deslop_rules`: catalog parity, hard safety perimeter,
+/// deduplication invariants, `RuleEnv` overrides, tier/owner/reason/restore policy,
+/// `ExactRuleIndex` consistency, platform routing, and TCC permission-denied handling.
+namespace deslop_rules
+
+priv struct MockNode {
+    pub kind: deslop_model.FileKind,
+    pub modified_secs: i64,
+    pub link_target: Option<str> = .None,
+}
+
+priv struct MockFs {
+    pub nodes: Map<str, MockNode>,
+    pub denied_lstat: Set<str>,
+    pub denied_list_dir: Set<str>,
+    pub canonical_overrides: Map<str, str>,
+    pub platform: deslop_model.PlatformKind = .Macos,
+}
+
+priv fn MockFs.new(platform: deslop_model.PlatformKind) -> MockFs {
+    MockFs {
+        nodes: Map.new(),
+        denied_lstat: Set.new(),
+        denied_list_dir: Set.new(),
+        canonical_overrides: Map.new(),
+        platform,
+    }
+}
+
+priv fn MockFs.add_dir(mut fs: MockFs, path: str) {
+    let norm = path_normalize(path, fs.platform)
+    if norm.is_empty() {
+        return
+    }
+    mock_ensure_ancestors(mut fs, norm)
+    fs.nodes.insert(move norm, MockNode { kind: .Dir, modified_secs: 0i64 })
+}
+
+priv fn MockFs.add_dirs(mut fs: MockFs, home: str, rels: [str]) {
+    for rel in rels {
+        fs.add_dir(path_join(home, rel, fs.platform))
+    }
+}
+
+priv fn MockFs.add_file(mut fs: MockFs, path: str, modified_secs: i64) {
+    let norm = path_normalize(path, fs.platform)
+    if norm.is_empty() {
+        return
+    }
+    mock_ensure_ancestors(mut fs, norm)
+    fs.nodes.insert(move norm, MockNode { kind: .File, modified_secs })
+}
+
+priv fn MockFs.add_symlink(mut fs: MockFs, path: str, target: str) {
+    let norm = path_normalize(path, fs.platform)
+    let norm_target = path_normalize(target, fs.platform)
+    if norm.is_empty() {
+        return
+    }
+    mock_ensure_ancestors(mut fs, norm)
+    fs.nodes.insert(
+        norm.clone(),
+        MockNode { kind: .Symlink, modified_secs: 0i64, link_target: .Some(norm_target.clone()) },
+    )
+    fs.canonical_overrides.insert(move norm, move norm_target)
+}
+
+priv fn MockFs.deny_lstat(mut fs: MockFs, path: str) {
+    let norm = path_normalize(path, fs.platform)
+    let _ = fs.denied_lstat.insert(move norm)
+}
+
+priv fn MockFs.deny_list_dir(mut fs: MockFs, path: str) {
+    let norm = path_normalize(path, fs.platform)
+    let _ = fs.denied_list_dir.insert(move norm)
+}
+
+priv fn MockFs.set_canonical(mut fs: MockFs, path: str, canonical: str) {
+    let norm = path_normalize(path, fs.platform)
+    let norm_canon = path_normalize(canonical, fs.platform)
+    fs.canonical_overrides.insert(move norm, move norm_canon)
+}
+
+priv fn mock_ensure_ancestors(mut fs: MockFs, path: str) {
+    let flavor = path_flavor(fs.platform)
+    let cur = path.clone()
+    while std.path.parent_view_in(flavor, cur) is .Some(parent_view) {
+        let parent = parent_view.to_owned()
+        if parent == cur || parent.is_empty() {
+            break
+        }
+        if !fs.nodes.contains(parent) {
+            fs.nodes.insert(parent.clone(), MockNode { kind: .Dir, modified_secs: 0i64 })
+        }
+        cur = move parent
+    }
+}
+
+priv fn mock_direct_children(fs: MockFs, dir: str) -> Vec<deslop_model.DirItem> {
+    let flavor = path_flavor(fs.platform)
+    let norm_dir = path_normalize(dir, fs.platform)
+    let items: Vec<deslop_model.DirItem> = []
+    for key in fs.nodes.keys_view() {
+        if key == norm_dir {
+            continue
+        }
+        if std.path.parent_view_in(flavor, key) is .Some(parent_view) {
+            let parent = path_normalize(parent_view.to_owned(), fs.platform)
+            if parent == norm_dir {
+                if path_file_name(key, fs.platform) is .Some(name) {
+                    if fs.nodes.get_view(key) is .Some(node) {
+                        items.push(deslop_model.DirItem { name: move name, kind: node.kind })
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+priv layer MockPlatformFs(move fs: MockFs): deslop_model.PlatformFs {
+    fn lstat(path: str) -> deslop_model.FileStat fails { deslop_model.FsError } {
+        let norm = path_normalize(path, fs.platform)
+        if fs.denied_lstat.contains(norm) {
+            fail .PermissionDenied { path: norm }
+        }
+        match fs.nodes.get_view(norm) {
+            .Some(node) => deslop_model.FileStat {
+                identity: deslop_model.FileIdentity.from_posix(1u64, 1u64, node.kind == .Dir),
+                kind: node.kind,
+                logical_bytes: 0u64,
+                allocated_bytes: 0u64,
+                modified_secs: node.modified_secs,
+            },
+            .None => fail .NotFound { path: norm },
+        }
+    }
+
+    fn list_dir(dir: str) -> Vec<deslop_model.DirItem> fails { deslop_model.FsError } {
+        let norm = path_normalize(dir, fs.platform)
+        if fs.denied_list_dir.contains(norm) || fs.denied_lstat.contains(norm) {
+            fail .PermissionDenied { path: norm }
+        }
+        match fs.nodes.get_view(norm) {
+            .Some(node) if node.kind == .Dir => mock_direct_children(fs, norm),
+            .Some(_) => fail .InvalidPath { path: norm, detail: "not a directory" },
+            .None => fail .NotFound { path: norm },
+        }
+    }
+
+    fn open_nofollow(path: str) -> deslop_model.FileHandle fails { deslop_model.FsError } {
+        fail .NotFound { path: path.clone() }
+    }
+
+    fn fstat_handle(_handle: deslop_model.FileHandle) -> deslop_model.FileStat fails { deslop_model.FsError } {
+        fail .NotFound { path: "" }
+    }
+
+    fn read_handle(_handle: deslop_model.FileHandle, _max_bytes: u64) -> Vec<u8> fails { deslop_model.FsError } {
+        fail .NotFound { path: "" }
+    }
+
+    fn close_handle(move handle: deslop_model.FileHandle) fails { deslop_model.FsError } {
+        let _ = handle.into_raw()
+    }
+
+    fn close_handle_quiet(move handle: deslop_model.FileHandle) {
+        let _ = handle.into_raw()
+    }
+
+    fn read_link(path: str) -> str fails { deslop_model.FsError } {
+        let norm = path_normalize(path, fs.platform)
+        match fs.nodes.get_view(norm) {
+            .Some(node) => match node.link_target {
+                .Some(target) => target.clone(),
+                .None => fail .InvalidPath { path: norm, detail: "not a symlink" },
+            },
+            .None => fail .NotFound { path: norm },
+        }
+    }
+
+    fn canonicalize(path: str) -> str fails { deslop_model.FsError } {
+        let norm = path_normalize(path, fs.platform)
+        if fs.denied_lstat.contains(norm) {
+            fail .PermissionDenied { path: norm }
+        }
+        if fs.canonical_overrides.get_cloned(norm) is .Some(mapped) {
+            return mapped
+        }
+        if fs.nodes.contains(norm) {
+            norm
+        } else {
+            fail .NotFound { path: norm }
+        }
+    }
+
+    fn chmod_writable(_path: str) fails { deslop_model.FsError } {}
+    fn unlink_nofollow(_path: str) fails { deslop_model.FsError } {}
+    fn rmdir_nofollow(_path: str) fails { deslop_model.FsError } {}
+    fn write_atomic_fsync(_path: str, _data: [u8]) fails { deslop_model.FsError } {}
+}
+
+priv fn has_path(paths: Vec<str>, needle: str) -> bool {
+    for p in paths {
+        if p == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mac_join(home: str, rel: str) -> str {
+    path_join(home, rel, .Macos)
+}
+
+test "rule catalog matches exact Rust IDs, order, tiers, categories, platforms, and policy fingerprint" {
+    assert policy_fingerprint() == "2026-12-17-snapshot-v4"
+    assert MAC_LOG_MIN_AGE_SECS == 86_400i64
+
+    let rules = all_rules()
+    assert rules.len() == 13u64
+    assert RuleId.discoverable().len() == 12u64
+
+    let expected_ids = [
+        "claude",
+        "codex",
+        "editors",
+        "appcache",
+        "pkg",
+        "xcode",
+        "hf",
+        "browsers",
+        "devcaches",
+        "maclogs",
+        "review_models",
+        "review_dev",
+        "project",
+    ]
+    for i in 0u64..13u64 {
+        assert rules[i].id_str == expected_ids[i]
+        assert rules[i].id.as_str() == expected_ids[i]
+        assert RuleId.parse(expected_ids[i]) == .Some(rules[i].id)
+    }
+    assert RuleId.parse("unknown_rule") is .None
+    assert rule_for_id("nonexistent") is .None
+
+    // Verify all 7 CleanupCategoryId variants are represented.
+    assert cleanup_category_id("claude") == .Some(.AgentCaches)
+    assert cleanup_category_id("codex") == .Some(.AgentCaches)
+    assert cleanup_category_id("editors") == .Some(.EditorCaches)
+    assert cleanup_category_id("appcache") == .Some(.ApplicationCaches)
+    assert cleanup_category_id("browsers") == .Some(.ApplicationCaches)
+    assert cleanup_category_id("maclogs") == .Some(.ApplicationCaches)
+    assert cleanup_category_id("pkg") == .Some(.PackageCaches)
+    assert cleanup_category_id("xcode") == .Some(.DeveloperCaches)
+    assert cleanup_category_id("devcaches") == .Some(.DeveloperCaches)
+    assert cleanup_category_id("review_dev") == .Some(.DeveloperCaches)
+    assert cleanup_category_id("hf") == .Some(.ModelCaches)
+    assert cleanup_category_id("review_models") == .Some(.ModelCaches)
+    assert cleanup_category_id("project") == .Some(.ProjectArtifacts)
+
+    // Verify tiers, actions, probes, and platform support.
+    let editors = rule_spec(.Editors)
+    assert editors.tier == .Green && editors.required_probe == .OwnerAndSqlite
+    assert rule_supports_platform(editors, .Macos)
+    assert rule_supports_platform(editors, .Windows)
+    assert !rule_supports_platform(editors, .Linux)
+
+    let review_models = rule_spec(.ReviewModels)
+    let review_dev = rule_spec(.ReviewDev)
+    assert review_models.tier == .Red && review_models.action == .Manual
+    assert review_dev.tier == .Red && review_dev.action == .Manual
+    assert review_dev.title == "Data to review manually"
+    assert review_models.manual is .Some(_) && review_dev.manual is .Some(_)
+
+    // Cold cache leaves and APFS CoW approximate markers.
+    assert is_cold_cache_leaf("/Users/t/Library/Application Support/Code/CachedExtensionVSIXs")
+    assert is_cold_cache_leaf("/Users/t/Library/Caches/com.figma.Desktop.ShipIt")
+    assert is_cold_cache_leaf("/Users/t/Library/Caches/orca-updater")
+    assert is_cold_cache_leaf("/Users/t/Library/Caches/Foo/org.sparkle-project.Sparkle")
+    assert is_cold_cache_leaf("/Users/t/Library/Developer/Xcode/iOS DeviceSupport")
+    assert is_cold_cache_leaf("/Users/t/Library/Application Support/Codex/Crashpad/pending")
+    assert is_cold_cache_leaf("/Users/t/Library/Logs/DiagnosticReports")
+    assert is_cold_cache_leaf("/Users/t/Library/Logs/Claude")
+    assert !is_cold_cache_leaf("/Users/t/Library/Caches/Google/Chrome")
+
+    assert is_cow_approximate_cache("pkg", "uv")
+    assert is_cow_approximate_cache("pkg", "pnpm")
+    assert !is_cow_approximate_cache("pkg", "npm")
+    assert !is_cow_approximate_cache("devcaches", "uv")
+}
+
+test "hard safety perimeter protects agent memory, sessions, credentials, settings, keys, and non-UTF-8" {
+    let home = "/Users/tester"
+
+    // Exact Rust `protected_fragments_match_real_absolute_paths` assertions.
+    assert is_protected(mac_join(home, ".claude/projects"), .Macos)
+    assert is_protected(mac_join(home, ".claude/projects/deep/nested"), .Macos)
+    assert is_protected(mac_join(home, ".claude/todos"), .Macos)
+    assert is_protected(mac_join(home, ".claude/file-history"), .Macos)
+    assert is_protected(mac_join(home, ".codex/sessions"), .Macos)
+    assert is_protected(mac_join(home, ".codex/sessions/deep/nested"), .Macos)
+    assert !is_protected(mac_join(home, ".claude/logs"), .Macos)
+    assert !is_protected(mac_join(home, ".claude-backup/projects"), .Macos)
+    assert !is_protected(mac_join(home, ".claude/projects-backup"), .Macos)
+    assert !is_protected(mac_join(home, ".codex/sessions-backup"), .Macos)
+
+    // Case-insensitivity on macOS vs case-sensitivity on Linux.
+    assert is_protected(mac_join(home, ".CLAUDE/MEMORY"), .Macos)
+    assert is_protected(mac_join(home, ".codex/SKILLS/foo"), .Macos)
+    assert is_protected(mac_join(home, ".CODEX/SESSIONS/keep"), .Macos)
+    assert is_protected(mac_join(home, ".Claude/Projects/keep"), .Macos)
+    assert is_protected(mac_join(home, ".cursor/rules"), .Macos)
+    assert is_protected(mac_join(home, ".gemini"), .Macos)
+    assert is_protected(mac_join(home, ".windsurf/data"), .Macos)
+    assert is_protected(mac_join(home, ".codeium/cfg"), .Macos)
+    assert is_protected(mac_join(home, ".agents/skills"), .Macos)
+    assert is_protected(mac_join(home, ".ssh/id_rsa"), .Macos)
+    assert is_protected(mac_join(home, ".gnupg/pubring.kbx"), .Macos)
+    assert is_protected(mac_join(home, ".aws/credentials"), .Macos)
+    assert is_protected(mac_join(home, ".kube/config"), .Macos)
+    assert is_protected(mac_join(home, "library/keychains"), .Macos)
+    assert is_protected(mac_join(home, "Library/Mail/V10"), .Macos)
+    assert is_protected(mac_join(home, "Library/Messages/chat.db"), .Macos)
+    assert !is_protected(mac_join(home, ".CLAUDE/MEMORY"), .Linux)
+    assert is_protected(mac_join(home, ".claude/memory"), .Linux)
+
+    // `NEVER_NAMES` and non-UTF-8 fail-closed checks.
+    assert is_never_name("AGENTS.md", .Macos)
+    assert is_never_name("agents.md", .Macos)
+    assert is_never_name("CLAUDE.md", .Macos)
+    assert is_never_name("ID_ED25519", .Macos)
+    assert is_never_name("bun.lock", .Macos)
+    assert is_never_name("settings.json", .Macos)
+    assert is_never_name("settings.local.json", .Macos)
+    assert is_never_name(".credentials.json", .Macos)
+    assert is_never_name("config.toml", .Macos)
+    assert is_never_name("auth.json", .Macos)
+    assert is_never_name("", .Macos)
+    assert !is_never_name("agents.md", .Linux)
+    assert is_never_name("AGENTS.md", .Linux)
+
+    let bad_utf8: [u8; 10] = [98u8, 97u8, 100u8, 45u8, 255u8, 45u8, 110u8, 97u8, 109u8, 101u8]
+    assert is_never_bytes(bad_utf8, .Macos)
+
+    // Non-UTF-8 segment placeholder between `.claude` and `projects` must NOT collapse.
+    let tricky: Vec<Option<str>> = [
+        .Some("Users"),
+        .Some("tester"),
+        .Some(".claude"),
+        .None,
+        .Some("projects"),
+    ]
+    assert !is_protected_components(tricky.view_of(), .Macos)
+
+    // Comprehensive `is_protected_path(path, home)` coverage.
+    assert is_protected_path("", home)
+    assert is_protected_path("/", home)
+    assert is_protected_path(home, home)
+    assert is_protected_path(mac_join(home, ".claude"), home)
+    assert is_protected_path(mac_join(home, ".codex"), home)
+    assert is_protected_path(mac_join(home, ".claude/projects"), home)
+    assert is_protected_path(mac_join(home, ".claude/history.jsonl"), home)
+    assert is_protected_path(mac_join(home, ".claude/settings.json"), home)
+    assert is_protected_path(mac_join(home, ".claude/.credentials.json"), home)
+    assert is_protected_path(mac_join(home, ".claude/CLAUDE.md"), home)
+    assert is_protected_path(mac_join(home, ".codex/sessions/2026"), home)
+    assert is_protected_path(mac_join(home, ".codex/history.jsonl"), home)
+    assert is_protected_path(mac_join(home, ".codex/auth.json"), home)
+    assert is_protected_path(mac_join(home, ".codex/config.toml"), home)
+    assert is_protected_path(mac_join(home, ".codex/AGENTS.md"), home)
+    assert is_protected_path(mac_join(home, ".codex/memories/notes"), home)
+    assert is_protected_path(mac_join(home, ".codex/skills/custom"), home)
+    assert is_protected_path("~/.ssh/id_ed25519", home)
+    assert is_protected_path("~/.gnupg/secring.gpg", home)
+    assert is_protected_path("~/Library/Keychains/login.keychain-db", home)
+
+    // Safe agent cache leaves MUST remain eligible.
+    assert !is_protected_path(mac_join(home, ".claude/logs"), home)
+    assert !is_protected_path(mac_join(home, ".claude/shell-snapshots"), home)
+    assert !is_protected_path(mac_join(home, ".claude/statsig"), home)
+    assert !is_protected_path(mac_join(home, ".codex/log"), home)
+    assert !is_protected_path(mac_join(home, ".codex/logs"), home)
+    assert !is_protected_path(mac_join(home, ".cache/codex-runtimes"), home)
+}
+
+test "zero protected paths ever emitted by any rule even under adversarial RuleEnv" {
+    let home = "/Users/tester"
+    let fs = MockFs.new(.Macos)
+    fs.add_dirs(
+        home,
+        [
+            ".claude/shell-snapshots",
+            ".claude/logs",
+            ".claude/statsig",
+            ".claude/projects",
+            ".claude/memory",
+            ".claude/skills",
+            ".claude/todos",
+            ".claude/file-history",
+            ".claude/agents",
+            ".claude/commands",
+            ".claude/hooks",
+            ".claude/plugins",
+            ".claude/plans",
+            ".codex/log",
+            ".codex/logs",
+            ".codex/sessions",
+            ".codex/skills",
+            ".codex/memories",
+            ".codex/archived_sessions",
+            ".codex/rules",
+            ".codex/sqlite",
+            ".cache/codex-runtimes",
+            ".ssh",
+            ".gnupg",
+            "Library/Keychains",
+        ],
+    )
+    fs.add_file(mac_join(home, ".claude/settings.json"), 100i64)
+    fs.add_file(mac_join(home, ".claude/.credentials.json"), 100i64)
+    fs.add_file(mac_join(home, ".claude/CLAUDE.md"), 100i64)
+    fs.add_file(mac_join(home, ".claude/history.jsonl"), 100i64)
+    fs.add_file(mac_join(home, ".codex/auth.json"), 100i64)
+    fs.add_file(mac_join(home, ".codex/config.toml"), 100i64)
+    fs.add_file(mac_join(home, ".codex/AGENTS.md"), 100i64)
+
+    // Adversarially redirect cache env vars onto protected paths!
+    let env = RuleEnv.from_pairs([
+        ("UV_CACHE_DIR", "~/.claude/projects"),
+        ("HOMEBREW_CACHE", "~/.codex/sessions"),
+        ("PIP_CACHE_DIR", "~/.ssh"),
+        ("HF_HOME", "~/.claude"),
+        ("OLLAMA_MODELS", "~/.claude/memory"),
+        ("GOCACHE", "~/.gnupg"),
+        ("YARN_CACHE_FOLDER", "~/Library/Keychains"),
+        ("PLAYWRIGHT_BROWSERS_PATH", "~/.claude/settings.json"),
+    ])
+
+    provide { MockPlatformFs(move fs) } {
+        let now = 200_000i64
+        for rule in RuleId.discoverable() {
+            let discovered = paths_for_with_env_at(rule, home, env, .Macos, now)
+            for p in discovered.paths {
+                assert !is_protected_path(p, home)
+            }
+        }
+        let claude = paths_for_with_env_at(.Claude, home, env, .Macos, now)
+        assert claude.paths.len() == 3u64
+        assert has_path(claude.paths, mac_join(home, ".claude/shell-snapshots"))
+        assert has_path(claude.paths, mac_join(home, ".claude/logs"))
+        assert has_path(claude.paths, mac_join(home, ".claude/statsig"))
+
+        let codex = paths_for_with_env_at(.Codex, home, env, .Macos, now)
+        assert codex.paths.len() == 3u64
+        assert has_path(codex.paths, mac_join(home, ".codex/log"))
+        assert has_path(codex.paths, mac_join(home, ".codex/logs"))
+        assert has_path(codex.paths, mac_join(home, ".cache/codex-runtimes"))
+    }
+}
+
+test "zero duplicate paths within or across all rules including uv, pnpm, logs, and Sparkle" {
+    let home = "/Users/tester"
+    let fs = MockFs.new(.Macos)
+    fs.add_dirs(
+        home,
+        [
+            ".claude/logs",
+            ".codex/logs",
+            ".npm/_cacache",
+            ".bun/install/cache",
+            ".cache/uv",
+            ".cache/pip",
+            "Library/Caches/pip",
+            "Library/Caches/pnpm",
+            "Library/Caches/Homebrew",
+            "Library/Caches/JetBrains",
+            "Library/Caches/ms-playwright",
+            "Library/pnpm/store/v10",
+            "Library/pnpm/store/v3",
+            "Library/Caches/Dia",
+            "Library/Caches/company.thebrowser.dia/org.sparkle-project.Sparkle",
+            "Library/Caches/com.example.App/org.sparkle-project.Sparkle",
+            "Library/Caches/orca-updater",
+            "Library/Logs/Claude",
+            "Library/Logs/Zed",
+            "Library/Logs/DiagnosticReports",
+            "Library/Caches/dev.zed.Zed",
+            "Library/Caches/Google/Chrome",
+            "Library/Caches/Google/AndroidStudio2024.1",
+            "Library/Application Support/Google/Chrome/Default/GPUCache",
+            "Library/Application Support/Google/DriveFS/12345/thumbnails_cache",
+            "Library/Application Support/Google/DriveFS/12345/content_cache",
+            "Library/Application Support/Claude/Cache",
+            "Library/Application Support/Claude/vm_bundles",
+            "Library/Developer/Xcode/DerivedData",
+            "Library/Developer/Xcode/Archives",
+            ".cache/vite",
+            ".cache/huggingface/hub",
+            ".ollama/models",
+            ".android/build-cache",
+            ".android/avd",
+            "Library/Caches/com.apple.QuickLook.thumbnailcache",
+        ],
+    )
+    let now = 500_000i64
+    let old = now - 172_800i64
+    fs.add_file(mac_join(home, "Library/Logs/Zed/Zed.log"), old)
+    fs.add_file(mac_join(home, "Library/Logs/Claude/app.log"), old)
+    fs.add_file(mac_join(home, "Library/Logs/old.log"), old)
+
+    // Intentionally set overlapping env vars pointing at default locations to stress dedupe.
+    let env = RuleEnv.from_pairs([
+        ("XDG_CACHE_HOME", "~/.cache"),
+        ("UV_CACHE_DIR", "~/.cache/uv"),
+        ("PIP_CACHE_DIR", "~/.cache/pip"),
+        ("PNPM_HOME", "~/Library/pnpm"),
+        ("HOMEBREW_CACHE", "~/Library/Caches/Homebrew"),
+        ("HF_HOME", "~/.cache/huggingface"),
+        ("OLLAMA_MODELS", "~/.ollama/models"),
+    ])
+
+    provide { MockPlatformFs(move fs) } {
+        let global_seen: Set<str> = Set.new()
+        let uv_count: u64 = 0u64
+        let pnpm_v10_count: u64 = 0u64
+        let uv_target = mac_join(home, ".cache/uv")
+        let pnpm_target = mac_join(home, "Library/pnpm/store/v10")
+
+        for rule in RuleId.discoverable() {
+            let discovered = paths_for_with_env_at(rule, home, env, .Macos, now)
+            let local_seen: Set<str> = Set.new()
+            for p in discovered.paths {
+                assert local_seen.insert(p.clone())
+                assert global_seen.insert(p.clone())
+                if p == uv_target {
+                    uv_count += 1u64
+                }
+                if p == pnpm_target {
+                    pnpm_v10_count += 1u64
+                }
+            }
+        }
+        assert uv_count == 1u64
+        assert pnpm_v10_count == 1u64
+
+        // Nested Sparkle under an already-explicit root (`company.thebrowser.dia`) is excluded.
+        let app = paths_for_with_env_at(.Appcache, home, env, .Macos, now)
+        assert has_path(app.paths, mac_join(home, "Library/Caches/company.thebrowser.dia"))
+        assert !has_path(
+            app.paths,
+            mac_join(home, "Library/Caches/company.thebrowser.dia/org.sparkle-project.Sparkle"),
+        )
+        assert has_path(
+            app.paths,
+            mac_join(home, "Library/Caches/com.example.App/org.sparkle-project.Sparkle"),
+        )
+
+        // `Library/Logs/Zed` belongs to `editors`, `Library/Logs/Claude` to `appcache`, neither to `maclogs`.
+        let maclogs = paths_for_with_env_at(.Maclogs, home, env, .Macos, now)
+        assert !has_path(maclogs.paths, mac_join(home, "Library/Logs/Zed/Zed.log"))
+        assert !has_path(maclogs.paths, mac_join(home, "Library/Logs/Claude/app.log"))
+        assert has_path(maclogs.paths, mac_join(home, "Library/Logs/old.log"))
+    }
+}
+
+test "RuleEnv reads host Env and redirects discovery, owner, tier, restore, and ExactRuleIndex" {
+    let home = "/Users/tester"
+    let env_map = std.sys.EnvMap.from([
+        ("UV_CACHE_DIR", "  ~/custom-uv  "),
+        ("CARGO_HOME", "/Users/tester/custom-cargo"),
+        ("RUSTUP_HOME", "/Users/tester/custom-rustup"),
+        ("HF_HOME", "/Users/tester/custom-hf"),
+        ("PLAYWRIGHT_BROWSERS_PATH", "/Users/tester/custom-pw"),
+        ("XDG_CACHE_HOME", "/Users/tester/custom-xdg"),
+        ("GOCACHE", "/Users/tester/custom-go-build"),
+        ("GOMODCACHE", "/Users/tester/custom-go-mod"),
+        ("YARN_CACHE_FOLDER", "/Users/tester/custom-yarn"),
+        ("NPM_CONFIG_CACHE", "/Users/tester/custom-npm"),
+        ("PNPM_HOME", "/Users/tester/custom-pnpm"),
+        ("BUN_INSTALL", "/Users/tester/custom-bun"),
+        ("GRADLE_USER_HOME", "/Users/tester/custom-gradle"),
+        ("ANDROID_HOME", "/Users/tester/custom-android"),
+        ("OLLAMA_MODELS", "/Users/tester/custom-ollama"),
+        ("PIP_CACHE_DIR", "   "),
+    ])?
+
+    let loaded_env = provide { std.sys.Env.Fixed(move env_map) } {
+        RuleEnv.from_host()
+    }
+    assert loaded_env.get("UV_CACHE_DIR") == .Some("~/custom-uv")
+    assert loaded_env.get("PIP_CACHE_DIR") is .None
+    assert loaded_env.get_path("UV_CACHE_DIR", home, .Macos) == .Some("/Users/tester/custom-uv")
+
+    let fs = MockFs.new(.Macos)
+    fs.add_dirs(
+        home,
+        [
+            "custom-uv",
+            "custom-cargo/registry/cache",
+            "custom-rustup/downloads",
+            "custom-hf/hub",
+            "custom-hf/datasets",
+            "custom-pw",
+            "custom-xdg/vite",
+            "custom-xdg/uv",
+            "custom-go-build",
+            "custom-go-mod",
+            "custom-yarn",
+            "custom-npm/_cacache",
+            "custom-pnpm/store/v10",
+            "custom-bun/install/cache",
+            "custom-gradle/caches/build-cache-1",
+            "custom-android/.temp",
+            "custom-android/build-cache",
+            "custom-ollama",
+        ],
+    )
+
+    provide { MockPlatformFs(move fs) } {
+        let now = 300_000i64
+        let pkg_paths = paths_for_with_env_at(.Pkg, home, loaded_env, .Macos, now).paths
+        assert has_path(pkg_paths, mac_join(home, "custom-uv"))
+        assert has_path(pkg_paths, mac_join(home, "custom-pw"))
+        assert has_path(pkg_paths, mac_join(home, "custom-npm/_cacache"))
+        assert has_path(pkg_paths, mac_join(home, "custom-pnpm/store/v10"))
+        assert has_path(pkg_paths, mac_join(home, "custom-bun/install/cache"))
+        assert has_path(pkg_paths, mac_join(home, "custom-xdg/uv"))
+
+        let dev_paths = paths_for_with_env_at(.Devcaches, home, loaded_env, .Macos, now).paths
+        assert has_path(dev_paths, mac_join(home, "custom-cargo/registry/cache"))
+        assert has_path(dev_paths, mac_join(home, "custom-rustup/downloads"))
+        assert has_path(dev_paths, mac_join(home, "custom-xdg/vite"))
+        assert has_path(dev_paths, mac_join(home, "custom-go-build"))
+        assert has_path(dev_paths, mac_join(home, "custom-go-mod"))
+        assert has_path(dev_paths, mac_join(home, "custom-yarn"))
+        assert has_path(dev_paths, mac_join(home, "custom-gradle/caches/build-cache-1"))
+        assert has_path(dev_paths, mac_join(home, "custom-android/.temp"))
+        assert has_path(dev_paths, mac_join(home, "custom-android/build-cache"))
+
+        let hf_paths = paths_for_with_env_at(.Hf, home, loaded_env, .Macos, now).paths
+        assert has_path(hf_paths, mac_join(home, "custom-hf/hub"))
+        assert has_path(hf_paths, mac_join(home, "custom-hf/datasets"))
+
+        let model_paths = paths_for_with_env_at(.ReviewModels, home, loaded_env, .Macos, now).paths
+        assert has_path(model_paths, mac_join(home, "custom-ollama"))
+
+        // Verify owner, tier, and restore follow env overrides.
+        let pkg = rule_spec(.Pkg)
+        let dev = rule_spec(.Devcaches)
+        assert candidate_owner_with_env(pkg, mac_join(home, "custom-uv"), home, loaded_env) == "uv"
+        assert candidate_owner_with_env(pkg, mac_join(home, "custom-pw"), home, loaded_env) == "Playwright"
+        assert candidate_tier_with_env(pkg, mac_join(home, "custom-pw"), home, loaded_env) == .Yellow
+        assert candidate_restore_with_env(pkg, mac_join(home, "custom-pw"), home, loaded_env)
+            == .Some("npx playwright install")
+        assert candidate_owner_with_env(pkg, mac_join(home, "custom-pnpm/store/v10"), home, loaded_env) == "pnpm"
+        assert candidate_tier_with_env(pkg, mac_join(home, "custom-pnpm/store/v10"), home, loaded_env) == .Yellow
+        assert candidate_owner_with_env(pkg, mac_join(home, "custom-bun/install/cache"), home, loaded_env) == "Bun"
+        assert candidate_owner_with_env(pkg, mac_join(home, "custom-npm/_cacache"), home, loaded_env) == "npm"
+
+        assert candidate_owner_with_env(dev, mac_join(home, "custom-cargo/registry/cache"), home, loaded_env) == "Cargo"
+        assert candidate_tier_with_env(dev, mac_join(home, "custom-cargo/registry/cache"), home, loaded_env) == .Yellow
+        assert candidate_owner_with_env(dev, mac_join(home, "custom-rustup/downloads"), home, loaded_env) == "Rustup"
+        assert candidate_tier_with_env(dev, mac_join(home, "custom-rustup/downloads"), home, loaded_env) == .Yellow
+        assert candidate_owner_with_env(dev, mac_join(home, "custom-go-mod"), home, loaded_env) == "Go"
+        assert candidate_tier_with_env(dev, mac_join(home, "custom-go-mod"), home, loaded_env) == .Yellow
+        assert candidate_owner_with_env(dev, mac_join(home, "custom-yarn"), home, loaded_env) == "Yarn"
+        assert candidate_owner_with_env(dev, mac_join(home, "custom-gradle/caches/build-cache-1"), home, loaded_env) == "Gradle"
+        assert candidate_owner_with_env(dev, mac_join(home, "custom-android/build-cache"), home, loaded_env) == "Android SDK"
+
+        // Verify ExactRuleIndex reflects every redirected path.
+        let key = std.crypto.SipKey.from_bytes([1u8; 16])
+        let idx = exact_rule_index_with_key(home, loaded_env, .Macos, now, key)
+        assert idx.lookup(mac_join(home, "custom-uv")) == .Some("pkg")
+        assert idx.lookup(mac_join(home, "custom-pw")) == .Some("pkg")
+        assert idx.lookup(mac_join(home, "custom-cargo/registry/cache")) == .Some("devcaches")
+        assert idx.lookup(mac_join(home, "custom-hf/hub")) == .Some("hf")
+        assert idx.lookup(mac_join(home, "custom-ollama")) == .Some("review_models")
+    }
+
+    // `PLAYWRIGHT_BROWSERS_PATH=0` means project-local browsers and must NOT be emitted or matched.
+    let pw_zero = RuleEnv.from_pairs([("PLAYWRIGHT_BROWSERS_PATH", "0")])
+    assert !is_playwright_browsers_with_env("/Users/tester/0", home, pw_zero)
+}
+
+test "package rule skips npx and appcache covers both OpenAI bundles and Dia/Telegram/DriveFS/Sparkle" {
+    let home = "/Users/tester"
+    let fs = MockFs.new(.Macos)
+    fs.add_dirs(
+        home,
+        [
+            ".npm/_cacache",
+            ".npm/_npx",
+            "Library/Caches/com.openai.chat",
+            "Library/Caches/com.openai.codex",
+            "Library/Caches/Dia",
+            "Library/Caches/company.thebrowser.dia/org.sparkle-project.Sparkle",
+            "Library/Caches/company.thebrowser.Browser",
+            "Library/Application Support/Dia/User Data/Default/Service Worker/CacheStorage",
+            "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-1/postbox/media",
+            "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/temp",
+            "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/Library/secret",
+            "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/AgentHarness/keep",
+            "Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches",
+            "Library/pnpm/store/v10",
+            "Library/Application Support/Google/DriveFS/Logs",
+            "Library/Application Support/Google/DriveFS/12345/content_cache",
+            "Library/Application Support/Google/DriveFS/12345/thumbnails_cache",
+            "Library/Caches/orca-updater",
+            "Library/Caches/com.example.App/org.sparkle-project.Sparkle",
+        ],
+    )
+
+    provide { MockPlatformFs(move fs) } {
+        let env = RuleEnv.empty()
+        let now = 300_000i64
+        let pkgs = paths_for_with_env_at(.Pkg, home, env, .Macos, now).paths
+        assert has_path(pkgs, mac_join(home, ".npm/_cacache"))
+        assert !has_path(pkgs, mac_join(home, ".npm/_npx"))
+        assert has_path(pkgs, mac_join(home, "Library/pnpm/store/v10"))
+
+        let apps = paths_for_with_env_at(.Appcache, home, env, .Macos, now).paths
+        assert has_path(apps, mac_join(home, "Library/Caches/com.openai.chat"))
+        assert has_path(apps, mac_join(home, "Library/Caches/com.openai.codex"))
+        assert has_path(apps, mac_join(home, "Library/Caches/Dia"))
+        assert has_path(apps, mac_join(home, "Library/Caches/company.thebrowser.dia"))
+        assert !has_path(
+            apps,
+            mac_join(home, "Library/Caches/company.thebrowser.dia/org.sparkle-project.Sparkle"),
+        )
+        assert has_path(apps, mac_join(home, "Library/Caches/orca-updater"))
+        assert has_path(
+            apps,
+            mac_join(home, "Library/Caches/com.example.App/org.sparkle-project.Sparkle"),
+        )
+        assert has_path(
+            apps,
+            mac_join(home, "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-1/postbox/media"),
+        )
+        assert has_path(
+            apps,
+            mac_join(home, "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/temp"),
+        )
+        assert !has_path(
+            apps,
+            mac_join(home, "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/Library/temp"),
+        )
+        assert has_path(apps, mac_join(home, "Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches"))
+        assert has_path(apps, mac_join(home, "Library/Application Support/Google/DriveFS/Logs"))
+        assert has_path(
+            apps,
+            mac_join(home, "Library/Application Support/Google/DriveFS/12345/thumbnails_cache"),
+        )
+        assert !has_path(
+            apps,
+            mac_join(home, "Library/Application Support/Google/DriveFS/12345/content_cache"),
+        )
+
+        let review = paths_for_with_env_at(.ReviewDev, home, env, .Macos, now).paths
+        assert has_path(
+            review,
+            mac_join(home, "Library/Application Support/Google/DriveFS/12345/content_cache"),
+        )
+    }
+}
+
+test "browser rule selects exact cache leaves and never profile cookies, logins, storage, or sessions" {
+    let home = "/Users/tester"
+    let fs = MockFs.new(.Macos)
+    fs.add_dirs(
+        home,
+        [
+            "Library/Caches/Google/Chrome",
+            "Library/Application Support/Google/Chrome/Default/Code Cache",
+            "Library/Application Support/Google/Chrome/Default/GPUCache",
+            "Library/Application Support/Google/Chrome/Default/Cookies",
+            "Library/Application Support/Google/Chrome/Default/Local Storage",
+            "Library/Application Support/Google/Chrome/Default/IndexedDB",
+            "Library/Application Support/Google/Chrome/Default/Sessions",
+            "Library/Application Support/Google/Chrome/Default/Service Worker/ScriptCache",
+            "Library/Application Support/Google/Chrome/ShaderCache",
+            "Library/Application Support/Google/Chrome/Crashpad/completed",
+            "Library/Application Support/Google/Chrome/Crashpad/pending",
+            "Library/Application Support/Google/Chrome/OptGuideOnDeviceModel",
+            "Library/Application Support/Firefox/Profiles/abc.default/cache2",
+            "Library/Application Support/Firefox/Profiles/abc.default/storage",
+            "Library/Caches/com.apple.Safari",
+            "Library/Application Support/BraveSoftware/Brave-Browser/Default/GPUCache",
+            "Library/Caches/com.kagi.kagimacOS",
+            "Library/Caches/app.zen-browser.zen",
+            "Library/Application Support/zen/Profiles/p1/cache2",
+        ],
+    )
+    fs.add_file(mac_join(home, "Library/Application Support/Google/Chrome/Default/Login Data"), 100i64)
+    fs.add_file(mac_join(home, "Library/Application Support/Google/Chrome/Local State"), 100i64)
+    fs.add_file(mac_join(home, "Library/Application Support/Firefox/Profiles/abc.default/cookies.sqlite"), 100i64)
+
+    provide { MockPlatformFs(move fs) } {
+        let paths = paths_for_with_env_at(.Browsers, home, RuleEnv.empty(), .Macos, 300_000i64).paths
+        let expected = [
+            "Library/Caches/Google/Chrome",
+            "Library/Application Support/Google/Chrome/Default/Code Cache",
+            "Library/Application Support/Google/Chrome/Default/GPUCache",
+            "Library/Application Support/Google/Chrome/ShaderCache",
+            "Library/Application Support/Google/Chrome/Crashpad/completed",
+            "Library/Application Support/Google/Chrome/OptGuideOnDeviceModel",
+            "Library/Application Support/Firefox/Profiles/abc.default/cache2",
+            "Library/Caches/com.apple.Safari",
+            "Library/Application Support/BraveSoftware/Brave-Browser/Default/GPUCache",
+            "Library/Caches/com.kagi.kagimacOS",
+            "Library/Caches/app.zen-browser.zen",
+            "Library/Application Support/zen/Profiles/p1/cache2",
+        ]
+        for rel in expected {
+            assert has_path(paths, mac_join(home, rel))
+        }
+        let forbidden = [
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Google/Chrome/Default/Cookies",
+            "Library/Application Support/Google/Chrome/Default/Login Data",
+            "Library/Application Support/Google/Chrome/Default/Local Storage",
+            "Library/Application Support/Google/Chrome/Default/IndexedDB",
+            "Library/Application Support/Google/Chrome/Default/Sessions",
+            "Library/Application Support/Google/Chrome/Default/Service Worker/ScriptCache",
+            "Library/Application Support/Google/Chrome/Crashpad/pending",
+            "Library/Application Support/Google/Chrome/Local State",
+            "Library/Application Support/Firefox/Profiles/abc.default/cookies.sqlite",
+            "Library/Application Support/Firefox/Profiles/abc.default/storage",
+        ]
+        for rel in forbidden {
+            assert !has_path(paths, mac_join(home, rel))
+        }
+
+        let rule = rule_spec(.Browsers)
+        assert candidate_owner(rule, mac_join(home, "Library/Caches/Google/Chrome"), home) == "Google Chrome"
+        assert candidate_owner(
+            rule,
+            mac_join(home, "Library/Application Support/BraveSoftware/Brave-Browser/Default/GPUCache"),
+            home,
+        ) == "Brave Browser"
+        assert candidate_owner(rule, mac_join(home, "Library/Caches/com.apple.Safari"), home) == "Safari"
+        assert candidate_owner(
+            rule,
+            mac_join(home, "Library/Application Support/Firefox/Profiles/abc.default/cache2"),
+            home,
+        ) == "Firefox"
+        assert candidate_owner(rule, mac_join(home, "Library/Caches/com.kagi.kagimacOS"), home) == "Orion"
+        assert candidate_owner(rule, mac_join(home, "Library/Caches/app.zen-browser.zen"), home) == "Zen"
+
+        assert candidate_tier(rule, mac_join(home, "Library/Caches/Google/Chrome")) == .Green
+        assert candidate_tier(rule, mac_join(home, "Library/Application Support/Google/Chrome/OptGuideOnDeviceModel"))
+            == .Yellow
+        assert candidate_tier(rule, mac_join(home, "Library/Caches/com.apple.Safari")) == .Yellow
+        assert candidate_reason(rule, mac_join(home, "Library/Caches/com.apple.Safari"))
+            .contains("Full Disk Access")
+    }
+}
+
+test "xcode, devcaches, and maclogs age filtering and 256-file cap match Rust parity" {
+    let home = "/Users/tester"
+    let fs = MockFs.new(.Macos)
+    fs.add_dirs(
+        home,
+        [
+            "Library/Developer/Xcode/DerivedData",
+            "Library/Developer/Xcode/iOS DeviceSupport",
+            "Library/Developer/Xcode/watchOS DeviceSupport",
+            "Library/Developer/Xcode/tvOS DeviceSupport",
+            "Library/Developer/Xcode/Archives",
+            "Library/Developer/CoreSimulator/Caches",
+            "Library/Developer/CoreSimulator/Devices",
+            "Library/Caches/com.apple.dt.Xcode",
+            ".cache/typescript",
+            ".cache/ruff",
+            ".cache/other-tool",
+            ".turbo/cache",
+            ".turbo/config",
+            "Library/Caches/Yarn",
+            ".yarn/berry",
+            ".cargo/registry/cache",
+            ".cargo/bin",
+            ".gradle/caches/build-cache-1",
+            ".gradle/caches/modules-2",
+            ".android/build-cache",
+            ".android/avd",
+            "Library/Caches/Google/AndroidStudio2024.1",
+            "Library/Caches/Google/Chrome",
+            "Library/Logs/Homebrew",
+            "Library/Logs/DiagnosticReports",
+            "Library/Logs/CrashReporter",
+            "Library/Logs/Claude",
+            "Library/Logs/CoreTelephony",
+            "Library/Caches/com.apple.QuickLook.thumbnailcache",
+            "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard",
+        ],
+    )
+    let now = 1_000_000i64
+    let exact_24h = now - MAC_LOG_MIN_AGE_SECS
+    let almost_24h = now - (MAC_LOG_MIN_AGE_SECS - 1i64)
+    let future = now + 3600i64
+
+    fs.add_file(mac_join(home, "Library/Logs/exact24h.log"), exact_24h)
+    fs.add_file(mac_join(home, "Library/Logs/fresh.log"), almost_24h)
+    fs.add_file(mac_join(home, "Library/Logs/future.log"), future)
+    fs.add_file(mac_join(home, "Library/Logs/Homebrew/old.log"), exact_24h - 100i64)
+    fs.add_file(mac_join(home, "Library/Logs/CrashReporter/old.plist"), exact_24h - 100i64)
+    fs.add_file(mac_join(home, "Library/Logs/DiagnosticReports/crash.ips"), exact_24h - 100i64)
+    fs.add_file(mac_join(home, "Library/Logs/CoreTelephony/old.log"), exact_24h - 100i64)
+
+    provide { MockPlatformFs(move fs) } {
+        let env = RuleEnv.empty()
+        let xcode_paths = paths_for_with_env_at(.Xcode, home, env, .Macos, now).paths
+        assert xcode_paths.len() == 6u64
+        assert has_path(xcode_paths, mac_join(home, "Library/Developer/CoreSimulator/Devices"))
+        assert !has_path(xcode_paths, mac_join(home, "Library/Developer/Xcode/Archives"))
+        assert !has_path(xcode_paths, mac_join(home, "Library/Caches/com.apple.dt.Xcode"))
+
+        let dev_paths = paths_for_with_env_at(.Devcaches, home, env, .Macos, now).paths
+        assert has_path(dev_paths, mac_join(home, ".cache/typescript"))
+        assert has_path(dev_paths, mac_join(home, ".turbo/cache"))
+        assert has_path(dev_paths, mac_join(home, "Library/Caches/Yarn"))
+        assert has_path(dev_paths, mac_join(home, ".cargo/registry/cache"))
+        assert has_path(dev_paths, mac_join(home, ".gradle/caches/build-cache-1"))
+        assert has_path(dev_paths, mac_join(home, ".android/build-cache"))
+        assert has_path(dev_paths, mac_join(home, "Library/Caches/Google/AndroidStudio2024.1"))
+        assert !has_path(dev_paths, mac_join(home, ".cache/other-tool"))
+        assert !has_path(dev_paths, mac_join(home, ".turbo/config"))
+        assert !has_path(dev_paths, mac_join(home, ".yarn/berry"))
+        assert !has_path(dev_paths, mac_join(home, ".cargo/bin"))
+        assert !has_path(dev_paths, mac_join(home, ".gradle/caches/modules-2"))
+        assert !has_path(dev_paths, mac_join(home, ".android/avd"))
+        assert !has_path(dev_paths, mac_join(home, "Library/Caches/Google/Chrome"))
+
+        let log_paths = paths_for_with_env_at(.Maclogs, home, env, .Macos, now).paths
+        assert has_path(log_paths, mac_join(home, "Library/Logs/exact24h.log"))
+        assert has_path(log_paths, mac_join(home, "Library/Logs/Homebrew/old.log"))
+        assert !has_path(log_paths, mac_join(home, "Library/Logs/fresh.log"))
+        assert !has_path(log_paths, mac_join(home, "Library/Logs/future.log"))
+        assert !has_path(log_paths, mac_join(home, "Library/Logs/Homebrew"))
+        assert !has_path(log_paths, mac_join(home, "Library/Logs/CrashReporter/old.plist"))
+        assert !has_path(log_paths, mac_join(home, "Library/Logs/DiagnosticReports/crash.ips"))
+        assert !has_path(log_paths, mac_join(home, "Library/Logs/CoreTelephony/old.log"))
+        assert has_path(log_paths, mac_join(home, "Library/Logs/DiagnosticReports"))
+        assert has_path(log_paths, mac_join(home, "Library/Caches/com.apple.QuickLook.thumbnailcache"))
+        assert has_path(
+            log_paths,
+            mac_join(home, "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard"),
+        )
+    }
+
+    // Verify 256-file loose log cap in `maclogs`.
+    let cap_fs = MockFs.new(.Macos)
+    for i in 0u64..280u64 {
+        cap_fs.add_file(mac_join(home, "Library/Logs/f-$i.log"), 100i64)
+    }
+    provide { MockPlatformFs(move cap_fs) } {
+        let capped = paths_for_with_env_at(.Maclogs, home, RuleEnv.empty(), .Macos, now).paths
+        assert capped.len() == MAX_MAC_LOG_FILES
+    }
+}
+
+test "tier promotion, owner detection ignoring account names, Milestone 1.8 owners, and restore hints" {
+    let home = "/Users/tester"
+    let pkg = rule_spec(.Pkg)
+    let app = rule_spec(.Appcache)
+    let xcode = rule_spec(.Xcode)
+    let dev = rule_spec(.Devcaches)
+    let maclogs = rule_spec(.Maclogs)
+    let review_dev = rule_spec(.ReviewDev)
+    let editors = rule_spec(.Editors)
+
+    // Tier promotions (`Service Worker`, `Playwright`, `JetBrains`, `pnpm`, `Xcode`, `maclogs`, `RED`).
+    assert candidate_tier(pkg, mac_join(home, "Library/Caches/ms-playwright")) == .Yellow
+    assert candidate_reason(pkg, mac_join(home, "Library/Caches/ms-playwright"))
+        == "installed browser binaries for Playwright; re-download required"
+    assert candidate_restore(pkg, mac_join(home, "Library/Caches/ms-playwright"))
+        == .Some("npx playwright install")
+
+    assert candidate_tier(pkg, mac_join(home, "Library/Caches/JetBrains")) == .Yellow
+    assert candidate_reason(pkg, mac_join(home, "Library/Caches/JetBrains"))
+        == "IDE indexes rebuild slowly"
+    assert candidate_restore(pkg, mac_join(home, "Library/Caches/JetBrains"))
+        == .Some("Reopen the JetBrains IDE; it rebuilds its indexes.")
+
+    assert candidate_tier(pkg, mac_join(home, "Library/pnpm/store/v10")) == .Yellow
+    assert candidate_tier(pkg, mac_join(home, "Library/Caches/Homebrew")) == .Green
+    assert candidate_restore(pkg, mac_join(home, ".npm/_cacache")) is .None
+
+    assert candidate_tier(app, mac_join(home, "Library/Caches/Arc")) == .Green
+    assert candidate_tier(app, mac_join(home, "Library/Application Support/Slack/Service Worker/CacheStorage"))
+        == .Yellow
+    assert candidate_tier(
+        app,
+        mac_join(home, "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/account-1/postbox/media"),
+    ) == .Yellow
+    assert candidate_tier(app, mac_join(home, "Library/Caches/com.spotify.client")) == .Yellow
+    assert candidate_tier(app, mac_join(home, "Library/Application Support/Steam/steamapps/shadercache"))
+        == .Yellow
+    assert candidate_tier(app, mac_join(home, "Library/Application Support/Adobe/Common/Media Cache Files"))
+        == .Yellow
+    assert candidate_tier(app, mac_join(home, "Library/Caches/com.getdropbox.dropbox")) == .Yellow
+    assert candidate_tier(app, mac_join(home, "Library/Caches/us.zoom.xos")) == .Green
+
+    assert candidate_tier(xcode, mac_join(home, "Library/Developer/Xcode/DerivedData")) == .Yellow
+    assert candidate_restore(xcode, mac_join(home, "Library/Developer/Xcode/DerivedData"))
+        == .Some("Xcode rebuilds derived data on next build")
+    assert candidate_tier(xcode, mac_join(home, "Library/Developer/Xcode/iOS DeviceSupport")) == .Yellow
+    assert candidate_tier(xcode, mac_join(home, "Library/Developer/CoreSimulator/Devices")) == .Yellow
+    assert candidate_tier(xcode, mac_join(home, "Library/Developer/CoreSimulator/Caches")) == .Green
+
+    assert candidate_tier(dev, mac_join(home, ".cache/vite")) == .Green
+    assert candidate_tier(dev, mac_join(home, ".cargo/registry/cache")) == .Yellow
+    assert candidate_tier(dev, mac_join(home, ".gradle/caches/build-cache-1")) == .Yellow
+    assert candidate_tier(dev, mac_join(home, ".cache/torch")) == .Yellow
+
+    assert candidate_tier(maclogs, mac_join(home, "Library/Logs/DiagnosticReports")) == .Yellow
+    assert candidate_tier(
+        maclogs,
+        mac_join(home, "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard"),
+    ) == .Yellow
+    assert candidate_tier(maclogs, mac_join(home, "Library/Caches/com.apple.QuickLook.thumbnailcache"))
+        == .Green
+
+    // RED manual rules stay RED.
+    assert candidate_tier(review_dev, mac_join(home, "Library/Developer/Xcode/Archives")) == .Red
+    assert candidate_reason(review_dev, mac_join(home, "Library/Developer/Xcode/Archives"))
+        == "Xcode release archives and dSYM symbols; cannot be recovered if removed."
+    assert candidate_reason(
+        review_dev,
+        mac_join(home, "Library/Application Support/Google/DriveFS/12345/content_cache"),
+    ).contains("Google DriveFS content cache")
+
+    // Owner detection ignores the account name (`Marcus`, `Arcadia`, `luvi`, `Cursor`).
+    assert candidate_owner(app, "/Users/Marcus/Library/Application Support/Slack/Cache", "/Users/Marcus")
+        == "Slack"
+    assert candidate_owner(app, "/Users/Marcus/Library/Caches/LarkInternational", "/Users/Marcus")
+        == "Lark"
+    assert candidate_owner(pkg, "/Users/Marcus/Library/Caches/Homebrew", "/Users/Marcus")
+        == "Homebrew"
+    assert candidate_owner(app, "/Users/Arcadia/Library/Application Support/Claude/Cache", "/Users/Arcadia")
+        == "Claude Desktop"
+    assert candidate_owner(pkg, "/Users/luvi/.npm/_cacache", "/Users/luvi") == "npm"
+    assert candidate_owner(pkg, "/Users/luvi/.cache/uv", "/Users/luvi") == "uv"
+    assert candidate_owner(editors, "/Users/Cursor/Library/Application Support/Code/Cache", "/Users/Cursor")
+        == "Code"
+
+    // Milestone 1.8 owners: `review_dev`, `Library/Containers`, `Library/Caches/<bundle-id>`.
+    assert candidate_owner(
+        review_dev,
+        mac_join(home, "Library/Application Support/Google/DriveFS/12345/content_cache"),
+        home,
+    ) == "Google Drive"
+    assert candidate_owner(
+        review_dev,
+        mac_join(home, "Library/Application Support/MobileSync/Backup"),
+        home,
+    ) == "iPhone / iPad"
+    assert candidate_owner(review_dev, mac_join(home, "Library/Developer/Xcode/Archives"), home)
+        == "Xcode"
+    assert candidate_owner(
+        review_dev,
+        mac_join(home, "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"),
+        home,
+    ) == "Docker"
+    assert candidate_owner(review_dev, mac_join(home, ".orbstack/data/data.img"), home) == "OrbStack"
+    assert candidate_owner(review_dev, mac_join(home, ".colima/_lima"), home) == "Colima"
+    assert candidate_owner(review_dev, mac_join(home, ".android/avd"), home) == "Android Studio"
+    assert candidate_owner(review_dev, mac_join(home, "Library/Application Support/Claude/vm_bundles"), home)
+        == "Claude Desktop"
+    assert candidate_owner(review_dev, mac_join(home, "Library/Application Support/Unknown/blob"), home)
+        == "Developer data"
+
+    assert candidate_owner(app, mac_join(home, "Library/Containers/ru.keepcoder.Telegram/Data/Library/Caches"), home)
+        == "Telegram"
+    assert candidate_owner(app, mac_join(home, "Library/Containers/com.microsoft.teams2/Data/Library/Caches"), home)
+        == "Microsoft Teams"
+    assert candidate_owner(app, mac_join(home, "Library/Caches/company.thebrowser.dia"), home) == "Dia"
+    assert candidate_owner(app, mac_join(home, "Library/Caches/company.thebrowser.Browser"), home) == "Arc"
+    assert candidate_owner(app, mac_join(home, "Library/Caches/com.openai.chat"), home) == "ChatGPT"
+    assert candidate_owner(app, mac_join(home, "Library/Caches/com.openai.codex"), home) == "Codex Desktop"
+    assert candidate_owner(app, mac_join(home, "Library/Caches/com.anthropic.claudefordesktop"), home)
+        == "Claude Desktop"
+    assert candidate_owner(app, mac_join(home, "Library/Caches/com.example.App/org.sparkle-project.Sparkle"), home)
+        == "Application"
+}
+
+test "ExactRuleIndex matches paths_for_with_env, skips non-roots and protected symlink targets" {
+    let home = "/Users/tester"
+    let fs = MockFs.new(.Macos)
+    fs.add_dirs(
+        home,
+        [
+            "Library/Caches/Google/Chrome",
+            ".cache/vite",
+            ".cache/vite/nested-child",
+            "Library/Caches/com.apple.QuickLook.thumbnailcache",
+            ".ollama/models",
+            "Library/Application Support/MobileSync/Backup",
+            "Documents/project/build",
+            ".ssh",
+        ],
+    )
+    // Symlink a cache leaf onto protected `~/.ssh`: ExactRuleIndex must refuse to index it!
+    fs.add_symlink(mac_join(home, ".npm/_cacache"), mac_join(home, ".ssh"))
+
+    provide { MockPlatformFs(move fs), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let env = RuleEnv.empty()
+        let idx = exact_rule_index_with_env(home, env, .Macos)?
+        assert !idx.is_empty()
+        assert idx.lookup(mac_join(home, "Library/Caches/Google/Chrome")) == .Some("browsers")
+        assert idx.lookup_rule_id(mac_join(home, "Library/Caches/Google/Chrome")) == .Some(.Browsers)
+        assert idx.lookup(mac_join(home, ".cache/vite")) == .Some("devcaches")
+        assert idx.lookup(mac_join(home, "Library/Caches/com.apple.QuickLook.thumbnailcache"))
+            == .Some("maclogs")
+        assert idx.lookup(mac_join(home, ".ollama/models")) == .Some("review_models")
+        assert idx.lookup(mac_join(home, "Library/Application Support/MobileSync/Backup"))
+            == .Some("review_dev")
+
+        // Non-root descendants and generic build folders must NEVER match.
+        assert idx.lookup(mac_join(home, ".cache/vite/nested-child")) is .None
+        assert idx.lookup(mac_join(home, "Documents/project/build")) is .None
+        // Protected target via symlink must NEVER be indexed.
+        assert idx.lookup(mac_join(home, ".ssh")) is .None
+        assert idx.lookup(mac_join(home, ".npm/_cacache")) is .None
+
+        // Exact consistency with `paths_for_with_env_at` and `exact_rule_for_path_with_env_at`.
+        let now = 0i64
+        for rule in RuleId.discoverable() {
+            let discovered = paths_for_with_env_at(rule, home, env, .Macos, now)
+            for p in discovered.paths {
+                if p == mac_join(home, ".npm/_cacache") {
+                    continue
+                }
+                assert idx.lookup(p) == .Some(rule.as_str())
+                assert exact_rule_for_path_with_env_at(p, home, env, .Macos, now) == .Some(rule.as_str())
+            }
+        }
+    }
+}
+
+test "permission-denied paths are collected honestly in RulePaths.denied_paths without crashing" {
+    let home = "/Users/tester"
+    let fs = MockFs.new(.Macos)
+    fs.add_dirs(
+        home,
+        [
+            "Library/Caches/com.apple.Safari",
+            "Library/Containers/com.apple.Safari/Data/Library/Caches",
+            "Library/Caches/Google/Chrome",
+            "Library/Application Support/MobileSync/Backup",
+            "Library/Developer/Xcode/Archives",
+            "Library/Logs",
+            "Library/Caches/com.apple.QuickLook.thumbnailcache",
+        ],
+    )
+    // Simulate macOS TCC Full Disk Access denials: `lstat` succeeds on dirs, `list_dir` returns EPERM.
+    fs.deny_list_dir(mac_join(home, "Library/Caches/com.apple.Safari"))
+    fs.deny_list_dir(mac_join(home, "Library/Containers/com.apple.Safari/Data/Library/Caches"))
+    fs.deny_list_dir(mac_join(home, "Library/Application Support/MobileSync/Backup"))
+    fs.deny_list_dir(mac_join(home, "Library/Logs"))
+    // Simulate direct `lstat` PermissionDenied on a single cache root.
+    fs.deny_lstat(mac_join(home, ".cache/uv"))
+
+    provide { MockPlatformFs(move fs) } {
+        let env = RuleEnv.empty()
+        let now = 300_000i64
+
+        let browsers = paths_for_with_env_at(.Browsers, home, env, .Macos, now)
+        assert has_path(browsers.paths, mac_join(home, "Library/Caches/Google/Chrome"))
+        assert has_path(browsers.denied_paths, mac_join(home, "Library/Caches/com.apple.Safari"))
+        assert has_path(
+            browsers.denied_paths,
+            mac_join(home, "Library/Containers/com.apple.Safari/Data/Library/Caches"),
+        )
+
+        let review = paths_for_with_env_at(.ReviewDev, home, env, .Macos, now)
+        assert has_path(review.paths, mac_join(home, "Library/Developer/Xcode/Archives"))
+        assert has_path(
+            review.denied_paths,
+            mac_join(home, "Library/Application Support/MobileSync/Backup"),
+        )
+
+        let logs = paths_for_with_env_at(.Maclogs, home, env, .Macos, now)
+        assert has_path(logs.paths, mac_join(home, "Library/Caches/com.apple.QuickLook.thumbnailcache"))
+        assert has_path(logs.denied_paths, mac_join(home, "Library/Logs"))
+
+        let pkg = paths_for_with_env_at(.Pkg, home, env, .Macos, now)
+        assert !has_path(pkg.paths, mac_join(home, ".cache/uv"))
+        assert has_path(pkg.denied_paths, mac_join(home, ".cache/uv"))
+    }
+}
+
+test "platform routing handles Windows and Linux cleanly without breaking macOS parity" {
+    let win_home = r"C:\Users\tester"
+    let local = r"C:\Users\tester\AppData\Local"
+    let roaming = r"C:\Users\tester\AppData\Roaming"
+    let win_env = RuleEnv.from_pairs([
+        ("LOCALAPPDATA", local),
+        ("APPDATA", roaming),
+    ])
+
+    let win_fs = MockFs.new(.Windows)
+    win_fs.add_dir(r"C:\Users\tester\AppData\Roaming\Code\Cache")
+    win_fs.add_dir(r"C:\Users\tester\AppData\Roaming\Cursor\CachedData")
+    win_fs.add_dir(r"C:\Users\tester\AppData\Roaming\Slack\Cache")
+    win_fs.add_dir(r"C:\Users\tester\AppData\Local\npm-cache")
+
+    provide { MockPlatformFs(move win_fs) } {
+        let now = 300_000i64
+        let editors = paths_for_with_env_at(.Editors, win_home, win_env, .Windows, now).paths
+        assert has_path(editors, r"C:\Users\tester\AppData\Roaming\Code\Cache")
+        assert has_path(editors, r"C:\Users\tester\AppData\Roaming\Cursor\CachedData")
+
+        let appcache = paths_for_with_env_at(.Appcache, win_home, win_env, .Windows, now).paths
+        assert has_path(appcache, r"C:\Users\tester\AppData\Roaming\Slack\Cache")
+
+        let pkg = paths_for_with_env_at(.Pkg, win_home, win_env, .Windows, now).paths
+        assert has_path(pkg, r"C:\Users\tester\AppData\Local\npm-cache")
+
+        // macOS-only rules return empty on Windows.
+        assert paths_for_with_env_at(.Xcode, win_home, win_env, .Windows, now).paths.is_empty()
+        assert paths_for_with_env_at(.Claude, win_home, win_env, .Windows, now).paths.is_empty()
+
+        // Linux branch is cleanly structured and returns empty until Phase 2.
+        assert paths_for_with_env_at(.Pkg, "/home/tester", RuleEnv.empty(), .Linux, now).paths.is_empty()
+    }
+}
+
+test "RuleEnv.canonicalize resolves symlinked custom env roots for pure policy helpers" {
+    let home = "/private/var/folders/tester"
+    let fs = MockFs.new(.Macos)
+    fs.add_dir("/private/var/folders/tester/custom-uv")
+    fs.set_canonical("/var/folders/tester/custom-uv", "/private/var/folders/tester/custom-uv")
+
+    let raw_env = RuleEnv.from_pairs([("UV_CACHE_DIR", "/var/folders/tester/custom-uv")])
+    provide { MockPlatformFs(move fs) } {
+        let resolved = raw_env.canonicalize(home, .Macos)
+        let pkg = rule_spec(.Pkg)
+        assert candidate_owner_with_env(
+            pkg,
+            "/private/var/folders/tester/custom-uv",
+            home,
+            resolved,
+        ) == "uv"
+    }
+}
+
+test "costly_regeneration covers all 21 expensive cache branches with exact reasons and restore hints" {
+    let home = "/Users/tester"
+    let env = RuleEnv.empty()
+
+    let cases: Vec<(RuleId, str, str)> = [
+        (.Xcode, "Library/Developer/Xcode/DerivedData", "Xcode rebuilds derived data on next build"),
+        (.Xcode, "Library/Developer/Xcode/watchOS DeviceSupport", "Reconnect the device; Xcode downloads the symbols again."),
+        (.Xcode, "Library/Developer/CoreSimulator/Devices", "Recreate needed simulators in Xcode → Devices and Simulators."),
+        (.Xcode, "Library/Developer/Xcode/UserData/Previews/Simulator Devices", "Open a SwiftUI preview in Xcode to recreate its simulator."),
+        (.Xcode, "Library/Developer/CoreDevice/Symbols", "Reconnect the device in Xcode to rebuild CoreDevice caches."),
+        (.Browsers, "Library/Application Support/Google/Chrome/OptGuideOnDeviceModel", "The browser downloads the models again on demand."),
+        (.Browsers, "Library/Application Support/Google/Chrome/optimization_guide_model_store", "The browser downloads the models again on demand."),
+        (.Browsers, "Library/Caches/com.apple.Safari", "Safari rebuilds its cache while you browse."),
+        (.Browsers, "Library/Containers/com.apple.Safari/Data/Library/Caches", "Safari rebuilds its cache while you browse."),
+        (.Appcache, "Library/Application Support/Arc/User Data/OptGuideOnDeviceModel", "The browser downloads the models again on demand."),
+        (.Appcache, "Library/Application Support/Adobe/Common/Media Cache", "Adobe apps rebuild the media cache on next open; large projects take time."),
+        (.Appcache, "Library/Caches/com.google.GoogleDrive", "Open the sync client; it rebuilds its cache."),
+        (.Appcache, "Library/Caches/com.microsoft.OneDrive", "Open the sync client; it rebuilds its cache."),
+        (.Appcache, "Library/Application Support/Google/DriveFS/12345/thumbnails_cache", "Open the sync client; it rebuilds its cache."),
+        (.Appcache, "Library/Application Support/Telegram Desktop/tdata/user_data/cache", "Open Telegram; cloud media is downloaded again as you view chats."),
+        (.Appcache, "Library/Application Support/Telegram Desktop/tdata/user_data/media_cache", "Open Telegram; cloud media is downloaded again as you view chats."),
+        (.Appcache, "Library/Application Support/Steam/depotcache", "Launch Steam; missing shader caches are downloaded or compiled again."),
+        (.Appcache, "Library/Application Support/Spotify/PersistentCache", "Open Spotify to re-download any offline playlists."),
+        (.Pkg, "Library/pnpm/store/v3", "Run pnpm install in a project to repopulate needed packages."),
+        (.Devcaches, ".cargo/git/checkouts", "Run cargo build; crates are downloaded again."),
+        (.Devcaches, ".rustup/tmp", "Run rustup update if you need to resume an interrupted install."),
+        (.Devcaches, "go/pkg/mod/cache", "Run go mod download or go build to restore modules."),
+        (.Devcaches, ".gradle/caches/build-cache-1", "Run your Gradle build; it repopulates the cache."),
+        (.Devcaches, ".cache/prisma", "Run the tool again to re-download its cached assets."),
+        (.Devcaches, ".cache/puppeteer", "Run the tool again to re-download its cached assets."),
+        (.Devcaches, ".cache/whisper", "Run the tool again to re-download its cached assets."),
+        (.Maclogs, "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard", "macOS recreates the shared pasteboard automatically when you copy again."),
+        (.Maclogs, "Library/Logs/DiagnosticReports", "New crash reports are written automatically when an app crashes."),
+    ]
+    for item in cases {
+        let (rule_id, rel, expected_restore) = item
+        let rule = rule_spec(rule_id)
+        let full = mac_join(home, rel)
+        assert costly_regeneration(rule, full, home, env) is .Some(_)
+        assert candidate_tier_with_env(rule, full, home, env) == .Yellow
+        assert candidate_restore_with_env(rule, full, home, env) == .Some(expected_restore.clone())
+    }
+}
+
+test "owner matrix covers all browsers, editors, devcaches, appcache, and xcode variants" {
+    let home = "/Users/tester"
+    let browsers = rule_spec(.Browsers)
+    let editors = rule_spec(.Editors)
+    let dev = rule_spec(.Devcaches)
+    let app = rule_spec(.Appcache)
+    let xcode = rule_spec(.Xcode)
+
+    let browser_cases = [
+        ("Library/Caches/Google/Chrome Beta", "Google Chrome Beta"),
+        ("Library/Caches/Google/Chrome Canary", "Google Chrome Canary"),
+        ("Library/Caches/Google/Chrome Dev", "Google Chrome Dev"),
+        ("Library/Caches/Google/Chrome", "Google Chrome"),
+        ("Library/Caches/BraveSoftware/Brave-Browser-Beta", "Brave Browser Beta"),
+        ("Library/Caches/BraveSoftware/Brave-Browser-Nightly", "Brave Browser Nightly"),
+        ("Library/Caches/BraveSoftware/Brave-Browser", "Brave Browser"),
+        ("Library/Caches/Microsoft Edge Beta", "Microsoft Edge Beta"),
+        ("Library/Caches/Microsoft Edge Canary", "Microsoft Edge Canary"),
+        ("Library/Caches/Microsoft Edge Dev", "Microsoft Edge Dev"),
+        ("Library/Caches/Microsoft Edge", "Microsoft Edge"),
+        ("Library/Caches/Chromium", "Chromium"),
+        ("Library/Caches/Vivaldi", "Vivaldi"),
+        ("Library/Caches/com.operasoftware.Opera", "Opera"),
+        ("Library/Caches/Firefox", "Firefox"),
+        ("Library/Caches/Zen", "Zen"),
+        ("Library/Caches/com.kagi.kagimacOS", "Orion"),
+        ("Library/Containers/com.apple.Safari/Data/Library/Caches", "Safari"),
+    ]
+    for c in browser_cases {
+        let (rel, expected) = c
+        assert candidate_owner(browsers, mac_join(home, rel), home) == expected
+    }
+
+    let editor_cases = [
+        ("Library/Application Support/Cursor/Cache", "Cursor"),
+        ("Library/Application Support/Code/Cache", "Code"),
+        ("Library/Application Support/Code - Insiders/Cache", "Code - Insiders"),
+        ("Library/Application Support/Windsurf/Cache", "Windsurf"),
+        ("Library/Application Support/Antigravity/Cache", "Antigravity"),
+        ("Library/Caches/dev.zed.Zed", "Zed"),
+        ("Library/Logs/Zed", "Zed"),
+    ]
+    for c in editor_cases {
+        let (rel, expected) = c
+        assert candidate_owner(editors, mac_join(home, rel), home) == expected
+    }
+
+    let dev_cases = [
+        ("Library/Caches/Yarn", "Yarn"),
+        (".cargo/registry/src", "Cargo"),
+        (".rustup/downloads", "Rustup"),
+        ("Library/Caches/go-build", "Go"),
+        ("go/pkg/mod/cache", "Go"),
+        ("Library/Caches/CocoaPods", "CocoaPods"),
+        ("Library/Caches/pypoetry", "Poetry"),
+        ("Library/Caches/org.swift.swiftpm", "SwiftPM"),
+        (".gradle/caches/build-cache-1", "Gradle"),
+        ("Library/Caches/Google/AndroidStudio2025.1", "Android Studio"),
+        (".android/cache", "Android SDK"),
+        (".cache/ruff", "Ruff"),
+        (".cache/mypy", "mypy"),
+        (".cache/typescript", "TypeScript"),
+        (".cache/node-gyp", "node-gyp"),
+        (".cache/vite", "Vite"),
+        (".cache/webpack", "webpack"),
+        (".cache/eslint", "ESLint"),
+        (".cache/prettier", "Prettier"),
+        (".turbo/cache", "Turborepo"),
+        (".parcel-cache", "Parcel"),
+        (".cache/torch", "PyTorch"),
+        (".cache/prisma", "Prisma"),
+        (".cache/puppeteer", "Puppeteer"),
+        (".cache/whisper", "Whisper"),
+    ]
+    for c in dev_cases {
+        let (rel, expected) = c
+        assert candidate_owner(dev, mac_join(home, rel), home) == expected
+    }
+
+    let app_cases = [
+        ("Library/Application Support/Slack/Cache", "Slack"),
+        ("Library/Caches/com.figma.Desktop", "Figma"),
+        ("Library/Caches/Dia", "Dia"),
+        ("Library/Caches/Arc", "Arc"),
+        ("Library/Logs/Claude", "Claude Desktop"),
+        ("Library/Caches/Codex", "Codex Desktop"),
+        ("Library/Caches/com.openai.chat", "ChatGPT"),
+        ("Library/Caches/LarkInternational", "Lark"),
+        ("Library/Application Support/discord/Cache", "Discord"),
+        ("Library/Caches/us.zoom.xos", "Zoom"),
+        ("Library/Caches/ru.keepcoder.Telegram", "Telegram"),
+        ("Library/Caches/notion.id", "Notion"),
+        ("Library/Caches/md.obsidian", "Obsidian"),
+        ("Library/Caches/com.spotify.client", "Spotify"),
+        ("Library/Caches/com.linear", "Linear"),
+        ("Library/Caches/com.raycast.macos", "Raycast"),
+        ("Library/Application Support/Steam/htmlcache", "Steam"),
+        ("Library/Caches/com.microsoft.teams2", "Microsoft Teams"),
+        ("Library/Application Support/Adobe/Common/Media Cache", "Adobe"),
+        ("Library/Caches/com.getdropbox.dropbox", "Dropbox"),
+        ("Library/Caches/com.google.GoogleDrive", "Google Drive"),
+        ("Library/Caches/com.microsoft.OneDrive", "OneDrive"),
+    ]
+    for c in app_cases {
+        let (rel, expected) = c
+        assert candidate_owner(app, mac_join(home, rel), home) == expected
+    }
+
+    assert candidate_owner(xcode, mac_join(home, "Library/Developer/CoreSimulator/Caches"), home) == "CoreSimulator"
+    assert candidate_owner(xcode, mac_join(home, "Library/Developer/Xcode/visionOS DeviceSupport"), home)
+        == "Xcode DeviceSupport"
+    assert candidate_owner(xcode, mac_join(home, "Library/Developer/CoreDevice/Caches"), home) == "Xcode"
+    assert candidate_owner(xcode, mac_join(home, "Library/Developer/Xcode/DerivedData"), home) == "Xcode"
+}
+
+test "RuleEnv builders, lowercase npm_config_cache, Clock wrappers, and unknown rule IDs work cleanly" {
+    let home = "/Users/tester"
+    let env = RuleEnv.empty()
+        .with_var("npm_config_cache", "~/lower-npm")
+        .with_var("UV_CACHE_DIR", "~/tmp-uv")
+        .with_var("UV_CACHE_DIR", "   ")
+    assert !env.is_empty()
+    assert env.len() == 1u64
+    assert env.get("UV_CACHE_DIR") is .None
+    assert env.get_path("npm_config_cache", home, .Macos) == .Some("/Users/tester/lower-npm")
+
+    let fs = MockFs.new(.Macos)
+    fs.add_dir(mac_join(home, "lower-npm/_cacache"))
+    fs.add_dir(mac_join(home, ".cache/vite"))
+
+    provide { MockPlatformFs(move fs), std.sys.Clock.Fixed } {
+        let pkg = paths_for_with_env(.Pkg, home, env, .Macos)
+        assert has_path(pkg.paths, mac_join(home, "lower-npm/_cacache"))
+        assert candidate_owner_with_env(
+            rule_spec(.Pkg),
+            mac_join(home, "lower-npm/_cacache"),
+            home,
+            env,
+        ) == "npm"
+
+        let via_str = paths_for_id_with_env("devcaches", home, env, .Macos)
+        assert has_path(via_str.paths, mac_join(home, ".cache/vite"))
+        assert paths_for_id_with_env("does_not_exist", home, env, .Macos).paths.is_empty()
+        assert exact_rule_for_path_with_env(mac_join(home, ".cache/vite"), home, env, .Macos)
+            == .Some("devcaches")
+    }
+}
+
+test "path_util enforces exact component boundaries and ASCII digit matching" {
+    assert path_ends_with_components("/a/b/content_cache", "content_cache")
+    assert !path_ends_with_components("/a/b/my_content_cache", "content_cache")
+    assert path_starts_with_for("/Users/tester/foo", "/Users/tester", .Macos)
+    assert !path_starts_with_for("/Users/tester2/foo", "/Users/tester", .Macos)
+    assert is_ascii_digits("1234567890")
+    assert !is_ascii_digits("")
+    assert !is_ascii_digits("123a45")
+
+    let rel = relative_components("/Users/tester2/Library/Caches/Arc", "/Users/tester")
+    assert rel.len() == 5u64
+    assert rel[1u64] == "tester2"
+}

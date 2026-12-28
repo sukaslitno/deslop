@@ -1,0 +1,107 @@
+/// Production macOS `VolumeInfo` layer (`statfs`, CoreFoundation APFS purgeable bytes, and
+/// `tmutil listlocalsnapshots /` parser).
+namespace deslop_platform
+
+priv const STATFS_MNT_BUF_CAP: u64 = 1_024u64
+
+/// Parses `/usr/bin/tmutil listlocalsnapshots /` output into a count of local APFS snapshots,
+/// matching `parse_tmutil_local_snapshots` in `app/src-tauri/src/lib.rs`.
+pub fn parse_tmutil_local_snapshots(stdout: str) -> u64 {
+    let count: u64 = 0u64
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim()
+        if !line.is_empty()
+            && !line.ends_with(":")
+            && !line.starts_with("Snapshots for disk")
+            && line.contains(".")
+        {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Live macOS implementation of `deslop_model.VolumeInfo`.
+pub layer LiveVolumeInfo: deslop_model.VolumeInfo
+    needs { std.sys.Process, DarwinSys }
+{
+    fn statvfs(path: str) -> deslop_model.VolumeStats fails { deslop_model.VolumeError } {
+        if path.is_empty() {
+            fail .NotFound { path: "" }
+        }
+        if !(std.os.target() is .MacOs) {
+            fail .Unavailable { path: path.clone(), detail: "statfs is only supported on macOS" }
+        }
+
+        let total: u64 = 0u64
+        let available: u64 = 0u64
+        let mnt_len: u64 = 0u64
+        let mnt_buf: Vec<u8> = Vec.filled<u8>(STATFS_MNT_BUF_CAP, 0u8)
+        let raw_path = std.bytes.of_str(path)
+
+        let rc = DarwinSys.statfs(
+            raw_path,
+            mut total,
+            mut available,
+            mut mnt_buf.items.slice_mut(0u64, STATFS_MNT_BUF_CAP),
+            mut mnt_len,
+        )
+        if rc != 0i32 {
+            if rc == std.os.ENOENT {
+                fail .NotFound { path: path.clone() }
+            }
+            fail .Unavailable {
+                path: path.clone(),
+                detail: std.os.Errno.message(std.os.Errno { code: rc }),
+            }
+        }
+
+        let safe_len = if mnt_len > STATFS_MNT_BUF_CAP { STATFS_MNT_BUF_CAP } else { mnt_len }
+        let vol_id = if safe_len == 0u64 {
+            "unknown"
+        } else {
+            try {
+                let s = std.text.from_utf8_slice(mnt_buf.view_of()[0u64..safe_len])?
+                if s.is_empty() { "unknown" } else { s }
+            } catch {
+                std.Malformed => "unknown",
+            }
+        }
+        deslop_model.VolumeStats { id: vol_id, total, free: available }
+    }
+
+    fn apfs_purgeable_bytes(path: str, free_bytes: u64) -> Option<u64> {
+        if path.is_empty() || !(std.os.target() is .MacOs) {
+            return .None
+        }
+        let important: u64 = 0u64
+        let raw_path = std.bytes.of_str(path)
+        let ok = DarwinSys.apfs_important_available(raw_path, mut important)
+        if ok != 0i32 && important > free_bytes {
+            .Some(important - free_bytes)
+        } else {
+            .None
+        }
+    }
+
+    fn apfs_local_snapshot_count() -> Option<u64> {
+        if !(std.os.target() is .MacOs) {
+            return .None
+        }
+        let cmd = std.sys.command("/usr/bin/tmutil")
+        cmd.args = ["listlocalsnapshots", "/"]
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Capture
+        cmd.timeout_ns = EXTERNAL_PROBE_TIMEOUT_MS * 1_000_000u64
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            if !out.timed_out && out.status == (std.sys.Exit.Code { code: 0u8 }) {
+                .Some(parse_tmutil_local_snapshots(out.stdout))
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+}

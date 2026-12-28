@@ -1,0 +1,402 @@
+/// Rule catalog, policy fingerprint, and static rule metadata (100% parity with Rust `RULES`).
+namespace deslop_rules
+
+/// Policy fingerprint stamped into every scan snapshot and run record.
+pub const POLICY_FINGERPRINT: str = "2026-12-17-snapshot-v4"
+
+/// Minimum age in seconds (24 hours) before loose files under `~/Library/Logs` become candidates.
+pub const MAC_LOG_MIN_AGE_SECS: i64 = 86_400i64
+
+/// Maximum number of loose macOS user log files collected by `maclogs`.
+pub const MAX_MAC_LOG_FILES: u64 = 256u64
+
+/// Returns the current cleanup policy fingerprint string.
+pub fn policy_fingerprint() -> str {
+    POLICY_FINGERPRINT
+}
+
+/// Canonical identifier for every Deslop cleanup rule.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RuleId {
+    Claude,
+    Codex,
+    Editors,
+    Appcache,
+    Pkg,
+    Xcode,
+    Hf,
+    Browsers,
+    Devcaches,
+    Maclogs,
+    ReviewModels,
+    ReviewDev,
+    Project,
+}
+
+/// Returns the stable wire/rule string ID matching Rust `RULES[i].id`.
+pub fn RuleId.as_str(id: RuleId) -> str {
+    match id {
+        .Claude => "claude",
+        .Codex => "codex",
+        .Editors => "editors",
+        .Appcache => "appcache",
+        .Pkg => "pkg",
+        .Xcode => "xcode",
+        .Hf => "hf",
+        .Browsers => "browsers",
+        .Devcaches => "devcaches",
+        .Maclogs => "maclogs",
+        .ReviewModels => "review_models",
+        .ReviewDev => "review_dev",
+        .Project => "project",
+    }
+}
+
+/// Parses a wire rule ID string into a `RuleId`.
+pub fn RuleId.parse(id: str) -> Option<RuleId> {
+    match id {
+        "claude" => .Some(.Claude),
+        "codex" => .Some(.Codex),
+        "editors" => .Some(.Editors),
+        "appcache" => .Some(.Appcache),
+        "pkg" => .Some(.Pkg),
+        "xcode" => .Some(.Xcode),
+        "hf" => .Some(.Hf),
+        "browsers" => .Some(.Browsers),
+        "devcaches" => .Some(.Devcaches),
+        "maclogs" => .Some(.Maclogs),
+        "review_models" => .Some(.ReviewModels),
+        "review_dev" => .Some(.ReviewDev),
+        "project" => .Some(.Project),
+        _ => .None,
+    }
+}
+
+/// All 13 Deslop rules in canonical display and scan order (matching Rust `RULES`).
+pub fn RuleId.all() -> Vec<RuleId> {
+    [
+        .Claude,
+        .Codex,
+        .Editors,
+        .Appcache,
+        .Pkg,
+        .Xcode,
+        .Hf,
+        .Browsers,
+        .Devcaches,
+        .Maclogs,
+        .ReviewModels,
+        .ReviewDev,
+        .Project,
+    ]
+}
+
+/// The 12 exact-path rules discovered without user-selected project roots (matching Rust `ALL_RULE_IDS`).
+pub fn RuleId.discoverable() -> Vec<RuleId> {
+    [
+        .Claude,
+        .Codex,
+        .Editors,
+        .Appcache,
+        .Pkg,
+        .Xcode,
+        .Hf,
+        .Browsers,
+        .Devcaches,
+        .Maclogs,
+        .ReviewModels,
+        .ReviewDev,
+    ]
+}
+
+/// Execution strategy for a rule's candidates.
+@derive(Copy, Eq, Hash, Show)
+pub enum ActionMethod {
+    Delete,
+    NativeTool,
+    Manual,
+}
+
+/// Safety probe requirement before a candidate may be deleted.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProbeRequirement {
+    None,
+    Owner,
+    /// Owner process check, Chromium/Electron `SingletonLock` check, and bounded top-level SQLite probe.
+    OwnerAndSqlite,
+}
+
+/// Full metadata specification for one Deslop cleanup rule.
+@derive(Eq, Show)
+pub struct RuleSpec {
+    pub id: RuleId,
+    pub id_str: str,
+    pub title: str,
+    pub tier: deslop_model.Tier,
+    pub cleanup_category: deslop_model.CleanupCategoryId,
+    pub owner: str,
+    pub action: ActionMethod,
+    pub required_probe: ProbeRequirement,
+    pub supported_platforms: Vec<deslop_model.PlatformKind>,
+    pub note: str,
+    pub manual: Option<str>,
+    pub restore: Option<str>,
+}
+
+/// Returns the `RuleSpec` for a strongly-typed `RuleId`.
+pub fn rule_spec(id: RuleId) -> RuleSpec {
+    match id {
+        .Claude => RuleSpec {
+            id: .Claude,
+            id_str: "claude",
+            title: "Claude Code cache",
+            tier: .Green,
+            cleanup_category: .AgentCaches,
+            owner: "Claude Code",
+            action: .Delete,
+            required_probe: .None,
+            supported_platforms: [.Macos],
+            note: "Only shell snapshots, logs and statsig. Projects, memory, agents, skills, hooks, plugins, plans, todos and file history stay protected.",
+            manual: .None,
+            restore: .None,
+        },
+        .Codex => RuleSpec {
+            id: .Codex,
+            id_str: "codex",
+            title: "Codex logs and runtimes",
+            tier: .Yellow,
+            cleanup_category: .AgentCaches,
+            owner: "Codex CLI",
+            action: .Delete,
+            required_probe: .None,
+            supported_platforms: [.Macos],
+            note: "Sessions, skills, memories, rules and sqlite stay protected. Runtimes download again on demand.",
+            manual: .Some("Run Codex again to download required runtimes."),
+            restore: .Some("Run Codex again to download required runtimes."),
+        },
+        .Editors => RuleSpec {
+            id: .Editors,
+            id_str: "editors",
+            title: "Cursor / VS Code caches",
+            tier: .Green,
+            cleanup_category: .EditorCaches,
+            owner: "Editor",
+            action: .Delete,
+            required_probe: .OwnerAndSqlite,
+            supported_platforms: [.Macos, .Windows],
+            note: "Exact render caches only; settings and extensions are not selected.",
+            manual: .None,
+            restore: .None,
+        },
+        .Appcache => RuleSpec {
+            id: .Appcache,
+            id_str: "appcache",
+            title: "Known app caches",
+            tier: .Green,
+            cleanup_category: .ApplicationCaches,
+            owner: "Application",
+            action: .Delete,
+            required_probe: .OwnerAndSqlite,
+            supported_platforms: [.Macos, .Windows],
+            note: "Exact application cache roots only. Service Worker CacheStorage is review-only because an exact path alone does not prove it can be recreated.",
+            manual: .Some("Open the owning application after cleanup; it may recreate cache data."),
+            restore: .Some("Open the owning application after cleanup; it may recreate cache data."),
+        },
+        .Pkg => RuleSpec {
+            id: .Pkg,
+            id_str: "pkg",
+            title: "Package caches",
+            tier: .Green,
+            cleanup_category: .PackageCaches,
+            owner: "Package tools",
+            action: .Delete,
+            required_probe: .Owner,
+            supported_platforms: [.Macos, .Windows],
+            note: "Exact package-manager cache roots; projects are not selected.",
+            manual: .None,
+            restore: .None,
+        },
+        .Xcode => RuleSpec {
+            id: .Xcode,
+            id_str: "xcode",
+            title: "Xcode caches",
+            tier: .Green,
+            cleanup_category: .DeveloperCaches,
+            owner: "Xcode",
+            action: .Delete,
+            required_probe: .Owner,
+            supported_platforms: [.Macos],
+            note: "Derived data and simulator cache are rebuilt by Xcode.",
+            manual: .None,
+            restore: .None,
+        },
+        .Hf => RuleSpec {
+            id: .Hf,
+            id_str: "hf",
+            title: "Hugging Face cache",
+            tier: .Yellow,
+            cleanup_category: .ModelCaches,
+            owner: "Hugging Face",
+            action: .Delete,
+            required_probe: .Owner,
+            supported_platforms: [.Macos],
+            note: "Models and datasets are never selected automatically; their exact path alone does not prove recovery is safe.",
+            manual: .Some("Re-run the model or dataset download."),
+            restore: .Some("Re-run the model or dataset download."),
+        },
+        .Browsers => RuleSpec {
+            id: .Browsers,
+            id_str: "browsers",
+            title: "Browser caches",
+            tier: .Green,
+            cleanup_category: .ApplicationCaches,
+            owner: "Browser",
+            action: .Delete,
+            required_probe: .OwnerAndSqlite,
+            supported_platforms: [.Macos],
+            note: "Exact browser cache leaves only. Cookies, passwords, form data, local storage, IndexedDB and sessions are never selected.",
+            manual: .Some("Reopen the browser; it recreates its caches while you browse."),
+            restore: .Some("Reopen the browser; it recreates its caches while you browse."),
+        },
+        .Devcaches => RuleSpec {
+            id: .Devcaches,
+            id_str: "devcaches",
+            title: "Developer tool caches",
+            tier: .Green,
+            cleanup_category: .DeveloperCaches,
+            owner: "Developer tools",
+            action: .Delete,
+            required_probe: .Owner,
+            supported_platforms: [.Macos],
+            note: "Exact tool cache roots (TypeScript, Vite, webpack, ESLint, ruff, mypy, Yarn v1, Go, Cargo, Rustup, CocoaPods, Poetry, SwiftPM, Android build caches); projects are not selected.",
+            manual: .Some("The tool rebuilds its cache on the next run."),
+            restore: .Some("The tool rebuilds its cache on the next run."),
+        },
+        .Maclogs => RuleSpec {
+            id: .Maclogs,
+            id_str: "maclogs",
+            title: "macOS logs and thumbnails",
+            tier: .Green,
+            cleanup_category: .ApplicationCaches,
+            owner: "macOS",
+            action: .Delete,
+            required_probe: .None,
+            supported_platforms: [.Macos],
+            note: "User log files older than 24 hours and the QuickLook thumbnail cache. DiagnosticReports and shared-pasteboard require explicit review.",
+            manual: .None,
+            restore: .None,
+        },
+        .ReviewModels => RuleSpec {
+            id: .ReviewModels,
+            id_str: "review_models",
+            title: "Large local models (review only)",
+            tier: .Red,
+            cleanup_category: .ModelCaches,
+            owner: "Local models",
+            action: .Manual,
+            required_probe: .None,
+            supported_platforms: [.Macos],
+            note: "Downloaded local models can be very large and are expensive to fetch again. Deslop shows them but never deletes them.",
+            manual: .Some("Remove models yourself with the owning app (for example `ollama rm`)."),
+            restore: .Some("Remove models yourself with the owning app (for example `ollama rm`)."),
+        },
+        .ReviewDev => RuleSpec {
+            id: .ReviewDev,
+            id_str: "review_dev",
+            title: "Data to review manually",
+            tier: .Red,
+            cleanup_category: .DeveloperCaches,
+            owner: "Developer data",
+            action: .Manual,
+            required_probe: .None,
+            supported_platforms: [.Macos],
+            note: "iOS backups, Android emulators, Docker disk images and VM bundles may hold irreplaceable data. Deslop shows them but never deletes them.",
+            manual: .Some("Review and remove them yourself in Finder or the owning application."),
+            restore: .Some("Review and remove them yourself in Finder or the owning application."),
+        },
+        .Project => RuleSpec {
+            id: .Project,
+            id_str: "project",
+            title: "Selected project artifacts",
+            tier: .Green,
+            cleanup_category: .ProjectArtifacts,
+            owner: "Project build",
+            action: .Delete,
+            required_probe: .Owner,
+            supported_platforms: [.Macos],
+            note: "Only selected project roots with confirmed build artifacts are checked; arbitrary build and dist folders are never candidates.",
+            manual: .Some("Use the project's normal build or install command to recreate artifacts."),
+            restore: .Some("Use the project's normal build or install command to recreate artifacts."),
+        },
+    }
+}
+
+/// Returns all 13 `RuleSpec` entries in canonical Rust `RULES` order.
+pub fn all_rules() -> Vec<RuleSpec> {
+    [rule_spec(id) for id in RuleId.all()]
+}
+
+/// Looks up a `RuleSpec` by its wire string ID (`"pkg"`, `"appcache"`, etc.).
+pub fn rule_for_id(rule_id: str) -> Option<RuleSpec> {
+    match RuleId.parse(rule_id) {
+        .Some(id) => .Some(rule_spec(id)),
+        .None => .None,
+    }
+}
+
+/// Returns whether `spec` is enabled on `platform`.
+pub fn rule_supports_platform(spec: RuleSpec, platform: deslop_model.PlatformKind) -> bool {
+    for supported in spec.supported_platforms {
+        if supported == platform {
+            return true
+        }
+    }
+    false
+}
+
+/// Maps a wire rule ID to its `CleanupCategoryId` for volume-relative breakdown telemetry.
+pub fn cleanup_category_id(rule_id: str) -> Option<deslop_model.CleanupCategoryId> {
+    match rule_for_id(rule_id) {
+        .Some(spec) => .Some(spec.cleanup_category),
+        .None => .None,
+    }
+}
+
+/// Returns true for cold/archive cache leaves that do not hold active app state and therefore
+/// skip the owner-running safety probe (matching Rust `is_cold_cache_leaf`).
+pub fn is_cold_cache_leaf(path: str) -> bool {
+    let .Some(name) = path_file_name_any(path) else {
+        return false
+    }
+    if name.ends_with(".ShipIt")
+        || name.ends_with("-updater")
+        || name == "org.sparkle-project.Sparkle"
+        || name == "CachedExtensionVSIXs"
+        || name.ends_with("DeviceSupport")
+    {
+        return true
+    }
+    if path_ends_with_components(path, "Crashpad/pending")
+        || path_ends_with_components(path, "Crashpad/completed")
+        || path_ends_with_components(path, "Library/Logs/DiagnosticReports")
+    {
+        return true
+    }
+    let parts = path_components(path, true)
+    if parts.len() >= 2u64 {
+        for i in 0u64..(parts.len() - 1u64) {
+            if std.text.eq_ignore_ascii_case(parts[i], "Library")
+                && std.text.eq_ignore_ascii_case(parts[i + 1u64], "Logs")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when a candidate's measured size is approximate due to APFS clones / hardlinks
+/// (`pnpm` content-addressed store and `uv` wheel/clone cache).
+pub fn is_cow_approximate_cache(rule_id: str, owner: str) -> bool {
+    rule_id == "pkg" && (owner == "pnpm" || owner == "uv")
+}

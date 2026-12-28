@@ -1,0 +1,627 @@
+/// Candidate owner, tier, reason, restore, and costly-regeneration policy (100% pure).
+namespace deslop_rules
+
+/// Reason and restore guidance for caches whose regeneration requires expensive downloads or rebuilds.
+@derive(Eq, Show)
+pub struct CostlyRegeneration {
+    pub reason: str,
+    pub restore: str,
+}
+
+/// Returns whether `path` is a Chromium/Electron `Service Worker/CacheStorage` leaf.
+pub fn is_service_worker_cache(path: str) -> bool {
+    path_ends_with_components(path, "Service Worker/CacheStorage")
+}
+
+/// Returns whether `path` is Playwright's browser binary cache (default or `PLAYWRIGHT_BROWSERS_PATH`).
+pub fn is_playwright_browsers_with_env(path: str, home: str, env: RuleEnv) -> bool {
+    if path_ends_with_components(path, "ms-playwright") {
+        return true
+    }
+    match env.get("PLAYWRIGHT_BROWSERS_PATH") {
+        .Some(raw) if raw == "0" => false,
+        .Some(_) => env_matches_path(env, "PLAYWRIGHT_BROWSERS_PATH", home, path),
+        .None => false,
+    }
+}
+
+/// Returns whether `path` is the macOS JetBrains IDE cache root (`Library/Caches/JetBrains`).
+pub fn is_jetbrains_cache(path: str) -> bool {
+    path_ends_with_components(path, "Library/Caches/JetBrains")
+}
+
+/// Returns whether `path` is a versioned pnpm content-addressed store directory (`.../store/v*`).
+pub fn is_pnpm_store_version(path: str) -> bool {
+    let parts = path_components(path, true)
+    if parts.len() < 2u64 {
+        return false
+    }
+    let leaf = parts[parts.len() - 1u64]
+    let parent = parts[parts.len() - 2u64]
+    leaf.starts_with("v") && parent == "store"
+}
+
+/// Convenience wrapper for `candidate_owner_with_env` with an empty `RuleEnv`.
+pub fn candidate_owner(rule: RuleSpec, path: str, home: str) -> str {
+    candidate_owner_with_env(rule, path, home, RuleEnv.empty())
+}
+
+/// Resolves the human-readable owning application or tool for a discovered candidate path.
+/// Strips `home` first so the user's account name can never influence owner detection.
+pub fn candidate_owner_with_env(
+    rule: RuleSpec,
+    path: str,
+    home: str,
+    env: RuleEnv,
+) -> str {
+    let parts = relative_components(path, home)
+    match rule.id {
+        .Appcache => owner_for_appcache(parts, rule.owner),
+        .Browsers => owner_for_browsers(parts, rule.owner),
+        .Devcaches => owner_for_devcaches(parts, path, home, env),
+        .Editors => owner_for_editors(parts),
+        .Pkg => owner_for_pkg(parts, path, home, env, rule.owner),
+        .Xcode => owner_for_xcode(parts, path, rule.owner),
+        .ReviewDev => owner_for_review_dev(parts, path, rule.owner),
+        .Claude | .Codex | .Hf | .Maclogs | .ReviewModels | .Project => rule.owner.clone(),
+    }
+}
+
+/// Returns per-path costly-regeneration reason and restore instructions for entries that must
+/// be promoted to `Tier.Yellow` and require explicit user confirmation.
+pub fn costly_regeneration(
+    rule: RuleSpec,
+    path: str,
+    home: str,
+    env: RuleEnv,
+) -> Option<CostlyRegeneration> {
+    let .Some(name) = path_file_name_any(path) else {
+        return .None
+    }
+    match rule.id {
+        .Xcode => {
+            if path_ends_with_components(path, "Library/Developer/Xcode/DerivedData") {
+                .Some(CostlyRegeneration {
+                    reason: "Xcode derived data; the next build of each project starts from scratch",
+                    restore: "Xcode rebuilds derived data on next build",
+                })
+            } else if name.ends_with("DeviceSupport")
+                && parent_ends_with_components(path, "Library/Developer/Xcode")
+            {
+                .Some(CostlyRegeneration {
+                    reason: "debug symbols for old iOS versions; Xcode re-downloads on next device connect",
+                    restore: "Reconnect the device; Xcode downloads the symbols again.",
+                })
+            } else if path_ends_with_components(path, "Library/Developer/CoreSimulator/Devices") {
+                .Some(CostlyRegeneration {
+                    reason: "iOS/watchOS/tvOS simulator devices and their installed app data; removed devices must be recreated",
+                    restore: "Recreate needed simulators in Xcode → Devices and Simulators.",
+                })
+            } else if path_ends_with_components(
+                path,
+                "Library/Developer/Xcode/UserData/Previews/Simulator Devices",
+            ) {
+                .Some(CostlyRegeneration {
+                    reason: "SwiftUI Preview simulator devices; Xcode recreates them on the next canvas preview",
+                    restore: "Open a SwiftUI preview in Xcode to recreate its simulator.",
+                })
+            } else if parent_ends_with_components(path, "Library/Developer/CoreDevice") {
+                .Some(CostlyRegeneration {
+                    reason: "CoreDevice caches and symbols; Xcode re-downloads them when pairing or debugging a device",
+                    restore: "Reconnect the device in Xcode to rebuild CoreDevice caches.",
+                })
+            } else {
+                .None
+            }
+        },
+        .Browsers => {
+            if name == "OptGuideOnDeviceModel" || name == "optimization_guide_model_store" {
+                .Some(CostlyRegeneration {
+                    reason: "browser on-device AI models; they are downloaded again when needed",
+                    restore: "The browser downloads the models again on demand.",
+                })
+            } else if path_ends_with_components(path, "Library/Caches/com.apple.Safari")
+                || path_ends_with_components(
+                    path,
+                    "Library/Containers/com.apple.Safari/Data/Library/Caches",
+                )
+            {
+                .Some(CostlyRegeneration {
+                    reason: "Safari cache; needs Full Disk Access for Deslop and Safari must be closed",
+                    restore: "Safari rebuilds its cache while you browse.",
+                })
+            } else {
+                .None
+            }
+        },
+        .Appcache => {
+            if name == "OptGuideOnDeviceModel" || name == "optimization_guide_model_store" {
+                .Some(CostlyRegeneration {
+                    reason: "browser on-device AI models; they are downloaded again when needed",
+                    restore: "The browser downloads the models again on demand.",
+                })
+            } else if (name == "Media Cache Files" || name == "Media Cache")
+                && parent_ends_with_components(path, "Adobe/Common")
+            {
+                .Some(CostlyRegeneration {
+                    reason: "Adobe media cache; previews and conformed audio must be rendered again",
+                    restore: "Adobe apps rebuild the media cache on next open; large projects take time.",
+                })
+            } else if ((name == "com.getdropbox.dropbox"
+                || name == "com.google.GoogleDrive"
+                || name == "com.microsoft.OneDrive")
+                && parent_ends_with_components(path, "Library/Caches"))
+                || (name == "thumbnails_cache"
+                    && path_contains_components(path, "Google/DriveFS"))
+            {
+                .Some(CostlyRegeneration {
+                    reason: "sync client cache; the client may re-index files on next launch",
+                    restore: "Open the sync client; it rebuilds its cache.",
+                })
+            } else if path_ends_with_components(path, "postbox/media")
+                || path_ends_with_components(path, "Telegram Desktop/tdata/user_data/cache")
+                || path_ends_with_components(path, "Telegram Desktop/tdata/user_data/media_cache")
+            {
+                .Some(CostlyRegeneration {
+                    reason: "Telegram media cache; cloud media re-downloads on demand, but unbacked secret-chat media may be lost",
+                    restore: "Open Telegram; cloud media is downloaded again as you view chats.",
+                })
+            } else if path_ends_with_components(path, "Steam/depotcache")
+                || path_ends_with_components(path, "Steam/steamapps/shadercache")
+            {
+                .Some(CostlyRegeneration {
+                    reason: "Steam depot or shader cache; Steam may re-download depots or recompile shaders before launch",
+                    restore: "Launch Steam; missing shader caches are downloaded or compiled again.",
+                })
+            } else if path_ends_with_components(path, "Library/Caches/com.spotify.client")
+                || path_ends_with_components(
+                    path,
+                    "Library/Application Support/Spotify/PersistentCache",
+                )
+            {
+                .Some(CostlyRegeneration {
+                    reason: "Spotify audio and offline cache; cached tracks will be downloaded again",
+                    restore: "Open Spotify to re-download any offline playlists.",
+                })
+            } else {
+                .None
+            }
+        },
+        .Pkg => {
+            if is_pnpm_store_version(path) {
+                .Some(CostlyRegeneration {
+                    reason: "pnpm content-addressed store; existing hardlinked node_modules stay intact, but future installs will re-download packages",
+                    restore: "Run pnpm install in a project to repopulate needed packages.",
+                })
+            } else {
+                .None
+            }
+        },
+        .Devcaches => {
+            if path_ends_with_components(path, "registry/cache")
+                || path_ends_with_components(path, "registry/src")
+                || path_ends_with_components(path, "registry/index")
+                || path_ends_with_components(path, "git/db")
+                || path_ends_with_components(path, "git/checkouts")
+            {
+                .Some(CostlyRegeneration {
+                    reason: "downloaded crate archives; Cargo fetches them again on the next build",
+                    restore: "Run cargo build; crates are downloaded again.",
+                })
+            } else if (name == "downloads" || name == "tmp")
+                && (path_contains_components(path, ".rustup")
+                    || env_matches_path(env, "RUSTUP_HOME", home, path))
+            {
+                .Some(CostlyRegeneration {
+                    reason: "temporary rustup toolchain downloads; rustup re-downloads only if a toolchain update is needed",
+                    restore: "Run rustup update if you need to resume an interrupted install.",
+                })
+            } else if path_ends_with_components(path, "go/pkg/mod/cache")
+                || env_matches_path(env, "GOMODCACHE", home, path)
+            {
+                .Some(CostlyRegeneration {
+                    reason: "Go module cache; Go downloads required modules again on the next build",
+                    restore: "Run go mod download or go build to restore modules.",
+                })
+            } else if path_ends_with_components(path, "caches/build-cache-1") {
+                .Some(CostlyRegeneration {
+                    reason: "Gradle build cache; tasks run again without cache hits",
+                    restore: "Run your Gradle build; it repopulates the cache.",
+                })
+            } else if name == "torch"
+                || name == "prisma"
+                || name == "puppeteer"
+                || name == "whisper"
+            {
+                .Some(CostlyRegeneration {
+                    reason: "downloaded tool models, engines or browsers; re-download is required on next use",
+                    restore: "Run the tool again to re-download its cached assets.",
+                })
+            } else {
+                .None
+            }
+        },
+        .Maclogs => {
+            if name == "shared-pasteboard" {
+                .Some(CostlyRegeneration {
+                    reason: "macOS Universal Clipboard cache; clearing it may drop the active Handoff pasteboard item",
+                    restore: "macOS recreates the shared pasteboard automatically when you copy again.",
+                })
+            } else if path_ends_with_components(path, "Library/Logs/DiagnosticReports") {
+                .Some(CostlyRegeneration {
+                    reason: "macOS crash and diagnostic reports; keep if you still need recent crash logs for debugging",
+                    restore: "New crash reports are written automatically when an app crashes.",
+                })
+            } else {
+                .None
+            }
+        },
+        .Claude | .Codex | .Editors | .Hf | .ReviewModels | .ReviewDev | .Project => .None,
+    }
+}
+
+/// Convenience wrapper for `candidate_tier_with_env` with default root `/` and empty `RuleEnv`.
+pub fn candidate_tier(rule: RuleSpec, path: str) -> deslop_model.Tier {
+    candidate_tier_with_env(rule, path, "/", RuleEnv.empty())
+}
+
+/// Computes the effective safety tier for a candidate path, promoting costly caches and
+/// Service Worker CacheStorage to `Tier.Yellow` while preserving `Tier.Red` manual rules.
+pub fn candidate_tier_with_env(
+    rule: RuleSpec,
+    path: str,
+    home: str,
+    env: RuleEnv,
+) -> deslop_model.Tier {
+    if rule.tier == .Red {
+        .Red
+    } else if costly_regeneration(rule, path, home, env) is .Some(_) {
+        .Yellow
+    } else if is_service_worker_cache(path) {
+        .Yellow
+    } else if rule.id == .Pkg
+        && (is_playwright_browsers_with_env(path, home, env) || is_jetbrains_cache(path))
+    {
+        .Yellow
+    } else {
+        rule.tier
+    }
+}
+
+/// Convenience wrapper for `candidate_reason_with_env` with default root `/` and empty `RuleEnv`.
+pub fn candidate_reason(rule: RuleSpec, path: str) -> str {
+    candidate_reason_with_env(rule, path, "/", RuleEnv.empty())
+}
+
+/// Computes the user-facing rationale string for a candidate path.
+pub fn candidate_reason_with_env(
+    rule: RuleSpec,
+    path: str,
+    home: str,
+    env: RuleEnv,
+) -> str {
+    if costly_regeneration(rule, path, home, env) is .Some(costly) {
+        costly.reason
+    } else if is_service_worker_cache(path) {
+        "Service Worker CacheStorage needs explicit review; Deslop never selects it automatically."
+    } else if rule.id == .Pkg && is_playwright_browsers_with_env(path, home, env) {
+        "installed browser binaries for Playwright; re-download required"
+    } else if rule.id == .Pkg && is_jetbrains_cache(path) {
+        "IDE indexes rebuild slowly"
+    } else if rule.id == .ReviewDev && path_ends_with_components(path, "content_cache") {
+        "Google DriveFS content cache; may hold locally edited files waiting to upload. Review inside Google Drive before removing."
+    } else if rule.id == .ReviewDev
+        && path_ends_with_components(path, "Library/Developer/Xcode/Archives")
+    {
+        "Xcode release archives and dSYM symbols; cannot be recovered if removed."
+    } else {
+        rule.note.clone()
+    }
+}
+
+/// Convenience wrapper for `candidate_restore_with_env` with default root `/` and empty `RuleEnv`.
+pub fn candidate_restore(rule: RuleSpec, path: str) -> Option<str> {
+    candidate_restore_with_env(rule, path, "/", RuleEnv.empty())
+}
+
+/// Computes optional post-cleanup rebuild/reinstall instructions for a candidate path.
+pub fn candidate_restore_with_env(
+    rule: RuleSpec,
+    path: str,
+    home: str,
+    env: RuleEnv,
+) -> Option<str> {
+    if costly_regeneration(rule, path, home, env) is .Some(costly) {
+        .Some(costly.restore)
+    } else if rule.id == .Pkg && is_playwright_browsers_with_env(path, home, env) {
+        .Some("npx playwright install")
+    } else if rule.id == .Pkg && is_jetbrains_cache(path) {
+        .Some("Reopen the JetBrains IDE; it rebuilds its indexes.")
+    } else {
+        match rule.restore {
+            .Some(text) => .Some(text.clone()),
+            .None => .None,
+        }
+    }
+}
+
+priv fn env_matches_path(env: RuleEnv, key: str, home: str, path: str) -> bool {
+    let .Some(configured) = env.get_path(key, home, .Macos) else {
+        return false
+    }
+    path_starts_with_for(path, configured, .Macos)
+}
+
+priv fn has_exact_part(parts: Vec<str>, name: str) -> bool {
+    for part in parts {
+        if part == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_lower_part(parts: Vec<str>, needle: str) -> bool {
+    for part in parts {
+        if std.text.ascii_lower_str(part).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_prefix_part(parts: Vec<str>, prefix: str) -> bool {
+    for part in parts {
+        if part.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn owner_for_appcache(parts: Vec<str>, fallback: str) -> str {
+    if has_lower_part(parts, "slack") {
+        "Slack"
+    } else if has_lower_part(parts, "figma") {
+        "Figma"
+    } else if has_exact_part(parts, "Dia") || has_lower_part(parts, "thebrowser.dia") {
+        // Match Dia before Arc: both share `company.thebrowser.*` bundle prefixes.
+        "Dia"
+    } else if has_exact_part(parts, "Arc") || has_lower_part(parts, "thebrowser.browser") {
+        "Arc"
+    } else if has_exact_part(parts, "Claude") || has_lower_part(parts, "claudefordesktop") {
+        "Claude Desktop"
+    } else if has_lower_part(parts, "codex") {
+        "Codex Desktop"
+    } else if has_exact_part(parts, "ChatGPT") || has_exact_part(parts, "com.openai.chat") {
+        "ChatGPT"
+    } else if has_prefix_part(parts, "Lark") {
+        "Lark"
+    } else if has_lower_part(parts, "discord") {
+        "Discord"
+    } else if has_lower_part(parts, "zoom") {
+        "Zoom"
+    } else if has_lower_part(parts, "telegram") {
+        "Telegram"
+    } else if has_lower_part(parts, "notion") {
+        "Notion"
+    } else if has_lower_part(parts, "obsidian") {
+        "Obsidian"
+    } else if has_lower_part(parts, "spotify") {
+        "Spotify"
+    } else if has_exact_part(parts, "Linear") || has_exact_part(parts, "com.linear") {
+        "Linear"
+    } else if has_lower_part(parts, "raycast") {
+        "Raycast"
+    } else if has_exact_part(parts, "Steam") {
+        "Steam"
+    } else if has_lower_part(parts, "microsoft.teams") {
+        "Microsoft Teams"
+    } else if has_exact_part(parts, "Adobe") {
+        "Adobe"
+    } else if has_lower_part(parts, "dropbox") {
+        "Dropbox"
+    } else if has_exact_part(parts, "com.google.GoogleDrive") || has_exact_part(parts, "DriveFS") {
+        "Google Drive"
+    } else if has_exact_part(parts, "com.microsoft.OneDrive") {
+        "OneDrive"
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn owner_for_browsers(parts: Vec<str>, fallback: str) -> str {
+    if has_exact_part(parts, "Chrome Beta") {
+        "Google Chrome Beta"
+    } else if has_exact_part(parts, "Chrome Canary") {
+        "Google Chrome Canary"
+    } else if has_exact_part(parts, "Chrome Dev") {
+        "Google Chrome Dev"
+    } else if has_exact_part(parts, "Chrome") {
+        "Google Chrome"
+    } else if has_exact_part(parts, "Brave-Browser-Beta") {
+        "Brave Browser Beta"
+    } else if has_exact_part(parts, "Brave-Browser-Nightly") {
+        "Brave Browser Nightly"
+    } else if has_exact_part(parts, "BraveSoftware") {
+        "Brave Browser"
+    } else if has_exact_part(parts, "Microsoft Edge Beta") {
+        "Microsoft Edge Beta"
+    } else if has_exact_part(parts, "Microsoft Edge Canary") {
+        "Microsoft Edge Canary"
+    } else if has_exact_part(parts, "Microsoft Edge Dev") {
+        "Microsoft Edge Dev"
+    } else if has_exact_part(parts, "Microsoft Edge") {
+        "Microsoft Edge"
+    } else if has_exact_part(parts, "Chromium") {
+        "Chromium"
+    } else if has_exact_part(parts, "Vivaldi") {
+        "Vivaldi"
+    } else if has_lower_part(parts, "operasoftware.opera") {
+        "Opera"
+    } else if has_exact_part(parts, "Firefox") {
+        "Firefox"
+    } else if has_exact_part(parts, "Zen")
+        || has_exact_part(parts, "zen")
+        || has_exact_part(parts, "app.zen-browser.zen")
+    {
+        "Zen"
+    } else if has_exact_part(parts, "com.kagi.kagimacOS") {
+        "Orion"
+    } else if has_exact_part(parts, "com.apple.Safari") {
+        "Safari"
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn owner_for_devcaches(
+    parts: Vec<str>,
+    path: str,
+    home: str,
+    env: RuleEnv,
+) -> str {
+    if has_exact_part(parts, "Yarn") || env_matches_path(env, "YARN_CACHE_FOLDER", home, path) {
+        "Yarn"
+    } else if has_exact_part(parts, ".cargo") || env_matches_path(env, "CARGO_HOME", home, path) {
+        "Cargo"
+    } else if has_exact_part(parts, ".rustup") || env_matches_path(env, "RUSTUP_HOME", home, path) {
+        "Rustup"
+    } else if has_exact_part(parts, "go-build")
+        || path_ends_with_components(path, "go/pkg/mod/cache")
+        || env_matches_path(env, "GOCACHE", home, path)
+        || env_matches_path(env, "GOMODCACHE", home, path)
+    {
+        "Go"
+    } else if has_exact_part(parts, "CocoaPods") {
+        "CocoaPods"
+    } else if has_exact_part(parts, "pypoetry") {
+        "Poetry"
+    } else if has_exact_part(parts, "org.swift.swiftpm") {
+        "SwiftPM"
+    } else if has_exact_part(parts, ".gradle")
+        || env_matches_path(env, "GRADLE_USER_HOME", home, path)
+    {
+        "Gradle"
+    } else if has_prefix_part(parts, "AndroidStudio") {
+        "Android Studio"
+    } else if has_exact_part(parts, ".android")
+        || env_matches_path(env, "ANDROID_HOME", home, path)
+    {
+        "Android SDK"
+    } else if has_exact_part(parts, "ruff") {
+        "Ruff"
+    } else if has_exact_part(parts, "mypy") {
+        "mypy"
+    } else if has_exact_part(parts, "typescript") {
+        "TypeScript"
+    } else if has_exact_part(parts, "node-gyp") {
+        "node-gyp"
+    } else if has_exact_part(parts, "vite") {
+        "Vite"
+    } else if has_exact_part(parts, "webpack") {
+        "webpack"
+    } else if has_exact_part(parts, "eslint") {
+        "ESLint"
+    } else if has_exact_part(parts, "prettier") {
+        "Prettier"
+    } else if has_exact_part(parts, ".turbo") {
+        "Turborepo"
+    } else if has_exact_part(parts, ".parcel-cache") {
+        "Parcel"
+    } else if has_exact_part(parts, "torch") {
+        "PyTorch"
+    } else if has_exact_part(parts, "prisma") {
+        "Prisma"
+    } else if has_exact_part(parts, "puppeteer") {
+        "Puppeteer"
+    } else if has_exact_part(parts, "whisper") {
+        "Whisper"
+    } else {
+        "Developer tools"
+    }
+}
+
+priv fn owner_for_editors(parts: Vec<str>) -> str {
+    if has_exact_part(parts, "Cursor") {
+        "Cursor"
+    } else if has_exact_part(parts, "Code - Insiders") {
+        "Code - Insiders"
+    } else if has_exact_part(parts, "Windsurf") {
+        "Windsurf"
+    } else if has_exact_part(parts, "Antigravity") {
+        "Antigravity"
+    } else if has_exact_part(parts, "dev.zed.Zed") || has_exact_part(parts, "Zed") {
+        "Zed"
+    } else {
+        "Code"
+    }
+}
+
+priv fn owner_for_pkg(
+    parts: Vec<str>,
+    path: str,
+    home: str,
+    env: RuleEnv,
+    fallback: str,
+) -> str {
+    if has_exact_part(parts, "uv") || env_matches_path(env, "UV_CACHE_DIR", home, path) {
+        "uv"
+    } else if has_prefix_part(parts, "pnpm") || env_matches_path(env, "PNPM_HOME", home, path) {
+        "pnpm"
+    } else if has_exact_part(parts, ".bun") || env_matches_path(env, "BUN_INSTALL", home, path) {
+        "Bun"
+    } else if has_exact_part(parts, ".npm")
+        || has_exact_part(parts, "npm-cache")
+        || env_matches_path(env, "NPM_CONFIG_CACHE", home, path)
+        || env_matches_path(env, "npm_config_cache", home, path)
+    {
+        "npm"
+    } else if has_exact_part(parts, "pip") || env_matches_path(env, "PIP_CACHE_DIR", home, path) {
+        "pip"
+    } else if has_exact_part(parts, "Homebrew")
+        || env_matches_path(env, "HOMEBREW_CACHE", home, path)
+    {
+        "Homebrew"
+    } else if has_exact_part(parts, "JetBrains") {
+        "JetBrains"
+    } else if is_playwright_browsers_with_env(path, home, env) {
+        "Playwright"
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn owner_for_xcode(parts: Vec<str>, path: str, fallback: str) -> str {
+    if has_exact_part(parts, "CoreSimulator") {
+        "CoreSimulator"
+    } else if path_file_name_any(path) is .Some(name) && name.ends_with("DeviceSupport") {
+        "Xcode DeviceSupport"
+    } else if has_exact_part(parts, "CoreDevice") {
+        "Xcode"
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn owner_for_review_dev(parts: Vec<str>, path: str, fallback: str) -> str {
+    if path_ends_with_components(path, "content_cache") {
+        "Google Drive"
+    } else if path_ends_with_components(path, "MobileSync/Backup") {
+        "iPhone / iPad"
+    } else if path_ends_with_components(path, "Xcode/Archives") {
+        "Xcode"
+    } else if has_exact_part(parts, "Docker.raw") {
+        "Docker"
+    } else if path_ends_with_components(path, ".orbstack/data/data.img") {
+        "OrbStack"
+    } else if path_ends_with_components(path, ".colima/_lima") {
+        "Colima"
+    } else if path_ends_with_components(path, ".android/avd") {
+        "Android Studio"
+    } else if path_ends_with_components(path, "Claude/vm_bundles") {
+        "Claude Desktop"
+    } else {
+        fallback.clone()
+    }
+}

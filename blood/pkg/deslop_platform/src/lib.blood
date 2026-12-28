@@ -1,0 +1,58 @@
+/// macOS Darwin/POSIX production layers and deterministic Mock layers implementing
+/// `deslop_model`'s open service contracts (`PlatformFs`, `ProcessProbe`, `VolumeInfo`,
+/// `DesktopBridge`).
+namespace deslop_platform
+
+/// Narrow Darwin/CoreFoundation C ABI backing the four platform primitives absent from Blood's
+/// `std.os` / `std.sys`: `geteuid`, symlink-safe `chmod_writable` (`lstat` + `lchflags` +
+/// `fchmodat`), `statfs`, and APFS `kCFURLVolumeAvailableCapacityForImportantUsageKey`.
+pub shareable extern service DarwinSys {
+    @target(os = "macos")
+    fn geteuid() -> u32 = "deslop_darwin_geteuid"
+
+    @target(os = "macos")
+    fn chmod_writable(path: [u8]) -> i32 = "deslop_darwin_chmod_writable"
+
+    @target(os = "macos")
+    fn make_private_dir_all(path: [u8]) -> i32 = "deslop_darwin_make_private_dir_all"
+
+    @target(os = "macos")
+    fn statfs(
+        path: [u8],
+        mut out_total: u64,
+        mut out_available: u64,
+        mut out_mnt_buf: [u8],
+        mut out_mnt_len: u64,
+    ) -> i32 = "deslop_darwin_statfs"
+
+    @target(os = "macos")
+    fn apfs_important_available(
+        path: [u8],
+        mut out_bytes: u64,
+    ) -> i32 = "deslop_darwin_apfs_important_available"
+
+    @target(os = "macos")
+    fn env_snapshot_copy(
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "deslop_darwin_env_snapshot_copy"
+}
+
+/// Convenience bundle wiring all four live macOS platform layers together.
+/// Callers also provide `std.sys.Host`, `std.os.Libc`, `DarwinSys`, `ui.desktop.DesktopSys`, and
+/// `ui.desktop.Host.Live` at the application root.
+pub layer LivePlatform = {
+    LivePlatformFs,
+    LiveProcessProbe,
+    LiveVolumeInfo,
+    LiveDesktopBridge,
+}
+
+/// Convenience bundle wiring all four deterministic in-memory mock layers and their `*Ctrl`
+/// control services for Wave 2–3 unit and property tests.
+pub layer MockPlatform = {
+    MockPlatformFs,
+    MockProcessProbe,
+    MockVolumeInfo,
+    MockDesktopBridge,
+}

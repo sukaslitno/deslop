@@ -1,0 +1,477 @@
+/// Production macOS `PlatformFs` layer backed by `std.os` (`Libc`), `std.sys.Fs`, and `DarwinSys`.
+namespace deslop_platform
+
+/// macOS `SF_DATALESS` flag (`<sys/stat.h>`) marking iCloud / cloud-evicted stub files.
+pub const SF_DATALESS: u32 = 0x4000_0000u32
+
+priv const READ_CHUNK_BYTES: u64 = 16_384u64
+priv const BLOCK_BYTES: u64 = 512u64
+
+/// Maps a POSIX `errno` code into a typed `deslop_model.FsError`.
+pub fn errno_to_fs_error(code: i32, path: str) -> deslop_model.FsError {
+    if code == std.os.ENOENT {
+        return .NotFound { path: path.clone() }
+    }
+    if code == std.os.EACCES || code == std.os.EPERM {
+        return .PermissionDenied { path: path.clone() }
+    }
+    if code == std.os.ELOOP {
+        return .IsSymlink { path: path.clone() }
+    }
+    if code == std.os.ENOTEMPTY {
+        return .NotEmpty { path: path.clone() }
+    }
+    if code == std.os.ENOSPC {
+        return .StorageFull { path: path.clone() }
+    }
+    if code == std.os.EINVAL || code == std.os.ENAMETOOLONG {
+        return .InvalidPath {
+            path: path.clone(),
+            detail: std.os.Errno.message(std.os.Errno { code }),
+        }
+    }
+    .Io {
+        path: path.clone(),
+        code,
+        detail: std.os.Errno.message(std.os.Errno { code }),
+    }
+}
+
+/// Maps a `std.sys.IoError` into a typed `deslop_model.FsError` (preserving `ENOSPC` and `ELOOP`).
+pub fn io_error_to_fs_error(err: std.sys.IoError, fallback_path: str) -> deslop_model.FsError {
+    let target = if err.path.is_empty() { fallback_path.clone() } else { err.path.clone() }
+    match err.kind {
+        .NotFound => .NotFound { path: target },
+        .Denied | .NotPermitted => .PermissionDenied { path: target },
+        .NotEmpty => .NotEmpty { path: target },
+        .Invalid => .InvalidPath { path: target, detail: "invalid path or argument" },
+        .NotDir => .InvalidPath { path: target, detail: "not a directory" },
+        .IsDir => .InvalidPath { path: target, detail: "is a directory" },
+        .Other { code } => errno_to_fs_error(code, target),
+        .Exists => .Io { path: target, code: std.os.EEXIST, detail: "file exists" },
+        .TimedOut => .Io { path: target, code: std.os.ETIMEDOUT, detail: "operation timed out" },
+        .BrokenPipe => .Io { path: target, code: std.os.EPIPE, detail: "broken pipe" },
+        .UnexpectedEof => .Io { path: target, code: std.os.EIO, detail: "unexpected EOF" },
+        .WouldBlock => .Io { path: target, code: std.os.EAGAIN, detail: "operation would block" },
+    }
+}
+
+priv fn sys_kind_to_file_kind(kind: std.sys.FileKind) -> deslop_model.FileKind {
+    match kind {
+        .File => .File,
+        .Dir => .Dir,
+        .Symlink => .Symlink,
+        .Other => .Other,
+    }
+}
+
+priv fn saturating_blocks_to_bytes(blocks: i64) -> u64 {
+    if blocks <= 0i64 {
+        return 0u64
+    }
+    let ublocks = blocks.to_u64()
+    if ublocks > std.u64.MAX / BLOCK_BYTES {
+        std.u64.MAX
+    } else {
+        ublocks * BLOCK_BYTES
+    }
+}
+
+priv fn cstat_to_file_stat(st: std.sys.CStat) -> deslop_model.FileStat {
+    let meta = std.sys.stat_meta(st)
+    let kind = sys_kind_to_file_kind(meta.kind)
+    let is_dir = kind == .Dir
+    let identity = deslop_model.FileIdentity.from_posix(
+        std.sys.stat_dev(st),
+        std.sys.stat_ino(st),
+        is_dir,
+    )
+    let raw_size = std.sys.stat_size(st)
+    let logical_bytes = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
+    let flags = std.sys.stat_flags(st)
+    let is_dataless = (flags & SF_DATALESS) != 0u32
+    let allocated_bytes = if is_dataless {
+        0u64
+    } else {
+        saturating_blocks_to_bytes(std.sys.stat_blocks(st))
+    }
+    let mode = std.sys.stat_mode(st).to_u32()
+    let modified_secs = std.sys.stat_mtime(st).sec
+    let nlink = std.sys.stat_nlink(st)
+    deslop_model.FileStat {
+        identity,
+        kind,
+        logical_bytes,
+        allocated_bytes,
+        is_dataless,
+        mode,
+        modified_secs,
+        nlink,
+    }
+}
+
+/// Splits a POSIX path into `(parent_dir, leaf_name)` for parent-`DirFd` `unlinkat`.
+/// When `allow_trailing_slash` is false (non-directory unlink), a trailing `/` is rejected so
+/// a symlink to a directory can never be traversed via trailing-slash resolution.
+priv fn split_parent_leaf(
+    path: str,
+    allow_trailing_slash: bool,
+) -> (str, str) fails { deslop_model.FsError } {
+    if path.is_empty() {
+        fail .InvalidPath { path: "", detail: "empty path" }
+    }
+    let end = path.len()
+    if path.byte(end - 1u64) == '/' {
+        if !allow_trailing_slash {
+            fail .InvalidPath {
+                path: path.clone(),
+                detail: "trailing slash is not allowed for unlink_nofollow",
+            }
+        }
+        while end > 1u64 && path.byte(end - 1u64) == '/' {
+            end -= 1u64
+        }
+    }
+    if end == 1u64 && path.byte(0u64) == '/' {
+        fail .InvalidPath { path: path.clone(), detail: "cannot unlink root directory" }
+    }
+
+    let trimmed = path[0u64..end]
+    let slash_pos: Option<u64> = .None
+    let i = trimmed.len()
+    while i > 0u64 {
+        i -= 1u64
+        if trimmed.byte(i) == '/' {
+            slash_pos = .Some(i)
+            break
+        }
+    }
+
+    let (parent, leaf) = match slash_pos {
+        .None => (".", trimmed.clone()),
+        .Some(pos) => {
+            let parent_dir = if pos == 0u64 {
+                "/"
+            } else {
+                let p_end = pos
+                while p_end > 1u64 && trimmed.byte(p_end - 1u64) == '/' {
+                    p_end -= 1u64
+                }
+                trimmed[0u64..p_end].clone()
+            }
+            let leaf_name = trimmed[pos + 1u64..trimmed.len()].clone()
+            (parent_dir, leaf_name)
+        }
+    }
+
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        fail .InvalidPath {
+            path: path.clone(),
+            detail: "path leaf must be a concrete entry name",
+        }
+    }
+    (parent, leaf)
+}
+
+priv fn fstat_raw_fd(raw: i32) -> deslop_model.FileStat
+    needs { std.os.Libc }
+    fails { deslop_model.FsError }
+{
+    if raw < 0i32 {
+        fail .InvalidPath { path: "<fd>", detail: "invalid file descriptor" }
+    }
+    let fd = std.os.from_raw(raw)
+    let res = try std.os.Fd.fstat(fd)
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Ok(st) => cstat_to_file_stat(st),
+        .Err(std.os.Errno { code }) => fail errno_to_fs_error(code, "<fd>"),
+    }
+}
+
+priv fn read_raw_fd_bounded(raw: i32, max_bytes: u64) -> Vec<u8>
+    needs { std.os.Libc }
+    fails { deslop_model.FsError }
+{
+    let stat = fstat_raw_fd(raw)?
+    if stat.kind != .File {
+        fail .InvalidPath { path: "<fd>", detail: "handle does not refer to a regular file" }
+    }
+    if stat.logical_bytes > max_bytes {
+        fail .InvalidPath { path: "<fd>", detail: "file exceeds bounded read limit" }
+    }
+
+    let initial_cap = if stat.logical_bytes < READ_CHUNK_BYTES {
+        stat.logical_bytes
+    } else {
+        READ_CHUNK_BYTES
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(initial_cap)
+    let scratch: Vec<u8> = Vec.filled<u8>(READ_CHUNK_BYTES, 0u8)
+
+    let fd = std.os.from_raw(raw)
+    let read_res: Result<(), deslop_model.FsError> = try {
+        loop {
+            let remaining = max_bytes - out.len()
+            let probe_budget = if remaining == std.u64.MAX {
+                READ_CHUNK_BYTES
+            } else {
+                let plus_one = remaining + 1u64
+                if plus_one < READ_CHUNK_BYTES { plus_one } else { READ_CHUNK_BYTES }
+            }
+            let n = try {
+                std.os.read(fd, mut scratch.items.slice_mut(0u64, probe_budget))?
+            } catch {
+                std.os.Errno { code } => fail errno_to_fs_error(code, "<fd>"),
+            }
+            if n == 0u64 {
+                break
+            }
+            if n > remaining {
+                fail .InvalidPath { path: "<fd>", detail: "file exceeded max_bytes during read" }
+            }
+            out.push_bytes(scratch.view_of()[0u64..n])
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    match read_res {
+        .Ok(_) => out,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn open_parent_dir_nofollow(parent: str, full_path: str) -> std.os.DirFd
+    needs { std.os.Libc }
+    fails { deslop_model.FsError }
+{
+    try {
+        std.os.DirFd.open_dir_nofollow(parent)?
+    } catch {
+        std.os.Errno { code } => {
+            // Darwin returns `ENOTDIR` (instead of `ELOOP`) when `O_DIRECTORY | O_NOFOLLOW`
+            // encounters a symlink vnode; reclassify symlink parents as `FsError.IsSymlink`.
+            if code == std.os.ENOTDIR {
+                match try std.os.lstat(parent) {
+                    .Ok(st) => {
+                        if std.sys.stat_meta(st).kind is .Symlink {
+                            fail .IsSymlink { path: full_path.clone() }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            fail errno_to_fs_error(code, full_path)
+        }
+    }
+}
+
+/// Live macOS implementation of `deslop_model.PlatformFs`.
+pub layer LivePlatformFs: deslop_model.PlatformFs
+    needs { std.os.Libc, std.sys.Fs, DarwinSys }
+{
+    fn lstat(path: str) -> deslop_model.FileStat fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let st = try {
+            std.os.lstat(path)?
+        } catch {
+            std.os.Errno { code } => fail errno_to_fs_error(code, path),
+        }
+        cstat_to_file_stat(st)
+    }
+
+    fn list_dir(dir: str) -> Vec<deslop_model.DirItem> fails { deslop_model.FsError } {
+        if dir.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty directory path" }
+        }
+        let meta_raw = try {
+            std.os.lstat(dir)?
+        } catch {
+            std.os.Errno { code } => fail errno_to_fs_error(code, dir),
+        }
+        let meta = std.sys.stat_meta(meta_raw)
+        if meta.kind is .Symlink {
+            fail .IsSymlink { path: dir.clone() }
+        }
+        if !(meta.kind is .Dir) {
+            fail .InvalidPath { path: dir.clone(), detail: "not a directory" }
+        }
+
+        let listing = try {
+            std.os.list_dir_lossless(dir)?
+        } catch {
+            std.os.Errno { code } => fail errno_to_fs_error(code, dir),
+        }
+        if !listing.invalid.is_empty() {
+            fail .InvalidPath {
+                path: dir.clone(),
+                detail: "directory contains non-UTF-8 entry name",
+            }
+        }
+
+        let out: Vec<deslop_model.DirItem> = Vec.with_capacity<deslop_model.DirItem>(
+            listing.entries.len(),
+        )
+        for entry in listing.entries {
+            if entry.name == "." || entry.name == ".." {
+                continue
+            }
+            out.push(deslop_model.DirItem {
+                name: entry.name.clone(),
+                kind: sys_kind_to_file_kind(entry.kind),
+            })
+        }
+        out.sort_by { a, b => a.name.cmp(b.name) }
+        out
+    }
+
+    fn open_nofollow(path: str) -> deslop_model.FileHandle fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let flags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+        let fd = try {
+            std.os.open(path, flags, 0u32)?
+        } catch {
+            std.os.Errno { code } => fail errno_to_fs_error(code, path),
+        }
+        deslop_model.FileHandle.from_raw(std.os.into_raw(move fd))
+    }
+
+    fn fstat_handle(handle: deslop_model.FileHandle) -> deslop_model.FileStat
+        fails { deslop_model.FsError }
+    {
+        fstat_raw_fd(deslop_model.FileHandle.raw(handle))?
+    }
+
+    fn read_handle(handle: deslop_model.FileHandle, max_bytes: u64) -> Vec<u8>
+        fails { deslop_model.FsError }
+    {
+        read_raw_fd_bounded(deslop_model.FileHandle.raw(handle), max_bytes)?
+    }
+
+    fn close_handle(move handle: deslop_model.FileHandle) fails { deslop_model.FsError } {
+        let raw = deslop_model.FileHandle.into_raw(move handle)
+        if raw < 0i32 {
+            fail .InvalidPath { path: "<fd>", detail: "invalid file descriptor" }
+        }
+        let fd = std.os.from_raw(raw)
+        try {
+            std.os.close(move fd)?
+        } catch {
+            std.os.Errno { code } => fail errno_to_fs_error(code, "<fd>"),
+        }
+    }
+
+    fn close_handle_quiet(move handle: deslop_model.FileHandle) {
+        let raw = deslop_model.FileHandle.into_raw(move handle)
+        if raw >= 0i32 {
+            let fd = std.os.from_raw(raw)
+            std.os.close_quiet(move fd)
+        }
+    }
+
+    fn read_link(path: str) -> str fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        try {
+            std.sys.Fs.read_link(path)?
+        } catch {
+            e => fail io_error_to_fs_error(e, path),
+        }
+    }
+
+    fn canonicalize(path: str) -> str fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        // `std.sys.Fs.resolve` folds missing trailing components; check target existence first so
+        // `canonicalize` matches POSIX `realpath(3)` / Rust `Path::canonicalize`.
+        let raw_bytes = std.bytes.of_str(path)
+        let _ = try {
+            std.os.stat_bytes(raw_bytes)?
+        } catch {
+            std.os.Errno { code } => fail errno_to_fs_error(code, path),
+        }
+        try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            e => fail io_error_to_fs_error(e, path),
+        }
+    }
+
+    fn chmod_writable(path: str) fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let rc = if std.os.target() is .MacOs {
+            let raw_bytes = std.bytes.of_str(path)
+            DarwinSys.chmod_writable(raw_bytes)
+        } else {
+            std.os.ENOSYS
+        }
+        if rc != 0i32 {
+            fail errno_to_fs_error(rc, path)
+        }
+    }
+
+    fn unlink_nofollow(path: str) fails { deslop_model.FsError } {
+        let (parent, leaf) = split_parent_leaf(path, false)?
+        let dir = open_parent_dir_nofollow(parent, path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        try {
+            std.os.DirFd.unlink_at(dir, leaf, 0i32)?
+        } catch {
+            std.os.Errno { code } => fail errno_to_fs_error(code, path),
+        }
+    }
+
+    fn rmdir_nofollow(path: str) fails { deslop_model.FsError } {
+        let (parent, leaf) = split_parent_leaf(path, true)?
+        let dir = open_parent_dir_nofollow(parent, path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        try {
+            std.os.DirFd.unlink_at(dir, leaf, std.os.AT_REMOVEDIR)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST {
+                    fail .NotEmpty { path: path.clone() }
+                }
+                if code == std.os.ENOTDIR {
+                    match try std.os.DirFd.fstatat(dir, leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+                        .Ok(st) => {
+                            if std.sys.stat_meta(st).kind is .Symlink {
+                                fail .IsSymlink { path: path.clone() }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                fail errno_to_fs_error(code, path)
+            }
+        }
+    }
+
+    fn write_atomic_fsync(path: str, data: [u8]) fails { deslop_model.FsError } {
+        if path.is_empty() {
+            fail .InvalidPath { path: "", detail: "empty path" }
+        }
+        let parent_dir: Option<str> = (try std.path.parent(path)).ok()
+        if parent_dir is .Some(dir) && !dir.is_empty() {
+            let dir_bytes = std.bytes.of_str(dir)
+            let mk_code = DarwinSys.make_private_dir_all(dir_bytes.view_of())
+            if mk_code != 0i32 {
+                fail errno_to_fs_error(mk_code, dir)
+            }
+        }
+        let payload: Vec<u8> = Vec.with_capacity_u8(data.len())
+        payload.push_bytes(data)
+        try {
+            std.sys.Fs.write(path, payload)?
+        } catch {
+            e => fail io_error_to_fs_error(e, path),
+        }
+    }
+}

@@ -1,0 +1,392 @@
+/// Production macOS `ProcessProbe` layer, `/bin/ps` parser, `lsof` arg builder, and augmented
+/// `PATH` construction matching `app/src-tauri/src/lib.rs`.
+namespace deslop_platform
+
+/// Wall-clock timeout for lightweight probes (`/bin/ps`, `/usr/bin/tmutil`, tool version/scope).
+pub const EXTERNAL_PROBE_TIMEOUT_MS: u64 = 3_000u64
+
+/// Wall-clock timeout for chunked `/usr/sbin/lsof` SQLite open-file checks.
+pub const SQLITE_PROBE_TIMEOUT_MS: u64 = 8_000u64
+
+/// Wall-clock timeout for external volume measurement commands.
+pub const EXTERNAL_MEASUREMENT_TIMEOUT_MS: u64 = 10_000u64
+
+/// Wall-clock timeout for native package-manager prune commands (`pnpm`, `uv`).
+pub const NATIVE_TOOL_TIMEOUT_MS: u64 = 120_000u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11u8 || b == 12u8
+}
+
+priv fn trim_start_ascii(s: str) -> view str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    s[i..n]
+}
+
+priv fn split_first_ws(s: str) -> Option<(str, str)> {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && !is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    if i == 0u64 || i >= n {
+        return .None
+    }
+    .Some((s[0u64..i].clone(), s[i..n].clone()))
+}
+
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        let v = std.num.parse_u64(s)?
+        if v <= std.u32.MAX.to_u64() {
+            .Some(v.to_u32())
+        } else {
+            .None
+        }
+    } catch {
+        std.Malformed | std.Overflow => .None,
+    }
+}
+
+priv fn path_comm_name(comm_path: str) -> str {
+    try {
+        let name = std.path.file_name(comm_path)?
+        if name.is_empty() { comm_path.clone() } else { name }
+    } catch {
+        NotFound => comm_path.clone(),
+    }
+}
+
+/// Parses `/bin/ps -axo uid=,pid=,comm=` or `/bin/ps -p <pid> -o uid=,pid=,comm=` stdout into
+/// `ProcessEntry` rows, preserving spaces in macOS `.app` bundle executable paths.
+pub fn parse_ps_output(stdout: str) -> Vec<deslop_model.ProcessEntry> {
+    let entries: Vec<deslop_model.ProcessEntry> = []
+    for line in stdout.lines() {
+        let trimmed = trim_start_ascii(line)
+        if trimmed.is_empty() {
+            continue
+        }
+        let .Some((uid_str, after_uid)) = split_first_ws(trimmed) else { continue }
+        let rest = trim_start_ascii(after_uid)
+        let .Some((pid_str, comm_raw)) = split_first_ws(rest) else { continue }
+        let .Some(uid) = parse_u32_strict(uid_str) else { continue }
+        let .Some(pid) = parse_u32_strict(pid_str) else { continue }
+        let comm_path = comm_raw.trim()
+        if comm_path.is_empty() {
+            continue
+        }
+        let comm_name = path_comm_name(comm_path)
+        entries.push(deslop_model.ProcessEntry { uid, pid, comm_path, comm_name })
+    }
+    entries
+}
+
+/// Builds the exact `/usr/sbin/lsof` argument prefix for SQLite open-file checks:
+/// `-n -P` (skip DNS/service lookups), `-a` (AND `-u <uid>` with paths), `+c 0` (no 9-char
+/// command truncation), `-w` (suppress mount warnings), `-Fpc` (machine-readable PID/command).
+pub fn lsof_sqlite_args(uid: u32) -> Vec<str> {
+    ["-n", "-P", "-a", "+c", "0", "-u", "$uid", "-w", "-Fpc", "--"]
+}
+
+priv fn saturating_ms_to_ns(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return 0u64
+    }
+    if timeout_ms > std.u64.MAX / NS_PER_MS {
+        std.u64.MAX
+    } else {
+        timeout_ms * NS_PER_MS
+    }
+}
+
+priv const ENV_SNAPSHOT_INITIAL_CAP: u64 = 16_384u64
+priv const ENV_SNAPSHOT_MAX_CAP: u64 = 4_194_304u64
+
+priv fn read_env_snapshot_entries() -> Vec<str> needs { DarwinSys } {
+    if !(std.os.target() is .MacOs) {
+        return []
+    }
+    let cap = ENV_SNAPSHOT_INITIAL_CAP
+    let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let needed: u64 = 0u64
+    let rc = DarwinSys.env_snapshot_copy(mut buf.items.slice_mut(0u64, cap), mut needed)
+    if rc == std.os.ERANGE && needed > cap && needed <= ENV_SNAPSHOT_MAX_CAP {
+        buf = Vec.filled<u8>(needed, 0u8)
+        let rc2 = DarwinSys.env_snapshot_copy(mut buf.items.slice_mut(0u64, needed), mut needed)
+        if rc2 != 0i32 {
+            return []
+        }
+    } else if rc != 0i32 {
+        return []
+    }
+
+    let limit = if needed > buf.len() { buf.len() } else { needed }
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        if buf[i] == 0u8 {
+            if i > start {
+                let parsed: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(buf.view_of()[start..i])?)
+                } catch {
+                    std.Malformed => .None,
+                }
+                if parsed is .Some(entry) {
+                    out.push(move entry)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn snapshot_env_var(name: str) -> Option<str> needs { DarwinSys } {
+    let prefix = "$name="
+    let entries = read_env_snapshot_entries()
+    for entry in entries {
+        if entry.starts_with(prefix) {
+            return .Some(entry[prefix.len()..entry.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn build_env_with_path(extra_path: str) -> Vec<str> needs { DarwinSys } {
+    let out: Vec<str> = []
+    let entries = read_env_snapshot_entries()
+    for entry in entries {
+        if entry.is_empty() || entry.starts_with("PATH=") {
+            continue
+        }
+        if entry.contains("=") {
+            out.push(entry.clone())
+        }
+    }
+    out.push("PATH=$extra_path")
+    out
+}
+
+priv fn exit_to_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => -1i32,
+    }
+}
+
+priv fn run_command_live(
+    program: str,
+    args: [str],
+    timeout_ms: u64,
+    extra_path: Option<str>,
+) -> deslop_model.CommandOutput
+    needs { std.sys.Process, DarwinSys }
+    fails { deslop_model.ProcessError }
+{
+    if program.is_empty() {
+        fail .Unavailable { detail: "empty program path" }
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = std.slice.to_vec<str>(args)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = saturating_ms_to_ns(timeout_ms)
+    if extra_path is .Some(custom_path) {
+        cmd.env = .Some(build_env_with_path(custom_path))
+    }
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            match kind {
+                .TimedOut => fail .Timeout { program: program.clone(), timeout_ms },
+                .NotFound | .Denied | .NotPermitted => {
+                    fail .Unavailable { detail: "could not start $program" }
+                }
+                .Invalid => {
+                    fail .Failed {
+                        program: program.clone(),
+                        detail: "invalid command arguments or environment ($path)",
+                    }
+                }
+                _ => {
+                    fail .Failed {
+                        program: program.clone(),
+                        detail: "process execution failed for $program",
+                    }
+                }
+            }
+        }
+    }
+
+    if out.timed_out {
+        fail .Timeout { program: program.clone(), timeout_ms }
+    }
+    deslop_model.CommandOutput {
+        exit_code: exit_to_code(out.status),
+        stdout: out.stdout,
+        stderr: out.stderr,
+        timed_out: out.timed_out,
+    }
+}
+
+priv fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        match st.kind {
+            .Dir => true,
+            .Symlink => {
+                let resolved = std.sys.Fs.resolve(path)?
+                let target_st = std.sys.Fs.stat(resolved)?
+                target_st.kind == .Dir
+            }
+            .File | .Other => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn push_dir_if_missing(mut dirs: Vec<str>, candidate: str) needs { std.sys.Fs } {
+    if candidate.is_empty() || dirs.contains(candidate) {
+        return
+    }
+    if is_existing_dir(candidate) {
+        dirs.push(candidate.clone())
+    }
+}
+
+/// Computes the augmented macOS `PATH` including Homebrew, user toolchain shims under `home`,
+/// latest `~/.nvm/versions/node/*/bin`, and standard system bin directories (deduplicated).
+pub fn build_augmented_path_from(home: str, base_path: Option<str>) -> str needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if base_path is .Some(raw_path) {
+        for part in raw_path.split(":") {
+            if !part.is_empty() && !dirs.contains(part) {
+                dirs.push(part.clone())
+            }
+        }
+    }
+
+    let static_dirs: [str; 4] = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ]
+    for d in static_dirs {
+        push_dir_if_missing(mut dirs, d)
+    }
+
+    if !home.is_empty() {
+        let home_rels: [str; 10] = [
+            ".local/bin",
+            ".cargo/bin",
+            "Library/pnpm",
+            ".bun/bin",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".nodenv/shims",
+            ".fnm/current/bin",
+            ".nvm/current/bin",
+        ]
+        for rel in home_rels {
+            push_dir_if_missing(mut dirs, std.path.join(home, rel))
+        }
+
+        let nvm_versions = std.path.join(home, ".nvm/versions/node")
+        let nvm_entries: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(nvm_versions)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if nvm_entries is .Some(entries) {
+            if !entries.is_empty() {
+                let latest = entries[entries.len() - 1u64].name.clone()
+                let latest_bin = std.path.join(std.path.join(nvm_versions, latest), "bin")
+                push_dir_if_missing(mut dirs, latest_bin)
+            }
+        }
+    }
+
+    let sys_dirs: [str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    for d in sys_dirs {
+        push_dir_if_missing(mut dirs, d)
+    }
+
+    std.text.join(dirs, ":")
+}
+
+/// Live macOS implementation of `deslop_model.ProcessProbe`.
+pub layer LiveProcessProbe: deslop_model.ProcessProbe
+    needs { std.sys.Process, std.sys.Fs, DarwinSys }
+{
+    fn snapshot() -> Vec<deslop_model.ProcessEntry> fails { deslop_model.ProcessError } {
+        let ps_args: [str; 2] = ["-axo", "uid=,pid=,comm="]
+        let out = run_command_live("/bin/ps", ps_args, EXTERNAL_PROBE_TIMEOUT_MS, .None)?
+        if out.exit_code != 0i32 {
+            fail .Unavailable {
+                detail: "process table snapshot returned an unexpected status",
+            }
+        }
+        parse_ps_output(out.stdout)
+    }
+
+    fn lookup_pid(pid: u32) -> Option<deslop_model.ProcessEntry>
+        fails { deslop_model.ProcessError }
+    {
+        let pid_text = "$pid"
+        let ps_args: [str; 4] = ["-p", pid_text, "-o", "uid=,pid=,comm="]
+        let out = run_command_live("/bin/ps", ps_args, EXTERNAL_PROBE_TIMEOUT_MS, .None)?
+        if out.exit_code == 0i32 {
+            let rows = parse_ps_output(out.stdout)
+            for row in rows {
+                if row.pid == pid {
+                    return .Some(row.clone())
+                }
+            }
+            return .None
+        }
+        if out.exit_code == 1i32 {
+            return .None
+        }
+        fail .Unavailable {
+            detail: "process check for pid $pid returned an unexpected status",
+        }
+    }
+
+    fn current_uid() -> u32 {
+        if std.os.target() is .MacOs {
+            DarwinSys.geteuid()
+        } else {
+            0u32
+        }
+    }
+
+    fn run_command(
+        program: str,
+        args: [str],
+        timeout_ms: u64,
+        extra_path: Option<str>,
+    ) -> deslop_model.CommandOutput fails { deslop_model.ProcessError } {
+        run_command_live(program, args, timeout_ms, extra_path)?
+    }
+
+    fn augmented_path(home: str) -> str {
+        build_augmented_path_from(home, snapshot_env_var("PATH"))
+    }
+}

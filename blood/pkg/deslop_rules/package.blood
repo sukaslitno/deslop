@@ -1,0 +1,10 @@
+/// Pure cleanup rules catalog, `RuleEnv`, tier/owner/restore policy, agent-data protection,
+/// and `O(N)` exact-rule path index (zero FFI, read-only path/env policy).
+Package {
+    name: "deslop_rules"
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "deslop_model" },
+    ]
+}

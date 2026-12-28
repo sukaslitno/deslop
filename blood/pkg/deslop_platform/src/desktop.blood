@@ -1,0 +1,226 @@
+/// Production macOS `DesktopBridge` layer over `ui.desktop`, `PlatformFs`, and `ProcessProbe`.
+namespace deslop_platform
+
+/// Hardcoded allowlist of external URLs matching `external_link_url` in `app/src-tauri/src/lib.rs`.
+/// Untrusted URLs are never accepted or passed through a shell.
+pub fn external_link_url(kind: deslop_model.ExternalLinkKind) -> Option<str> {
+    match kind {
+        .TelegramChannel => .Some("https://t.me/insideverbes"),
+        .BetaTestersChat => .Some("https://t.me/+pEqQ2UBbciAyZGYy"),
+        .GithubRepository | .GithubStar => .Some("https://github.com/sukaslitno/deslop"),
+        .BuyMeACoffee => .None,
+    }
+}
+
+/// Availability table for all allowlisted external link kinds.
+pub fn external_link_availability() -> Vec<deslop_model.ExternalLinkAvailability> {
+    let kinds: [deslop_model.ExternalLinkKind; 5] = [
+        .GithubRepository,
+        .GithubStar,
+        .BuyMeACoffee,
+        .TelegramChannel,
+        .BetaTestersChat,
+    ]
+    let out: Vec<deslop_model.ExternalLinkAvailability> = []
+    for kind in kinds {
+        out.push(deslop_model.ExternalLinkAvailability {
+            kind,
+            available: external_link_url(kind).is_some(),
+        })
+    }
+    out
+}
+
+/// Returns the TCC-protected probe paths under `home` (matching Rust `probe_full_disk_access`).
+pub fn fda_probe_paths(home: str, include_system_tcc: bool) -> Vec<str> {
+    let probes: Vec<str> = [
+        std.path.join(home, "Library/Mail"),
+        std.path.join(home, "Library/Safari/Bookmarks.plist"),
+        std.path.join(home, "Library/Safari/CloudTabs.db"),
+        std.path.join(home, "Library/Application Support/com.apple.TCC/TCC.db"),
+        std.path.join(home, "Library/Caches/com.apple.Safari"),
+        std.path.join(home, "Library/Application Support/MobileSync/Backup"),
+    ]
+    if include_system_tcc {
+        probes.push("/Library/Application Support/com.apple.TCC/TCC.db")
+    }
+    probes
+}
+
+priv fn map_desktop_error(err: ui.desktop.Error) -> deslop_model.DesktopError {
+    match err {
+        .Unsupported => .Unsupported { detail: "desktop action is unsupported on this host" },
+        .InvalidUrl { message } | .InvalidInput { message } => {
+            .InvalidInput { detail: message.clone() }
+        }
+        .Failed { message } => .Failed { detail: message.clone() },
+    }
+}
+
+priv fn is_real_home(home: str) -> bool needs { std.sys.Env, deslop_model.PlatformFs } {
+    let .Some(env_home) = std.sys.Env.var("HOME") else { return false }
+    if env_home.is_empty() || home.is_empty() {
+        return false
+    }
+    let canon_home: Option<str> = match try deslop_model.PlatformFs.canonicalize(home) {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+    let canon_env: Option<str> = match try deslop_model.PlatformFs.canonicalize(env_home) {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+    match (canon_home, canon_env) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+priv fn host_platform_kind() -> deslop_model.PlatformKind {
+    match std.os.target() {
+        .MacOs => .Macos,
+        .Windows => .Windows,
+        .Linux | .Wasm => .Linux,
+    }
+}
+
+/// Live macOS implementation of `deslop_model.DesktopBridge`.
+/// Delegates dialogs, reveal, and allowlisted URL opening to `ui.desktop.Host` so tests can
+/// exercise `LiveDesktopBridge` deterministically by swapping in `ui.desktop.Host.Memory`.
+pub layer LiveDesktopBridge: deslop_model.DesktopBridge
+    needs { deslop_model.PlatformFs, deslop_model.ProcessProbe, std.sys.Env, ui.desktop.Host }
+{
+    fn platform() -> deslop_model.PlatformKind {
+        host_platform_kind()
+    }
+
+    fn probe_full_disk_access(home: str) -> deslop_model.FullDiskAccessStatus {
+        if !(std.os.target() is .MacOs) {
+            return deslop_model.FullDiskAccessStatus {
+                state: .NotApplicable,
+                checked_paths: [],
+                denied_paths: [],
+            }
+        }
+        let include_system_tcc = is_real_home(home)
+        let probes = fda_probe_paths(home, include_system_tcc)
+        let checked_paths: Vec<str> = []
+        let denied_paths: Vec<str> = []
+
+        for path in probes {
+            let meta_res = try deslop_model.PlatformFs.lstat(path)
+            match meta_res {
+                .Err(.NotFound { .. }) => continue,
+                .Err(.PermissionDenied { .. }) => {
+                    checked_paths.push(path.clone())
+                    denied_paths.push(path.clone())
+                }
+                .Err(_) => continue,
+                .Ok(meta) => {
+                    if meta.kind == .Dir {
+                        match try deslop_model.PlatformFs.list_dir(path) {
+                            .Ok(_) => checked_paths.push(path.clone()),
+                            .Err(.PermissionDenied { .. }) => {
+                                checked_paths.push(path.clone())
+                                denied_paths.push(path.clone())
+                            }
+                            .Err(_) => {}
+                        }
+                    } else {
+                        match try deslop_model.PlatformFs.open_nofollow(path) {
+                            .Ok(fh) => {
+                                deslop_model.PlatformFs.close_handle_quiet(move fh)
+                                checked_paths.push(path.clone())
+                            }
+                            .Err(.PermissionDenied { .. }) => {
+                                checked_paths.push(path.clone())
+                                denied_paths.push(path.clone())
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let state: deslop_model.FullDiskAccessState = if !denied_paths.is_empty() {
+            .Denied
+        } else if !checked_paths.is_empty() {
+            .Granted
+        } else {
+            .Unknown
+        }
+        deslop_model.FullDiskAccessStatus { state, checked_paths, denied_paths }
+    }
+
+    fn reveal_in_finder(path: str) fails { deslop_model.DesktopError } {
+        if path.is_empty() {
+            fail .InvalidInput { detail: "path to reveal must not be empty" }
+        }
+        let _ = try {
+            deslop_model.PlatformFs.lstat(path)?
+        } catch {
+            deslop_model.FsError.NotFound { .. } => {
+                fail .InvalidInput { detail: "path does not exist: $path" }
+            }
+            e => fail .Failed { detail: "could not inspect path: $e" },
+        }
+        try {
+            ui.desktop.reveal_file(path)?
+        } catch {
+            e => fail map_desktop_error(e),
+        }
+    }
+
+    fn open_activity_monitor() fails { deslop_model.DesktopError } {
+        if !(std.os.target() is .MacOs) {
+            fail .Unsupported { detail: "Activity Monitor is only available on macOS" }
+        }
+        let open_args: [str; 2] = ["-b", "com.apple.ActivityMonitor"]
+        let out = try {
+            deslop_model.ProcessProbe.run_command(
+                "/usr/bin/open",
+                open_args,
+                EXTERNAL_PROBE_TIMEOUT_MS,
+                .None,
+            )?
+        } catch {
+            e => fail .Failed { detail: "Activity Monitor could not be opened: $e" },
+        }
+        if out.exit_code != 0i32 {
+            fail .Failed { detail: "Activity Monitor could not be opened" }
+        }
+    }
+
+    fn pick_folders(
+        title: str,
+        start_dir: Option<str>,
+        allows_multiple: bool,
+    ) -> Option<Vec<str>> fails { deslop_model.DesktopError } {
+        let opts = ui.desktop.OpenFileOptions {
+            title: if title.is_empty() { .None } else { .Some(title.clone()) },
+            directory: start_dir.clone(),
+            can_choose_files: false,
+            can_choose_directories: true,
+            allows_multiple,
+        }
+        try {
+            ui.desktop.open_files(opts)?
+        } catch {
+            e => fail map_desktop_error(e),
+        }
+    }
+
+    fn open_external_link(kind: deslop_model.ExternalLinkKind)
+        fails { deslop_model.DesktopError }
+    {
+        let .Some(url) = external_link_url(kind) else {
+            fail .NotConfigured { detail: "this link is not configured for this build" }
+        }
+        try {
+            ui.desktop.open_url(url)?
+        } catch {
+            e => fail map_desktop_error(e),
+        }
+    }
+}

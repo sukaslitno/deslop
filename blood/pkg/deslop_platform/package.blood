@@ -1,0 +1,26 @@
+/// Thin Darwin/POSIX platform layer and deterministic Mock layers implementing
+/// `deslop_model`'s open service contracts (`PlatformFs`, `ProcessProbe`, `VolumeInfo`, `DesktopBridge`).
+Package {
+    name: "deslop_platform"
+    caps: [.Fs, .Process, .Env, .Clock]
+    test_caps: [.Fs, .Process, .Env, .Clock]
+    deps: [
+        Dep { name: "deslop_model" },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "deslop_darwin_geteuid",
+            "deslop_darwin_chmod_writable",
+            "deslop_darwin_make_private_dir_all",
+            "deslop_darwin_statfs",
+            "deslop_darwin_apfs_important_available",
+            "deslop_darwin_env_snapshot_copy",
+        ]
+        macos: Link {
+            c_sources: ["c/darwin_platform.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["CoreFoundation"]
+        }
+    }
+}

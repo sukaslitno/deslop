@@ -1,0 +1,156 @@
+/// `O(N)` exact-rule path index for Disk Map (`deslop_map`) backed by HashDoS-safe
+/// `std.SecureMap<str, str>`.
+///
+/// Only exact, existing canonical cache roots owned by a rule are indexed — map coloring never
+/// infers eligibility from generic folder names or descendant paths.
+namespace deslop_rules
+
+/// Precomputed canonical-path -> wire-rule-ID lookup table (`O(1)` per disk-map node).
+pub struct ExactRuleIndex {
+    priv entries: std.SecureMap<str, str>,
+}
+
+/// Looks up the owning wire rule ID (`"pkg"`, `"browsers"`, etc.) for a canonical `path` in `O(1)`.
+pub fn ExactRuleIndex.lookup(index: ExactRuleIndex, path: str) -> Option<str> {
+    index.entries.get_cloned_str(path)
+}
+
+/// Looks up the strongly-typed `RuleId` for a canonical `path` in `O(1)`.
+pub fn ExactRuleIndex.lookup_rule_id(index: ExactRuleIndex, path: str) -> Option<RuleId> {
+    match index.entries.get_view_str(path) {
+        .Some(id) => RuleId.parse(id.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Returns whether `path` is indexed as an exact owned cache root.
+pub fn ExactRuleIndex.contains(index: ExactRuleIndex, path: str) -> bool {
+    index.entries.contains_str(path)
+}
+
+/// Returns the total number of indexed canonical rule paths.
+pub fn ExactRuleIndex.len(index: ExactRuleIndex) -> u64 {
+    index.entries.len()
+}
+
+/// Returns whether no rule paths were indexed.
+pub fn ExactRuleIndex.is_empty(index: ExactRuleIndex) -> bool {
+    index.entries.is_empty()
+}
+
+/// Builds a HashDoS-safe `ExactRuleIndex` using `std.sys.Clock` and `std.sys.Random`.
+pub fn exact_rule_index_with_env(
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+) -> ExactRuleIndex needs { deslop_model.PlatformFs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let now_secs = std.time.wall_ns() / 1_000_000_000i64
+    exact_rule_index_with_env_at(home, env, platform, now_secs)?
+}
+
+/// Builds a HashDoS-safe `ExactRuleIndex` at an explicit wall-clock `now_secs`.
+pub fn exact_rule_index_with_env_at(
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+    now_secs: i64,
+) -> ExactRuleIndex needs { deslop_model.PlatformFs, std.sys.Random } fails { std.sys.IoError } {
+    let entries: std.SecureMap<str, str> = std.SecureMap.new()?
+    populate_exact_rule_index(mut entries, home, env, platform, now_secs)
+    ExactRuleIndex { entries }
+}
+
+/// Deterministic variant of `exact_rule_index_with_env_at` seeded with an explicit `SipKey`
+/// (zero `Random` or `Clock` capability requirements).
+pub fn exact_rule_index_with_key(
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+    now_secs: i64,
+    key: std.crypto.SipKey,
+) -> ExactRuleIndex needs { deslop_model.PlatformFs } {
+    let entries: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    populate_exact_rule_index(mut entries, home, env, platform, now_secs)
+    ExactRuleIndex { entries }
+}
+
+/// Single-path exact rule lookup canonicalizing `path` and checking all discoverable rules.
+pub fn exact_rule_for_path_with_env(
+    path: str,
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+) -> Option<str> needs { deslop_model.PlatformFs, std.sys.Clock } {
+    let now_secs = std.time.wall_ns() / 1_000_000_000i64
+    exact_rule_for_path_with_env_at(path, home, env, platform, now_secs)
+}
+
+/// Deterministic single-path exact rule lookup at an explicit `now_secs`.
+pub fn exact_rule_for_path_with_env_at(
+    path: str,
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+    now_secs: i64,
+) -> Option<str> needs { deslop_model.PlatformFs } {
+    let .Some(canonical) = try_canonicalize(path, platform) else {
+        return .None
+    }
+    if is_protected_path_for(canonical, home, platform) {
+        return .None
+    }
+    for rule in RuleId.discoverable() {
+        let discovered = paths_for_with_env_at(rule, home, env, platform, now_secs)
+        for candidate in discovered.paths {
+            if try_canonicalize(candidate, platform) is .Some(cand_canonical) {
+                if cand_canonical == canonical {
+                    return .Some(rule.as_str())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn populate_exact_rule_index(
+    mut entries: std.SecureMap<str, str>,
+    home: str,
+    env: RuleEnv,
+    platform: deslop_model.PlatformKind,
+    now_secs: i64,
+) needs { deslop_model.PlatformFs } {
+    for rule in RuleId.discoverable() {
+        let rule_id = rule.as_str()
+        let discovered = paths_for_with_env_at(rule, home, env, platform, now_secs)
+        for candidate in discovered.paths {
+            let .Some(canonical) = try_canonicalize(candidate, platform) else {
+                continue
+            }
+            // Re-enforce protection after canonicalization so symlinks targeting protected
+            // directories are never indexed as cleanable rule roots.
+            if is_protected_path_for(canonical, home, platform) {
+                continue
+            }
+            if !entries.contains_str(canonical) {
+                entries.insert(move canonical, rule_id.clone())
+            }
+        }
+    }
+}
+
+priv fn try_canonicalize(
+    path: str,
+    platform: deslop_model.PlatformKind,
+) -> Option<str> needs { deslop_model.PlatformFs } {
+    let raw = try { deslop_model.PlatformFs.canonicalize(path)? } catch {
+        deslop_model.FsError.NotFound { .. }
+        | deslop_model.FsError.PermissionDenied { .. }
+        | deslop_model.FsError.IsSymlink { .. }
+        | deslop_model.FsError.NotEmpty { .. }
+        | deslop_model.FsError.StorageFull { .. }
+        | deslop_model.FsError.InvalidPath { .. }
+        | deslop_model.FsError.Io { .. } => return .None,
+    }
+    let norm = path_normalize(raw, platform)
+    if norm.is_empty() { .None } else { .Some(norm) }
+}

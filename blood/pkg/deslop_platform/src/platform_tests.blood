@@ -1,0 +1,665 @@
+/// Live macOS integration tests, pure parser unit tests, and deterministic Mock layer tests
+/// for `deslop_platform` (`DESLOP-53`).
+namespace deslop_platform
+
+priv fn assert_open_is_symlink(move res: Result<deslop_model.FileHandle, deslop_model.FsError>)
+    needs { deslop_model.PlatformFs }
+{
+    match move res {
+        .Ok(fh) => {
+            deslop_model.PlatformFs.close_handle_quiet(move fh)
+            assert false
+        }
+        .Err(.IsSymlink { .. }) => {}
+        .Err(_) => assert false,
+    }
+}
+
+// ============================================================================
+// Pure Parser & Allowlist Unit Tests
+// ============================================================================
+
+test "parse_ps_output handles app paths with spaces and skips bad rows" {
+    let raw = """
+      UID   PID COMM
+      501   101 /Applications/Cursor.app/Contents/MacOS/Cursor
+      501   202 /Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Renderer).app/Contents/MacOS/Cursor Helper (Renderer)
+        0     1 /sbin/launchd
+      not_a_uid 99 /bin/sh
+      501   bad /bin/sh
+      501   303
+      501   404 /usr/bin/env
+    """
+    let rows = parse_ps_output(raw)
+    assert rows.len() == 4u64
+    assert rows[0u64] == deslop_model.ProcessEntry {
+        uid: 501u32,
+        pid: 101u32,
+        comm_path: "/Applications/Cursor.app/Contents/MacOS/Cursor",
+        comm_name: "Cursor",
+    }
+    assert rows[1u64] == deslop_model.ProcessEntry {
+        uid: 501u32,
+        pid: 202u32,
+        comm_path: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Renderer).app/Contents/MacOS/Cursor Helper (Renderer)",
+        comm_name: "Cursor Helper (Renderer)",
+    }
+    assert rows[2u64] == deslop_model.ProcessEntry {
+        uid: 0u32,
+        pid: 1u32,
+        comm_path: "/sbin/launchd",
+        comm_name: "launchd",
+    }
+    assert rows[3u64] == deslop_model.ProcessEntry {
+        uid: 501u32,
+        pid: 404u32,
+        comm_path: "/usr/bin/env",
+        comm_name: "env",
+    }
+}
+
+test "parse_tmutil_local_snapshots counts only snapshot names" {
+    assert parse_tmutil_local_snapshots("") == 0u64
+    assert parse_tmutil_local_snapshots("Snapshots for disk /:\n") == 0u64
+    let sample = """
+    Snapshots for disk /:
+    com.apple.TimeMachine.2026-04-12-101500.local
+    com.apple.TimeMachine.2026-04-12-111500.local
+    com.apple.os.update-9A4B3C2D1E
+    """
+    assert parse_tmutil_local_snapshots(sample) == 3u64
+}
+
+test "lsof_sqlite_args matches Rust safety flags" {
+    let args = lsof_sqlite_args(501u32)
+    assert args == ["-n", "-P", "-a", "+c", "0", "-u", "501", "-w", "-Fpc", "--"]
+}
+
+test "errno_to_fs_error and io_error_to_fs_error preserve ENOSPC and ELOOP" {
+    assert errno_to_fs_error(std.os.ENOSPC, "/disk/full") == .StorageFull { path: "/disk/full" }
+    assert errno_to_fs_error(std.os.ELOOP, "/tmp/link") == .IsSymlink { path: "/tmp/link" }
+    assert errno_to_fs_error(std.os.EACCES, "/tmp/sec") == .PermissionDenied { path: "/tmp/sec" }
+    assert errno_to_fs_error(std.os.EPERM, "/tmp/sec") == .PermissionDenied { path: "/tmp/sec" }
+    assert errno_to_fs_error(std.os.ENOTEMPTY, "/tmp/dir") == .NotEmpty { path: "/tmp/dir" }
+    assert io_error_to_fs_error(std.sys.io_of(std.os.ENOSPC, "/disk/full"), "")
+        == .StorageFull { path: "/disk/full" }
+    assert io_error_to_fs_error(std.sys.io_of(std.os.ELOOP, "/tmp/sym"), "")
+        == .IsSymlink { path: "/tmp/sym" }
+}
+
+test "external_link_url enforces hardcoded allowlist" {
+    assert external_link_url(.GithubRepository) == .Some("https://github.com/sukaslitno/deslop")
+    assert external_link_url(.GithubStar) == .Some("https://github.com/sukaslitno/deslop")
+    assert external_link_url(.TelegramChannel) == .Some("https://t.me/insideverbes")
+    assert external_link_url(.BetaTestersChat) == .Some("https://t.me/+pEqQ2UBbciAyZGYy")
+    assert external_link_url(.BuyMeACoffee) == .None
+
+    let avail = external_link_availability()
+    assert avail.len() == 5u64
+    assert avail[0u64].available
+    assert avail[1u64].available
+    assert !avail[2u64].available
+    assert avail[3u64].available
+    assert avail[4u64].available
+}
+
+// ============================================================================
+// Live macOS PlatformFs Integration Tests (TempDir)
+// ============================================================================
+
+test "live PlatformFs lstat, list_dir, open_nofollow, fstat, bounded read, symlink rejection" {
+    provide { std.sys.Host, std.os.Libc, DarwinSys, LivePlatformFs } {
+        let tmp = std.r#test.TempDir.with_prefix("deslop_plat_fs_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = deslop_model.PlatformFs.canonicalize(tmp.path())?
+
+        let file_path = std.path.join(root, "sample.txt")
+        let sub_dir = std.path.join(root, "sub")
+        let link_file = std.path.join(root, "link_to_file")
+        let link_dir = std.path.join(root, "link_to_dir")
+        let dangling_link = std.path.join(root, "dangling")
+
+        deslop_model.PlatformFs.write_atomic_fsync(file_path, b"hello deslop payload")?
+        std.sys.Fs.create_dir(sub_dir)?
+        std.os.symlink(file_path, link_file)?
+        std.os.symlink(sub_dir, link_dir)?
+        std.os.symlink(std.path.join(root, "missing_target"), dangling_link)?
+
+        // lstat on regular file
+        let st = deslop_model.PlatformFs.lstat(file_path)?
+        assert st.kind == .File
+        assert !st.identity.is_dir
+        assert st.identity.volume > 0u64
+        assert st.identity.file_id_lo > 0u64
+        assert st.logical_bytes == 20u64
+        assert st.allocated_bytes > 0u64
+        assert !st.is_dataless
+        assert st.nlink >= 1u64
+        assert st.modified_secs > 0i64
+
+        // lstat on dir & symlink
+        let dir_st = deslop_model.PlatformFs.lstat(sub_dir)?
+        assert dir_st.kind == .Dir
+        assert dir_st.identity.is_dir
+
+        let sym_st = deslop_model.PlatformFs.lstat(link_file)?
+        assert sym_st.kind == .Symlink
+        assert !sym_st.identity.is_dir
+
+        // read_link & canonicalize
+        assert deslop_model.PlatformFs.read_link(link_file)? == file_path
+        assert deslop_model.PlatformFs.canonicalize(link_file)? == file_path
+        let missing_canon = try deslop_model.PlatformFs.canonicalize(std.path.join(root, "nope"))
+        assert missing_canon is .Err(.NotFound { .. })
+        let dangling_canon = try deslop_model.PlatformFs.canonicalize(dangling_link)
+        assert dangling_canon is .Err(.NotFound { .. })
+
+        // list_dir skips . and .., classifies kinds, rejects symlinks
+        let items = deslop_model.PlatformFs.list_dir(root)?
+        assert items.len() == 5u64
+        let saw_file = false
+        let saw_dir = false
+        let saw_link = false
+        for item in items {
+            assert item.name != "." && item.name != ".."
+            if item.name == "sample.txt" {
+                assert item.kind == .File
+                saw_file = true
+            } else if item.name == "sub" {
+                assert item.kind == .Dir
+                saw_dir = true
+            } else if item.name == "link_to_file" {
+                assert item.kind == .Symlink
+                saw_link = true
+            }
+        }
+        assert saw_file && saw_dir && saw_link
+
+        let list_sym = try deslop_model.PlatformFs.list_dir(link_dir)
+        assert list_sym is .Err(.IsSymlink { .. })
+
+        // open_nofollow rejects symlinks with IsSymlink
+        assert_open_is_symlink(move (try deslop_model.PlatformFs.open_nofollow(link_file)))
+
+        // open_nofollow + fstat_handle + bounded read_handle + close_handle
+        {
+            let fh = deslop_model.PlatformFs.open_nofollow(file_path)?
+            defer deslop_model.PlatformFs.close_handle(move fh)?
+            let fd_st = deslop_model.PlatformFs.fstat_handle(fh)?
+            assert fd_st.identity == st.identity
+            assert fd_st.logical_bytes == 20u64
+
+            // Over-limit read must fail cleanly without closing the handle
+            let too_small = try deslop_model.PlatformFs.read_handle(fh, 5u64)
+            assert too_small is .Err(.InvalidPath { .. })
+
+            let content = deslop_model.PlatformFs.read_handle(fh, 64u64)?
+            assert content == std.bytes.of_str("hello deslop payload")
+        }
+
+        // Atomic overwrite via write_atomic_fsync
+        deslop_model.PlatformFs.write_atomic_fsync(file_path, b"updated atomically")?
+        let fh2 = deslop_model.PlatformFs.open_nofollow(file_path)?
+        defer deslop_model.PlatformFs.close_handle_quiet(move fh2)
+        let content2 = deslop_model.PlatformFs.read_handle(fh2, 64u64)?
+        assert content2 == std.bytes.of_str("updated atomically")
+    }
+}
+
+test "live PlatformFs chmod_writable works on 0444 file and 0555 dir and refuses symlinks" {
+    provide { std.sys.Host, std.os.Libc, DarwinSys, LivePlatformFs } {
+        let tmp = std.r#test.TempDir.with_prefix("deslop_plat_chmod_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = deslop_model.PlatformFs.canonicalize(tmp.path())?
+
+        // Create a 0o444 read-only file
+        let ro_file = std.path.join(root, "readonly.txt")
+        let fd = std.os.open(
+            ro_file,
+            std.os.O_CREAT | std.os.O_WRONLY | std.os.O_TRUNC,
+            0x124u32, // 0o444
+        )?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0x124u32)?
+
+        let before = deslop_model.PlatformFs.lstat(ro_file)?
+        assert (before.mode & 0x80u32) == 0u32 // no u+w
+
+        // Create symlink pointing to ro_file; chmod_writable(link) MUST fail IsSymlink and NOT
+        // modify the target's permissions!
+        let sym = std.path.join(root, "ro_link")
+        std.os.symlink(ro_file, sym)?
+        let sym_res = try deslop_model.PlatformFs.chmod_writable(sym)
+        assert sym_res is .Err(.IsSymlink { .. })
+        let target_still_ro = deslop_model.PlatformFs.lstat(ro_file)?
+        assert (target_still_ro.mode & 0x80u32) == 0u32
+
+        // Now chmod_writable directly on ro_file -> adds u+w (0o200)
+        deslop_model.PlatformFs.chmod_writable(ro_file)?
+        let after = deslop_model.PlatformFs.lstat(ro_file)?
+        assert (after.mode & 0x80u32) == 0x80u32
+
+        // Create a 0o555 read-only dir -> chmod_writable adds u+rwx (0o700)
+        let ro_dir = std.path.join(root, "ro_dir")
+        std.os.mkdir(ro_dir, 0x16Du32)? // 0o555
+        let dir_before = deslop_model.PlatformFs.lstat(ro_dir)?
+        assert (dir_before.mode & 0x80u32) == 0u32
+        deslop_model.PlatformFs.chmod_writable(ro_dir)?
+        let dir_after = deslop_model.PlatformFs.lstat(ro_dir)?
+        assert (dir_after.mode & 0x1C0u32) == 0x1C0u32
+    }
+}
+
+test "live PlatformFs unlink_nofollow and rmdir_nofollow enforce symlink safety" {
+    provide { std.sys.Host, std.os.Libc, DarwinSys, LivePlatformFs } {
+        let tmp = std.r#test.TempDir.with_prefix("deslop_plat_rm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = deslop_model.PlatformFs.canonicalize(tmp.path())?
+
+        let target = std.path.join(root, "keep.txt")
+        let sym = std.path.join(root, "sym.txt")
+        deslop_model.PlatformFs.write_atomic_fsync(target, b"preserve me")?
+        std.os.symlink(target, sym)?
+
+        // Unlinking a symlink removes ONLY the link, leaving target untouched
+        deslop_model.PlatformFs.unlink_nofollow(sym)?
+        assert (try deslop_model.PlatformFs.lstat(sym)) is .Err(.NotFound { .. })
+        assert (try deslop_model.PlatformFs.lstat(target)) is .Ok(_)
+
+        // Unlinking through a symlinked parent dir fails IsSymlink (TOCTOU hardening)
+        let real_dir = std.path.join(root, "real_dir")
+        let inner = std.path.join(real_dir, "inner.txt")
+        let dir_sym = std.path.join(root, "dir_sym")
+        std.sys.Fs.create_dir(real_dir)?
+        deslop_model.PlatformFs.write_atomic_fsync(inner, b"safe")?
+        std.os.symlink(real_dir, dir_sym)?
+
+        let through_sym = try deslop_model.PlatformFs.unlink_nofollow(
+            std.path.join(dir_sym, "inner.txt"),
+        )
+        assert through_sym is .Err(.IsSymlink { .. })
+        assert (try deslop_model.PlatformFs.lstat(inner)) is .Ok(_)
+
+        // rmdir_nofollow refuses a symlink to a directory without touching its target
+        let rmdir_sym = try deslop_model.PlatformFs.rmdir_nofollow(dir_sym)
+        assert rmdir_sym is .Err(.IsSymlink { .. })
+        assert (try deslop_model.PlatformFs.lstat(real_dir)) is .Ok(_)
+
+        // rmdir_nofollow fails NotEmpty when directory has children, succeeds once empty
+        let non_empty = try deslop_model.PlatformFs.rmdir_nofollow(real_dir)
+        assert non_empty is .Err(.NotEmpty { .. })
+        deslop_model.PlatformFs.unlink_nofollow(inner)?
+        deslop_model.PlatformFs.rmdir_nofollow(real_dir)?
+        assert (try deslop_model.PlatformFs.lstat(real_dir)) is .Err(.NotFound { .. })
+
+        // Clean up remaining symlink and file
+        deslop_model.PlatformFs.unlink_nofollow(dir_sym)?
+        deslop_model.PlatformFs.unlink_nofollow(target)?
+    }
+}
+
+// ============================================================================
+// Live macOS VolumeInfo Integration Tests
+// ============================================================================
+
+test "live VolumeInfo statvfs, apfs_purgeable_bytes, and apfs_local_snapshot_count" {
+    provide { std.sys.Host, DarwinSys, LiveVolumeInfo } {
+        let stats = deslop_model.VolumeInfo.statvfs("/")?
+        assert !stats.id.is_empty()
+        assert stats.id != "unknown"
+        assert stats.total > 0u64
+        assert stats.free > 0u64
+        assert stats.free <= stats.total
+
+        let missing = try deslop_model.VolumeInfo.statvfs("/nonexistent_deslop_volume_probe_xyz")
+        assert missing is .Err(.NotFound { .. })
+
+        // With free_bytes = 0, APFS important available capacity on / must exceed 0 -> Some(bytes)
+        let purgeable_zero_base = deslop_model.VolumeInfo.apfs_purgeable_bytes("/", 0u64)
+        assert purgeable_zero_base is .Some(v) && v > 0u64
+
+        // With free_bytes = u64::MAX, important cannot exceed free_bytes -> degrades cleanly to None
+        assert deslop_model.VolumeInfo.apfs_purgeable_bytes("/", std.u64.MAX) == .None
+        assert deslop_model.VolumeInfo.apfs_purgeable_bytes("/nonexistent_deslop_xyz", 0u64) == .None
+
+        // Local snapshot probe must never trap (returns Some(n) or None)
+        let _snaps = deslop_model.VolumeInfo.apfs_local_snapshot_count()
+    }
+}
+
+// ============================================================================
+// Live macOS ProcessProbe Integration Tests
+// ============================================================================
+
+test "live ProcessProbe current_uid, snapshot, lookup_pid, run_command timeout, augmented_path" {
+    provide { std.sys.Host, DarwinSys, LiveProcessProbe } {
+        let uid = deslop_model.ProcessProbe.current_uid()
+        let my_pid = std.sys.Process.pid()
+
+        // lookup_pid on current process matches uid & pid
+        let mine = deslop_model.ProcessProbe.lookup_pid(my_pid)?
+        let .Some(me) = mine else {
+            assert false
+            return
+        }
+        assert me.pid == my_pid
+        assert me.uid == uid
+        assert !me.comm_path.is_empty()
+        assert !me.comm_name.is_empty()
+
+        // snapshot includes our own process
+        let all = deslop_model.ProcessProbe.snapshot()?
+        let found_self = false
+        for p in all {
+            if p.pid == my_pid {
+                found_self = true
+                break
+            }
+        }
+        assert found_self
+
+        // Non-existent PID returns None cleanly
+        assert deslop_model.ProcessProbe.lookup_pid(999_999u32)? == .None
+
+        // run_command stdout capture + custom extra_path
+        let echo_args: [str; 1] = ["deslop-ok"]
+        let echo_out = deslop_model.ProcessProbe.run_command(
+            "/bin/echo",
+            echo_args,
+            EXTERNAL_PROBE_TIMEOUT_MS,
+            .None,
+        )?
+        assert echo_out.exit_code == 0i32
+        assert echo_out.stdout.trim() == "deslop-ok"
+        assert !echo_out.timed_out
+
+        let env_args: [str; 1] = ["PATH"]
+        let env_out = deslop_model.ProcessProbe.run_command(
+            "/usr/bin/printenv",
+            env_args,
+            EXTERNAL_PROBE_TIMEOUT_MS,
+            .Some("/custom/deslop/bin:/usr/bin"),
+        )?
+        assert env_out.exit_code == 0i32
+        assert env_out.stdout.trim() == "/custom/deslop/bin:/usr/bin"
+
+        // run_command wall-clock timeout kills child without pipe deadlock
+        let sleep_args: [str; 1] = ["5"]
+        let timed = try deslop_model.ProcessProbe.run_command(
+            "/bin/sleep",
+            sleep_args,
+            120u64,
+            .None,
+        )
+        assert timed is .Err(.Timeout { program: "/bin/sleep", timeout_ms: 120u64 })
+
+        // augmented_path discovers home toolchains, picks latest nvm node version, and deduplicates
+        let tmp = std.r#test.TempDir.with_prefix("deslop_plat_path_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fake_home = tmp.path()
+        let local_bin = std.path.join(fake_home, ".local/bin")
+        let cargo_bin = std.path.join(fake_home, ".cargo/bin")
+        let nvm_old = std.path.join(fake_home, ".nvm/versions/node/v20.10.0/bin")
+        let nvm_new = std.path.join(fake_home, ".nvm/versions/node/v22.5.0/bin")
+        std.sys.Fs.make_dir_all(local_bin)?
+        std.sys.Fs.make_dir_all(cargo_bin)?
+        std.sys.Fs.make_dir_all(nvm_old)?
+        std.sys.Fs.make_dir_all(nvm_new)?
+
+        let aug = deslop_model.ProcessProbe.augmented_path(fake_home)
+        let parts = aug.split(":")
+        assert parts.contains(local_bin)
+        assert parts.contains(cargo_bin)
+        assert parts.contains(nvm_new)
+        assert !parts.contains(nvm_old)
+        assert parts.contains("/usr/bin")
+
+        // Verify no duplicate segments in augmented_path
+        let seen: Set<str> = Set.new()
+        for part in parts {
+            assert !seen.contains(part)
+            let _ = seen.insert(part.clone())
+        }
+    }
+}
+
+// ============================================================================
+// LiveDesktopBridge Deterministic Tests (over ui.desktop.Host.Memory)
+// ============================================================================
+
+test "live DesktopBridge delegates reveal, pick_folders, links, activity monitor, and FDA probe" {
+    provide {
+        std.sys.Env.Test,
+        ui.desktop.Host.Memory,
+        MockPlatformFs,
+        MockProcessProbe,
+        LiveDesktopBridge,
+    } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        assert deslop_model.DesktopBridge.platform() == .Macos
+
+        // FDA Unknown when none of the TCC probe paths exist
+        let unknown_fda = deslop_model.DesktopBridge.probe_full_disk_access("/Users/tester")
+        assert unknown_fda.state == .Unknown
+        assert unknown_fda.checked_paths.is_empty()
+
+        // FDA Granted when TCC paths exist and are readable
+        MockFsCtrl.add_dir("/Users/tester/Library/Mail", 0x1EDu32)
+        MockFsCtrl.add_file("/Users/tester/Library/Safari/Bookmarks.plist", b"plist", 4096u64)
+        let granted_fda = deslop_model.DesktopBridge.probe_full_disk_access("/Users/tester")
+        assert granted_fda.state == .Granted
+        assert granted_fda.checked_paths.len() == 2u64
+        assert granted_fda.denied_paths.is_empty()
+
+        // FDA Denied when any TCC probe returns PermissionDenied
+        MockFsCtrl.inject_error(
+            "/Users/tester/Library/Mail",
+            .ListDir,
+            .PermissionDenied { path: "/Users/tester/Library/Mail" },
+        )
+        let denied_fda = deslop_model.DesktopBridge.probe_full_disk_access("/Users/tester")
+        assert denied_fda.state == .Denied
+        assert denied_fda.denied_paths == ["/Users/tester/Library/Mail"]
+
+        // reveal_in_finder rejects empty and missing paths, forwards existing paths to ui.desktop
+        assert (try deslop_model.DesktopBridge.reveal_in_finder("")) is .Err(.InvalidInput { .. })
+        assert (try deslop_model.DesktopBridge.reveal_in_finder("/Users/tester/nope")) is .Err(.InvalidInput { .. })
+        deslop_model.DesktopBridge.reveal_in_finder("/Users/tester/Library/Safari/Bookmarks.plist")?
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == [
+            "/Users/tester/Library/Safari/Bookmarks.plist",
+        ]
+
+        // pick_folders forwards directory-only options
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/tester/Projects"]))
+        let picked = deslop_model.DesktopBridge.pick_folders(
+            "Select workspace",
+            .Some("/Users/tester"),
+            true,
+        )?
+        assert picked == .Some(["/Users/tester/Projects"])
+        let open_calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert open_calls.len() == 1u64
+        assert !open_calls[0u64].can_choose_files
+        assert open_calls[0u64].can_choose_directories
+        assert open_calls[0u64].allows_multiple
+
+        // open_external_link enforces allowlist & NotConfigured on BuyMeACoffee
+        deslop_model.DesktopBridge.open_external_link(.GithubRepository)?
+        deslop_model.DesktopBridge.open_external_link(.TelegramChannel)?
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls() == [
+            "https://github.com/sukaslitno/deslop",
+            "https://t.me/insideverbes",
+        ]
+        let bmc = try deslop_model.DesktopBridge.open_external_link(.BuyMeACoffee)
+        assert bmc is .Err(.NotConfigured { .. })
+
+        // open_activity_monitor invokes /usr/bin/open -b com.apple.ActivityMonitor
+        MockProcessCtrl.set_command_result(
+            "/usr/bin/open",
+            .Ok(deslop_model.CommandOutput { exit_code: 0i32, stdout: "", stderr: "" }),
+        )
+        deslop_model.DesktopBridge.open_activity_monitor()?
+        let cmds = MockProcessCtrl.recorded_commands()
+        assert cmds.len() == 1u64
+        assert cmds[0u64].program == "/usr/bin/open"
+        assert cmds[0u64].args == ["-b", "com.apple.ActivityMonitor"]
+    }
+}
+
+// ============================================================================
+// Mock Layer Tests (SF_DATALESS, ENOSPC, IsSymlink, TOCTOU, Timeout, Recording)
+// ============================================================================
+
+test "MockPlatformFs simulates SF_DATALESS, ENOSPC, IsSymlink, TOCTOU swap, and chmod" {
+    provide { MockPlatformFs } {
+        // SF_DATALESS: multi-GB logical bytes without allocating payload RAM, zero allocated bytes
+        MockFsCtrl.add_dataless_file("/Users/u/iCloud/big.bin", 10_000_000_000u64)
+        let dl_stat = deslop_model.PlatformFs.lstat("/Users/u/iCloud/big.bin")?
+        assert dl_stat.is_dataless
+        assert dl_stat.logical_bytes == 10_000_000_000u64
+        assert dl_stat.allocated_bytes == 0u64
+
+        // Zero-alloc synthetic large file for Disk Map / Cleanup breakdown tests
+        MockFsCtrl.add_file_sized("/Users/u/Caches/model.gguf", 4_294_967_296u64, 4_294_967_296u64)
+        let big_stat = deslop_model.PlatformFs.lstat("/Users/u/Caches/model.gguf")?
+        assert !big_stat.is_dataless
+        assert big_stat.logical_bytes == 4_294_967_296u64
+        assert big_stat.allocated_bytes == 4_294_967_296u64
+
+        // Symlink rejection & read_link / canonicalize
+        MockFsCtrl.add_file("/Users/u/cache/real.dat", b"abcdef", 4096u64)
+        MockFsCtrl.add_symlink("/Users/u/cache/sym.dat", "/Users/u/cache/real.dat")
+        assert deslop_model.PlatformFs.read_link("/Users/u/cache/sym.dat")? == "/Users/u/cache/real.dat"
+        assert deslop_model.PlatformFs.canonicalize("/Users/u/cache/sym.dat")? == "/Users/u/cache/real.dat"
+        assert_open_is_symlink(move (try deslop_model.PlatformFs.open_nofollow("/Users/u/cache/sym.dat")))
+        assert (try deslop_model.PlatformFs.chmod_writable("/Users/u/cache/sym.dat")) is .Err(.IsSymlink { .. })
+
+        // TOCTOU dev/ino swap between open_nofollow and lstat
+        {
+            let fh = deslop_model.PlatformFs.open_nofollow("/Users/u/cache/real.dat")?
+            defer deslop_model.PlatformFs.close_handle(move fh)?
+            assert MockFsCtrl.open_handle_count() == 1u64
+            let orig_fd_stat = deslop_model.PlatformFs.fstat_handle(fh)?
+            MockFsCtrl.swap_identity("/Users/u/cache/real.dat", 99u64, 7777u64)
+            let swapped_path_stat = deslop_model.PlatformFs.lstat("/Users/u/cache/real.dat")?
+            let still_orig_fd_stat = deslop_model.PlatformFs.fstat_handle(fh)?
+            assert still_orig_fd_stat.identity == orig_fd_stat.identity
+            assert swapped_path_stat.identity != still_orig_fd_stat.identity
+            assert swapped_path_stat.identity == deslop_model.FileIdentity.from_posix(99u64, 7777u64, false)
+            assert deslop_model.PlatformFs.read_handle(fh, 64u64)? == std.bytes.of_str("abcdef")
+        }
+        assert MockFsCtrl.open_handle_count() == 0u64
+
+        // ENOSPC simulation preserves prior file contents atomically
+        MockFsCtrl.set_storage_full(true)
+        let full_res = try deslop_model.PlatformFs.write_atomic_fsync(
+            "/Users/u/cache/real.dat",
+            b"new data",
+        )
+        assert full_res is .Err(.StorageFull { .. })
+        assert MockFsCtrl.read_stored_bytes("/Users/u/cache/real.dat") == .Some(
+            std.bytes.of_str("abcdef"),
+        )
+        MockFsCtrl.set_storage_full(false)
+        deslop_model.PlatformFs.write_atomic_fsync("/Users/u/cache/real.dat", b"new data")?
+        assert MockFsCtrl.read_stored_bytes("/Users/u/cache/real.dat") == .Some(
+            std.bytes.of_str("new data"),
+        )
+
+        // Read-only parent dir blocks unlink until chmod_writable is called
+        MockFsCtrl.add_dir("/Users/u/locked", 0x16Du32) // 0o555
+        MockFsCtrl.add_file("/Users/u/locked/leaf.tmp", b"x", 4096u64)
+        assert (try deslop_model.PlatformFs.unlink_nofollow("/Users/u/locked/leaf.tmp"))
+            is .Err(.PermissionDenied { .. })
+        deslop_model.PlatformFs.chmod_writable("/Users/u/locked")?
+        deslop_model.PlatformFs.unlink_nofollow("/Users/u/locked/leaf.tmp")?
+        deslop_model.PlatformFs.rmdir_nofollow("/Users/u/locked")?
+        assert !MockFsCtrl.exists("/Users/u/locked")
+
+        // Call log recorded operations
+        assert !MockFsCtrl.recorded_ops().is_empty()
+    }
+}
+
+test "MockProcessProbe, MockVolumeInfo, and MockDesktopBridge deterministic scenarios" {
+    provide { MockPlatform } {
+        // MockProcessProbe: uid, snapshot, lookup_pid, FIFO replies, Timeout
+        MockProcessCtrl.set_uid(502u32)
+        assert deslop_model.ProcessProbe.current_uid() == 502u32
+        MockProcessCtrl.add_process(deslop_model.ProcessEntry {
+            uid: 502u32,
+            pid: 4242u32,
+            comm_path: "/Applications/Slack.app/Contents/MacOS/Slack",
+            comm_name: "Slack",
+        })
+        assert deslop_model.ProcessProbe.snapshot()?.len() == 1u64
+        assert MockProcessCtrl.snapshot_call_count() == 1u64
+        assert deslop_model.ProcessProbe.lookup_pid(4242u32)?.is_some()
+        assert deslop_model.ProcessProbe.lookup_pid(1111u32)? == .None
+        assert MockProcessCtrl.lookup_pid_calls() == [4242u32, 1111u32]
+
+        MockProcessCtrl.push_command_reply(
+            "pnpm",
+            .Ok(deslop_model.CommandOutput { exit_code: 0i32, stdout: "9.12.0\n", stderr: "" }),
+        )
+        MockProcessCtrl.push_command_reply(
+            "pnpm",
+            .Err(.Timeout { program: "pnpm", timeout_ms: 3000u64 }),
+        )
+        let pnpm_args: [str; 1] = ["--version"]
+        let first = deslop_model.ProcessProbe.run_command("pnpm", pnpm_args, 3000u64, .None)?
+        assert first.stdout == "9.12.0\n"
+        let second = try deslop_model.ProcessProbe.run_command("pnpm", pnpm_args, 3000u64, .None)
+        assert second is .Err(.Timeout { program: "pnpm", timeout_ms: 3000u64 })
+        assert MockProcessCtrl.recorded_commands().len() == 2u64
+
+        // MockVolumeInfo: pre-clean -> post-clean transition + purgeable + snapshots
+        MockVolumeCtrl.push_volume_stats(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 500_000_000_000u64,
+            free: 80_000_000_000u64,
+        })
+        MockVolumeCtrl.push_volume_stats(deslop_model.VolumeStats {
+            id: "/dev/disk3s1s1",
+            total: 500_000_000_000u64,
+            free: 82_500_000_000u64,
+        })
+        MockVolumeCtrl.set_purgeable_bytes(.Some(4_000_000_000u64))
+        MockVolumeCtrl.set_local_snapshot_count(.Some(2u64))
+
+        let pre = deslop_model.VolumeInfo.statvfs("/Users/u")?
+        let post = deslop_model.VolumeInfo.statvfs("/Users/u")?
+        assert post.free - pre.free == 2_500_000_000u64
+        assert deslop_model.VolumeInfo.apfs_purgeable_bytes("/Users/u", post.free)
+            == .Some(4_000_000_000u64)
+        assert deslop_model.VolumeInfo.apfs_local_snapshot_count() == .Some(2u64)
+        assert MockVolumeCtrl.statvfs_calls() == ["/Users/u", "/Users/u"]
+
+        // MockDesktopBridge: FDA, reveal, activity monitor, folder picker, links
+        MockDesktopCtrl.set_platform(.Macos)
+        MockDesktopCtrl.set_fda_status(deslop_model.FullDiskAccessStatus {
+            state: .Denied,
+            checked_paths: ["/Users/u/Library/Mail"],
+            denied_paths: ["/Users/u/Library/Mail"],
+        })
+        assert deslop_model.DesktopBridge.platform() == .Macos
+        let fda = deslop_model.DesktopBridge.probe_full_disk_access("/Users/u")
+        assert fda.state == .Denied
+        assert MockDesktopCtrl.fda_probe_homes() == ["/Users/u"]
+
+        deslop_model.DesktopBridge.reveal_in_finder("/Users/u/Library/Caches/Foo")?
+        deslop_model.DesktopBridge.open_activity_monitor()?
+        deslop_model.DesktopBridge.open_external_link(.GithubStar)?
+        assert (try deslop_model.DesktopBridge.open_external_link(.BuyMeACoffee))
+            is .Err(.NotConfigured { .. })
+
+        MockDesktopCtrl.push_pick_folders_reply(.Some(["/Users/u/Code"]))
+        let folders = deslop_model.DesktopBridge.pick_folders("Pick", .Some("/Users/u"), false)?
+        assert folders == .Some(["/Users/u/Code"])
+
+        assert MockDesktopCtrl.revealed_paths() == ["/Users/u/Library/Caches/Foo"]
+        assert MockDesktopCtrl.activity_monitor_opens() == 1u64
+        assert MockDesktopCtrl.opened_links() == [.GithubStar]
+        assert MockDesktopCtrl.folder_pick_calls().len() == 1u64
+    }
+}
